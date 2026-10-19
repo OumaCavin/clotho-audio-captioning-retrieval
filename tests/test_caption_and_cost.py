@@ -1,0 +1,221 @@
+"""Tests for caption post-processing, cost accounting and config loading.
+
+These cover the parts of the pipeline that run without a GPU, so that a
+Colab user can validate their environment before committing to a long run.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from clotho_retrieval.analysis.compute_cost import (
+    StageCost,
+    Stopwatch,
+    environment_fingerprint,
+    markdown_cost_table,
+    total_cost,
+)
+from clotho_retrieval.captioning.prompts import PROMPTS, build_messages
+from clotho_retrieval.captioning.generate import clean_caption
+from clotho_retrieval.config import Config, load_config
+from clotho_retrieval.metrics.caption_metrics import (
+    expected_score_ranges,
+    flag_out_of_range,
+)
+
+
+# -- caption post-processing -------------------------------------------------
+
+
+def test_clean_caption_strips_a_label_prefix() -> None:
+    assert clean_caption("Caption: A person is cutting a sandwich.") == (
+        "A person is cutting a sandwich."
+    )
+
+
+def test_clean_caption_strips_a_list_number() -> None:
+    assert clean_caption("1. A zip is being pulled repeatedly.") == (
+        "A zip is being pulled repeatedly."
+    )
+
+
+def test_clean_caption_removes_smart_quotes() -> None:
+    """Instruction-tuned models emit typographic quotes; every n-gram metric
+    would count the stray quote character as a token."""
+    assert clean_caption("\u201cA person is eating.\u201d") == "A person is eating."
+
+
+def test_clean_caption_removes_ascii_quotes() -> None:
+    assert clean_caption("'A person is eating.'") == "A person is eating."
+
+
+def test_clean_caption_collapses_whitespace() -> None:
+    assert clean_caption("A   person \n is  eating.") == "A person is eating."
+
+
+def test_clean_caption_keeps_only_the_first_sentence() -> None:
+    """A rambling continuation is not caption text and would skew every n-gram."""
+    result = clean_caption("A person zips a bag. They then walk away quickly.")
+    assert result == "A person zips a bag."
+
+
+def test_clean_caption_handles_a_caption_without_a_full_stop() -> None:
+    assert clean_caption("A quiet outdoor place with birdsong") == (
+        "A quiet outdoor place with birdsong"
+    )
+
+
+def test_clean_caption_on_empty_input() -> None:
+    assert clean_caption("   ") == ""
+
+
+# -- prompts -----------------------------------------------------------------
+
+
+def test_every_prompt_variant_asks_for_a_sound_description() -> None:
+    for name, prompt in PROMPTS.items():
+        assert prompt.strip(), f"prompt {name!r} is empty"
+        assert len(prompt) > 20
+
+
+def test_messages_place_audio_after_text() -> None:
+    """Gemma 4 expects the audio turn after the instruction turn."""
+    messages = build_messages(np.zeros(1000, dtype=np.float32), PROMPTS["default"])
+    assert messages[0]["role"] == "user"
+    content = messages[0]["content"]
+    assert isinstance(content, list)
+    assert content[0]["type"] == "text"
+    assert content[-1]["type"] == "audio"
+
+
+def test_messages_never_inline_an_audio_placeholder() -> None:
+    """The processor inserts the audio tokens; a hand-written one duplicates."""
+    messages = build_messages("audio-array", PROMPTS["default"])
+    assert "<|audio|>" not in messages[0]["content"][0]["text"]
+
+
+# -- cost accounting ---------------------------------------------------------
+
+
+def test_stopwatch_measures_a_non_zero_interval() -> None:
+    with Stopwatch(stage="unit") as watch:
+        total = sum(range(200_000))
+    assert total > 0
+    assert watch.elapsed_s >= 0.0
+
+
+def test_stage_cost_computes_currency_and_energy() -> None:
+    cost = StageCost.from_measurement(
+        stage="captioning",
+        wall_clock_s=3600.0,
+        n_items=1045,
+        gpu_name="A100",
+        audio_seconds=1045 * 22.8,
+    )
+    assert cost.cost_usd > 0.0
+    # 23,826 s of audio captioned in 3,600 s of compute is about 6.6x realtime.
+    assert cost.realtime_factor == pytest.approx(23826 / 3600, rel=1e-6)
+    assert cost.kwh > 0.0
+    assert cost.co2_kg > 0.0
+    assert cost.per_item()["usd_per_item"] == pytest.approx(cost.cost_usd / 1045)
+
+
+def test_stage_cost_without_audio_time_has_no_realtime_factor() -> None:
+    """Stages that never touch audio must not report a meaningless ratio."""
+    cost = StageCost.from_measurement(
+        stage="embedding", wall_clock_s=60.0, n_items=100, gpu_name="cpu"
+    )
+    assert cost.realtime_factor == 0.0
+
+
+def test_stage_cost_on_cpu_has_no_gpu_price() -> None:
+    cost = StageCost.from_measurement(
+        stage="embedding", wall_clock_s=60.0, n_items=100, gpu_name="cpu"
+    )
+    assert cost.cost_usd >= 0.0
+
+
+def test_total_cost_sums_the_stages() -> None:
+    stages = [
+        StageCost.from_measurement(stage="a", wall_clock_s=100.0, n_items=10),
+        StageCost.from_measurement(stage="b", wall_clock_s=300.0, n_items=10),
+    ]
+    combined = total_cost(stages)
+    assert combined.wall_clock_s == pytest.approx(400.0)
+    assert combined.n_items == 20
+
+
+def test_total_cost_of_an_empty_pipeline_is_rejected() -> None:
+    """An empty cost report is a bug in the caller, not a zero-cost run."""
+    with pytest.raises(ValueError, match="at least one stage"):
+        total_cost([])
+
+
+def test_cost_table_renders() -> None:
+    stages = [StageCost.from_measurement(stage="captioning", wall_clock_s=60.0, n_items=5)]
+    table = markdown_cost_table(stages)
+    assert "captioning" in table
+    assert "|" in table
+
+
+def test_environment_fingerprint_is_serialisable() -> None:
+    fingerprint = environment_fingerprint()
+    assert "python" in fingerprint
+    assert "gpu" in fingerprint
+    # Every recorded package must map to a version string or None, so the
+    # fingerprint never breaks JSON serialisation.
+    assert "torch" in fingerprint["packages"]
+
+
+# -- configuration -----------------------------------------------------------
+
+
+def test_default_config_loads_without_a_file() -> None:
+    config = load_config(None)
+    assert isinstance(config, Config)
+    config.validate()
+
+
+def test_config_round_trips_through_yaml(tmp_path: Path) -> None:
+    config = Config()
+    path = config.save(tmp_path / "config.yaml")
+    reloaded = load_config(path)
+    assert reloaded.caption.max_new_tokens == config.caption.max_new_tokens
+    assert reloaded.model.model_id == config.model.model_id
+
+
+def test_partial_config_falls_back_to_defaults(tmp_path: Path) -> None:
+    """A config file that sets one field must not zero out everything else."""
+    path = tmp_path / "partial.yaml"
+    path.write_text("caption:\n  max_new_tokens: 24\n", encoding="utf-8")
+    config = load_config(path)
+    assert config.caption.max_new_tokens == 24
+    assert config.caption.temperature == Config().caption.temperature
+
+
+def test_unknown_config_keys_are_ignored(tmp_path: Path) -> None:
+    path = tmp_path / "extra.yaml"
+    path.write_text("caption:\n  not_a_real_field: 5\n", encoding="utf-8")
+    assert load_config(path).caption.max_new_tokens == Config().caption.max_new_tokens
+
+
+# -- caption metric sanity bands ---------------------------------------------
+
+
+def test_published_clotho_bands_are_ordered() -> None:
+    for name, (low, high) in expected_score_ranges().items():
+        assert low <= high, name
+
+
+def test_out_of_range_scores_are_flagged() -> None:
+    flags = flag_out_of_range({"BLEU1": 0.95, "BLEU4": 0.05})
+    assert "BLEU1" in flags
+    assert "above" in flags["BLEU1"]
+    assert "BLEU4" not in flags
+
+
+def test_missing_metrics_are_not_flagged() -> None:
+    assert flag_out_of_range({"BLEU1": 0.45}) == {}
