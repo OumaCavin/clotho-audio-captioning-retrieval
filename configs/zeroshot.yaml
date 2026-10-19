@@ -1,0 +1,44 @@
+# Zero-shot condition.
+#
+# Identical to the baseline except that no adapter is attached, so the caption
+# text comes from the instruction-tuned model as released. Every other setting
+# is held fixed so that the fine-tuned comparison isolates the adapter.
+
+output_dir: results/zeroshot
+
+data:
+  root: data/clotho
+  evaluation_split: evaluation
+  target_sample_rate: 16000
+  max_duration_s: 30.0
+
+model:
+  model_id: google/gemma-4-E2B-it
+  dtype: bfloat16
+  device: cuda
+  # No adapter: this is the whole point of the condition.
+  adapter_path: null
+
+caption:
+  prompt_id: default
+  max_new_tokens: 64
+  do_sample: false
+  batch_size: 8
+  seed: 3407
+
+retrieval:
+  text_encoder: sentence-transformers/all-MiniLM-L6-v2
+  gallery_split: evaluation
+  recall_at: [1, 5, 10]
+  map_at: [10]
+  enable_bm25: true
+
+stats:
+  bootstrap_samples: 10000
+  confidence_level: 0.95
+  seed: 3407
+  unit_of_resampling: clip
+
+compute:
+  gpu_name: A100
+  gpu_hourly_usd: null

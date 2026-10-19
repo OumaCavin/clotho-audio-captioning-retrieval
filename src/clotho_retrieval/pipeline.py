@@ -256,8 +256,10 @@ class ExperimentPipeline:
         captions: dict[str, str],
         *,
         system: str | None = None,
+        failure_threshold: int = 10,
+        max_examples: int = 25,
     ) -> Path:
-        """Categorise every failure beyond rank 10 for the dense system."""
+        """Categorise every failure beyond ``failure_threshold`` for the dense system."""
         from .analysis.failures import analyse_failures
         from .metrics.retrieval_metrics import ranks_for_queries
 
@@ -298,11 +300,12 @@ class ExperimentPipeline:
             query_clip_ids=query_clips,
             query_texts=query_texts,
             target_captions=captions,
-            caption_map=captions,
             clip_ids=split.file_names,
             system=system,
             similarities=similarities,
             lexical_ranks=lexical_ranks,
+            failure_threshold=failure_threshold,
+            max_examples=max_examples,
         )
         path = self.output_dir / f"failures_{system}.json"
         report.save(path)

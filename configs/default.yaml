@@ -1,0 +1,130 @@
+# Baseline configuration.
+#
+# Every value here matches the dataclass default, so this file doubles as a
+# readable reference for the settings that matter and a starting point for
+# overriding them. Run any stage with:
+#
+#     clotho-retrieval caption --config configs/default.yaml --split evaluation
+
+output_dir: results
+
+data:
+  # Where the Zenodo archives and CSVs live after download_clotho.
+  root: data/clotho
+  train_split: development
+  validation_split: validation
+  evaluation_split: evaluation
+  # Gemma 4 E2B consumes 16 kHz mono float32. Clotho ships 44.1 kHz, so every
+  # clip is resampled on load.
+  target_sample_rate: 16000
+  mono: true
+  resample_type: scipy
+  max_duration_s: 30.0
+  # Clotho clips are already silence-trimmed at -60 dB by the dataset authors.
+  # Re-trimming would delete signal the model is meant to hear.
+  trim_silence: false
+  normalize_loudness: false
+  cache_resampled_audio: true
+
+model:
+  model_id: google/gemma-4-E2B-it
+  # bfloat16 throughout. float16 overflows on T4 because the attention logit
+  # floor is far below the representable range.
+  dtype: bfloat16
+  device: cuda
+  # sdpa is the only attention implementation documented for Gemma 4.
+  attn_implementation: sdpa
+  # Set to a LoRA adapter directory to run the fine-tuned condition.
+  adapter_path: null
+  max_input_tokens: 8192
+
+caption:
+  prompt_id: default
+  max_new_tokens: 64
+  # Greedy decoding keeps the captioning stage deterministic, which is what
+  # makes the zero-shot versus fine-tuned comparison a controlled one.
+  do_sample: false
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 64
+  batch_size: 8
+  num_beams: 1
+  seed: 3407
+
+train:
+  output_dir: runs/gemma4-e2b-lora
+  run_name: gemma4-e2b-clotho-lora
+  num_train_epochs: 3.0
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 0.0002
+  warmup_ratio: 0.03
+  lr_scheduler_type: cosine
+  weight_decay: 0.001
+  optim: adamw_8bit
+  max_grad_norm: 0.3
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  # The audio encoder stays frozen: unfreezing it costs VRAM and is not
+  # needed to move the model towards Clotho caption style.
+  tune_audio_encoder: false
+  max_seq_length: 1024
+  gradient_checkpointing: true
+  # TRL must not touch the multimodal columns; the collator builds the batch.
+  remove_unused_columns: false
+  skip_prepare_dataset: true
+  logging_steps: 10
+  eval_strategy: epoch
+  save_strategy: epoch
+  save_total_limit: 2
+  seed: 3407
+
+retrieval:
+  # Both the generated captions and the human queries go through this one
+  # encoder. Scoring one side with a different model yields meaningless
+  # similarities.
+  text_encoder: sentence-transformers/all-MiniLM-L6-v2
+  # Reference ceiling only; never used to build the caption-based index.
+  audio_text_model: laion/clap-htsat-unfused
+  batch_size: 64
+  gallery_split: evaluation
+  recall_at: [1, 5, 10]
+  map_at: [10]
+  enable_bm25: true
+  normalize_embeddings: true
+  report_file_level: true
+
+metrics:
+  use_aac_metrics: true
+  compute_bleu: true
+  compute_meteor: true
+  compute_rouge: true
+  compute_cider: true
+  # SPICE needs a Java 8-13 runtime and the CoreNLP jar. When it is missing
+  # the run continues and the report states that SPICE was not computed.
+  compute_spice: true
+  compute_spider: true
+  # Raw BERTScore sits in the 0.85-0.95 band for every system and carries no
+  # signal, so the baseline-rescaled variant is used instead.
+  bertscore_model: microsoft/deberta-xlarge-mnli
+  bertscore_rescale_with_baseline: true
+  bertscore_batch_size: 32
+
+stats:
+  # Clotho supplies five captions per clip, so the 5,225 evaluation queries
+  # are clustered. Intervals resample clips, never individual queries.
+  bootstrap_samples: 10000
+  confidence_level: 0.95
+  seed: 3407
+  unit_of_resampling: clip
+
+compute:
+  gpu_name: A100
+  # Leave gpu_hourly_usd null to look the rate up from the built-in table by
+  # GPU name.
+  gpu_hourly_usd: null
+  kwh_per_gpu_hour: 0.39
+  co2_kg_per_kwh: 0.386
+  include_pue: true
+  pue: 1.1

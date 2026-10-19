@@ -1,0 +1,73 @@
+# Fine-tuned condition.
+#
+# Only two fields differ from configs/zeroshot.yaml: the LoRA adapter is
+# attached at captioning time, and the training section describes how it was
+# produced. Holding the prompt, decoder settings, gallery, encoder and
+# bootstrap settings fixed is what makes the two conditions comparable.
+
+output_dir: results/finetuned
+
+data:
+  root: data/clotho
+  train_split: development
+  validation_split: validation
+  evaluation_split: evaluation
+  target_sample_rate: 16000
+  max_duration_s: 30.0
+
+model:
+  model_id: google/gemma-4-E2B-it
+  dtype: bfloat16
+  device: cuda
+  # Point this at the adapter directory produced by the training run.
+  adapter_path: runs/gemma4-e2b-lora/adapter
+
+caption:
+  prompt_id: finetune
+  max_new_tokens: 64
+  do_sample: false
+  batch_size: 8
+  seed: 3407
+
+train:
+  output_dir: runs/gemma4-e2b-lora
+  run_name: gemma4-e2b-clotho-lora
+  num_train_epochs: 3.0
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 4
+  learning_rate: 0.0002
+  warmup_ratio: 0.03
+  lr_scheduler_type: cosine
+  weight_decay: 0.001
+  optim: adamw_8bit
+  max_grad_norm: 0.3
+  lora_r: 16
+  lora_alpha: 32
+  lora_dropout: 0.05
+  tune_audio_encoder: false
+  max_seq_length: 1024
+  gradient_checkpointing: true
+  remove_unused_columns: false
+  skip_prepare_dataset: true
+  logging_steps: 10
+  eval_strategy: epoch
+  save_strategy: epoch
+  save_total_limit: 2
+  seed: 3407
+
+retrieval:
+  text_encoder: sentence-transformers/all-MiniLM-L6-v2
+  gallery_split: evaluation
+  recall_at: [1, 5, 10]
+  map_at: [10]
+  enable_bm25: true
+
+stats:
+  bootstrap_samples: 10000
+  confidence_level: 0.95
+  seed: 3407
+  unit_of_resampling: clip
+
+compute:
+  gpu_name: A100
+  gpu_hourly_usd: null

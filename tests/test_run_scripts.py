@@ -1,0 +1,276 @@
+"""Tests for the run scripts' pure logic and the figure renderers.
+
+The scripts are thin wrappers around the library, so what is worth testing is
+the logic that does not exist anywhere else: turning per-query ranks into one
+score vector per metric, the table formatting, and the figure renderers. The
+renderers in particular can only fail at draw time, so they are exercised here
+against synthetic payloads rather than being trusted until someone runs them.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+def _load_script(name: str):
+    """Import a script by path, since scripts/ is not a package."""
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def eval_script():
+    return _load_script("run_retrieval_eval")
+
+
+@pytest.fixture(scope="module")
+def figures_script():
+    return _load_script("make_figures")
+
+
+# -- per-query scores -------------------------------------------------------
+
+
+def test_per_query_scores_agree_with_the_metrics_module(eval_script):
+    """The bootstrapped vector must be the same statistic as the headline.
+
+    If these diverge the confidence interval describes a different quantity
+    from the point estimate, which is the one mistake a results table can hide
+    completely.
+    """
+    from clotho_retrieval.metrics.retrieval_metrics import compute_retrieval_metrics
+
+    ranks = np.array([1, 2, 5, 10, 11, 400])
+    scores = eval_script.per_query_scores(ranks, recall_at=(1, 5, 10), map_at=(10,))
+
+    assert set(scores) == {"R@1", "R@5", "R@10", "mAP@10", "MRR"}
+    assert scores["R@1"].tolist() == [1, 0, 0, 0, 0, 0]
+    assert scores["R@5"].tolist() == [1, 1, 1, 0, 0, 0]
+    assert scores["R@10"].tolist() == [1, 1, 1, 1, 0, 0]
+    # AP@10 is 1/rank inside the cut-off and 0 outside it.
+    assert scores["mAP@10"].tolist() == [1.0, 0.5, 0.2, 0.1, 0.0, 0.0]
+    assert scores["MRR"].tolist() == [1.0, 0.5, 0.2, 0.1, 1 / 11, 1 / 400]
+
+    metrics = compute_retrieval_metrics(
+        ranks, clip_ids=[f"c{i}" for i in range(6)],
+        query_clip_ids=[f"c{i}" for i in range(6)],
+        recall_at=(1, 5, 10), map_at=(10,), report_file_level=False,
+    )
+    assert float(scores["R@1"].mean()) == metrics.recall_at_k[1]
+    assert float(scores["mAP@10"].mean()) == metrics.map_at_k[10]
+
+
+def test_per_query_scores_respects_the_requested_k_values(eval_script):
+    scores = eval_script.per_query_scores(
+        np.array([3]), recall_at=(1, 3), map_at=(5,)
+    )
+    assert "R@3" in scores and "mAP@5" in scores
+    assert "R@10" not in scores
+
+
+# -- intervals --------------------------------------------------------------
+
+
+def test_bootstrap_all_is_keyed_by_metric_then_condition(eval_script):
+    scores = {"R@1": np.array([1.0, 0.0, 1.0, 1.0])}
+    groups = ["a", "a", "b", "b"]
+
+    out = eval_script.bootstrap_all(
+        scores, groups, n_resamples=200, confidence_level=0.95,
+        seed=3407, label="zero_shot",
+    )
+
+    assert set(out) == {"R@1"}
+    entry = out["R@1"]["zero_shot"]
+    assert entry["estimate"] == pytest.approx(0.75)
+    assert entry["ci_low"] <= entry["estimate"] <= entry["ci_high"]
+    # The interval must be reported over clips, not over queries.
+    assert entry["n_units"] == 2
+    assert entry["unit"] == "clip"
+
+
+def test_compare_pair_reports_a_paired_delta_with_an_effect_size(eval_script):
+    # Six clips of two queries each, with fine-tuned strictly better on every
+    # clip. A fixture in which some clips do not move would let the cluster
+    # bootstrap draw an all-zero replicate, and the lower bound would sit on
+    # zero for want of clusters rather than for want of effect.
+    groups = ["a", "a", "b", "b", "c", "c", "d", "d", "e", "e", "f", "f"]
+    a = {"R@1": np.ones(12)}
+    b = {"R@1": np.array([1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0], dtype=float)}
+
+    out = eval_script.compare_pair(
+        a, b, groups, label_a="fine_tuned", label_b="zero_shot",
+        n_resamples=200, confidence_level=0.95, seed=3407,
+    )
+
+    entry = out["R@1"]
+    assert entry["per_condition"]["fine_tuned"]["estimate"] == pytest.approx(1.0)
+    assert entry["per_condition"]["zero_shot"]["estimate"] == pytest.approx(1 / 3)
+    delta = entry["per_condition"]["delta_fine_tuned_minus_zero_shot"]
+    assert delta["estimate"] == pytest.approx(2 / 3)
+    # Every clip improved, so no resample can pull the mean below 0.5.
+    assert delta["ci_low"] >= 0.5
+    assert "excludes zero" in entry["verdict"]
+    assert entry["cohen_dz"] > 0.0
+
+
+def test_compare_pair_reports_no_difference_when_conditions_are_identical(eval_script):
+    groups = ["a", "a", "b", "b"]
+    scores = {"R@1": np.array([1.0, 0.0, 1.0, 1.0])}
+
+    entry = eval_script.compare_pair(
+        scores, scores, groups, label_a="fine_tuned", label_b="zero_shot",
+        n_resamples=200, confidence_level=0.95, seed=3407,
+    )["R@1"]
+
+    delta = entry["per_condition"]["delta_fine_tuned_minus_zero_shot"]
+    assert delta["estimate"] == pytest.approx(0.0)
+    assert "not distinguishable from zero" in entry["verdict"]
+    assert entry["cohen_dz"] == pytest.approx(0.0)
+
+
+def test_format_ci_renders_estimate_and_both_limits(eval_script):
+    text = eval_script.format_ci({"estimate": 0.1234, "ci_low": 0.1, "ci_high": 0.2})
+    assert text == "0.1234 [0.1000, 0.2000]"
+
+
+# -- figures ----------------------------------------------------------------
+
+
+def _summary_payload() -> dict:
+    """A retrieval summary shaped exactly like the one the script writes."""
+    return {
+        "systems": [
+            {"system": "gemma4_e2b_zero_shot_dense", "R@1": 0.08, "R@5": 0.20, "R@10": 0.30},
+            {"system": "oracle_human_captions", "R@1": 0.30, "R@5": 0.55, "R@10": 0.70},
+        ],
+        "comparison": {
+            "system": "dense",
+            "design": "paired percentile bootstrap over clips",
+            "metrics": {
+                metric: {
+                    "per_condition": {
+                        "fine_tuned": {"estimate": 0.10, "ci_low": 0.05, "ci_high": 0.15},
+                        "zero_shot": {"estimate": 0.08, "ci_low": 0.03, "ci_high": 0.13},
+                        "delta_fine_tuned_minus_zero_shot": {
+                            "estimate": 0.02, "ci_low": -0.01, "ci_high": 0.05,
+                        },
+                    },
+                    "cohen_dz": 0.2,
+                    "verdict": "not distinguishable from zero (interval contains zero)",
+                }
+                for metric in ("R@1", "R@5", "R@10", "mAP@10")
+            },
+        },
+    }
+
+
+def test_every_figure_renders_a_non_empty_file(figures_script, tmp_path):
+    pytest.importorskip("matplotlib")
+
+    summary = _summary_payload()
+    failures = {
+        "category_counts": {"caption_too_generic": 120, "gallery_confusion": 80,
+                            "caption_omits_detail": 20},
+        "category_shares": {},
+    }
+    captions = {
+        "zero_shot": {"captions": [{"caption": "Birds chirping in a quiet garden"},
+                                   {"caption": "Some background noise is heard"}]},
+        "fine_tuned": {"captions": [{"caption": "A lawnmower cuts grass near a hedge"}]},
+    }
+
+    cases = [
+        (figures_script.figure_retrieval_comparison, (summary,), "retrieval.png"),
+        (figures_script.figure_condition_gap, (summary,), "gap.png"),
+        (figures_script.figure_failure_modes, (failures,), "failures.png"),
+        (figures_script.figure_caption_examples, (captions,), "captions.png"),
+    ]
+    for function, args, name in cases:
+        out = tmp_path / name
+        assert function(*args, out) is True
+        assert out.exists() and out.stat().st_size > 1000, f"{function.__name__} wrote nothing"
+
+
+def test_retrieval_figure_skips_rows_missing_a_recall_value(figures_script, tmp_path):
+    pytest.importorskip("matplotlib")
+
+    payload = {
+        "systems": [
+            {"system": "complete", "R@1": 0.1, "R@5": 0.2, "R@10": 0.3},
+            {"system": "no_r@5", "R@1": 0.1},
+        ]
+    }
+    assert figures_script.figure_retrieval_comparison(payload, tmp_path / "r.png") is True
+    # Nothing at all to plot means an explicit False, not an empty PNG.
+    assert figures_script.figure_retrieval_comparison(
+        {"systems": []}, tmp_path / "empty.png"
+    ) is False
+
+
+def test_failure_figure_normalises_to_shares(figures_script, tmp_path):
+    pytest.importorskip("matplotlib")
+
+    out = tmp_path / "f.png"
+    assert figures_script.figure_failure_modes(
+        {"category_counts": {"a": 3, "b": 1}}, out
+    ) is True
+    assert out.exists()
+
+
+def test_figures_recover_the_condition_labels_from_the_delta_key(figures_script, tmp_path):
+    """The label pair is encoded in the key, so no order may be assumed."""
+    pytest.importorskip("matplotlib")
+
+    payload = {
+        "comparison": {
+            "metrics": {
+                "R@1": {
+                    "per_condition": {
+                        "zero_shot": {"estimate": 0.1, "ci_low": 0.05, "ci_high": 0.15},
+                        "fine_tuned": {"estimate": 0.2, "ci_low": 0.15, "ci_high": 0.25},
+                        "delta_zero_shot_minus_fine_tuned": {
+                            "estimate": -0.1, "ci_low": -0.15, "ci_high": -0.05,
+                        },
+                    }
+                }
+            }
+        }
+    }
+    assert figures_script.figure_condition_gap(payload, tmp_path / "g.png") is True
+
+
+def test_collect_artefacts_picks_up_every_expected_file(figures_script, tmp_path):
+    (tmp_path / "retrieval_summary.json").write_text(
+        '{"systems": []}', encoding="utf-8"
+    )
+    (tmp_path / "captions_zero_shot_evaluation.json").write_text(
+        '{"captions": []}', encoding="utf-8"
+    )
+    (tmp_path / "failures_gemma4_e2b_zero_shot_dense.json").write_text(
+        '{"category_counts": {}}', encoding="utf-8"
+    )
+
+    summary, captions, failures = figures_script.collect_artefacts([tmp_path])
+    assert summary is not None
+    assert set(captions) == {"zero_shot"}
+    assert failures is not None
+
+
+def test_collect_artefacts_reports_nothing_when_the_directory_is_empty(figures_script, tmp_path):
+    summary, captions, failures = figures_script.collect_artefacts([tmp_path])
+    assert summary is None
+    assert captions == {}
+    assert failures is None
