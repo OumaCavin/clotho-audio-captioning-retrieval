@@ -311,10 +311,20 @@ class ExperimentPipeline:
         report.save(path)
         return path
 
-    def write_cost_report(self, extra: dict[str, Any] | None = None) -> Path:
-        """Write the accumulated per-stage cost report and return its path."""
+    def write_cost_report(
+        self,
+        extra: dict[str, Any] | None = None,
+        name: str = "compute_cost.json",
+    ) -> Path:
+        """Write the accumulated per-stage cost report and return its path.
+
+        Several scripts share one output directory, and each starts a fresh
+        pipeline, so a single fixed filename would have each run overwrite the
+        previous one's measurements. ``name`` lets a caller write to its own
+        file so the costs accumulate across the run instead of colliding.
+        """
         from .analysis.compute_cost import save_cost_report
 
-        path = self.output_dir / "compute_cost.json"
+        path = self.output_dir / name
         save_cost_report(path, self.costs, extra=extra)
         return path

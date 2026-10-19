@@ -148,7 +148,14 @@ def main() -> int:
             if example["missing_terms"]:
                 print(f"    missing terms: {', '.join(example['missing_terms'])}")
 
-    cost_path = pipeline.write_cost_report(extra={"failure_report": str(report_path)})
+    # This script re-runs retrieval to recover the query embeddings the failure
+    # categories are computed from, and that retrieval is a separate bill from
+    # the one run_retrieval_eval.py measured. Naming the file keeps the two
+    # reports side by side instead of one silently replacing the other.
+    cost_path = pipeline.write_cost_report(
+        extra={"failure_report": str(report_path)},
+        name="compute_cost_failure_analysis.json",
+    )
     print(f"\nCost report written to {cost_path}")
     return 0
 

@@ -170,6 +170,45 @@ def test_environment_fingerprint_is_serialisable() -> None:
     assert "torch" in fingerprint["packages"]
 
 
+def test_cost_reports_from_two_scripts_do_not_overwrite_each_other(
+    tmp_path: Path,
+) -> None:
+    """Two scripts share one output directory and one default filename.
+
+    The evaluation and failure-analysis scripts each start a fresh pipeline, so
+    with a single fixed name whichever ran last would silently replace the
+    other's measurements. A named report is what keeps both bills on record.
+    """
+    import dataclasses
+    import json
+
+    from clotho_retrieval.pipeline import ExperimentPipeline
+
+    config = dataclasses.replace(
+        load_config(None), output_dir=str(tmp_path)
+    )
+    pipeline = ExperimentPipeline(config)
+
+    pipeline.costs.append(
+        StageCost.from_measurement(stage="retrieval_dense", wall_clock_s=42.0, n_items=5)
+    )
+    evaluation_path = pipeline.write_cost_report()
+
+    pipeline.costs = [
+        StageCost.from_measurement(stage="retrieval_dense", wall_clock_s=99.0, n_items=5)
+    ]
+    failure_path = pipeline.write_cost_report(name="compute_cost_failure_analysis.json")
+
+    assert evaluation_path != failure_path
+    assert evaluation_path.name == "compute_cost.json"
+
+    evaluation = json.loads(evaluation_path.read_text(encoding="utf-8"))
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    # The first report still carries its own measurement, not the second run's.
+    assert evaluation["stages"][0]["wall_clock_s"] == pytest.approx(42.0)
+    assert failure["stages"][0]["wall_clock_s"] == pytest.approx(99.0)
+
+
 # -- configuration -----------------------------------------------------------
 
 
