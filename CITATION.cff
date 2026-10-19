@@ -1,0 +1,47 @@
+cff-version: 1.2.0
+title: Text-to-audio retrieval built on audio captioning with Gemma 4 E2B
+message: >-
+  If you use this software or the results it produces, please cite it as below.
+type: software
+authors:
+  - family-names: Otieno
+    given-names: Cavin
+  - family-names: Gayanukaa
+    given-names: Gayanukaa
+repository-code: "https://github.com/OumaCavin/clotho-audio-captioning-retrieval"
+url: "https://github.com/OumaCavin/clotho-audio-captioning-retrieval"
+license: MIT
+abstract: >-
+  A study of how close a caption-based text-to-audio retrieval pipeline can get
+  to dedicated audio-text retrieval. Gemma 4 E2B captions every clip in the
+  Clotho v2.1 evaluation split, and those generated captions form the retrieval
+  gallery. The pipeline is run zero-shot and LoRA fine-tuned, differing in
+  nothing but the weights, and reported with cluster-bootstrap confidence
+  intervals, per-stage compute cost, and a categorised failure analysis.
+keywords:
+  - audio-retrieval
+  - audio-captioning
+  - clotho
+  - gemma
+  - contrastive-learning
+  - fine-tuning
+references:
+  - type: dataset
+    title: "Clotho v2.1"
+    doi: "10.5281/zenodo.4783391"
+    url: "https://zenodo.org/records/4783391"
+    authors:
+      - name: "Clotho: A Dataset for Imitation Learning"
+  - type: article
+    title: "Contrastive Language-Audio Pretraining, With Text-to-Audio Retrieval and Zero-Shot Application"
+    doi: "10.48550/arXiv.2211.06687"
+    url: "https://arxiv.org/abs/2211.06687"
+    authors:
+      - family-names: Wu
+        given-names: Yusong
+      - family-names: Chen
+        given-names: Ke
+      - family-names: Tian
+        given-names: Yu
+      - family-names: Xie
+        given-names: Yutian

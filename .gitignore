@@ -80,6 +80,8 @@ logs/
 
 # Generated evaluation artefacts. Results tables that belong in the report are
 # committed explicitly under reports/.
+results/
+figures/
 results_tmp/
 *.tmp
 

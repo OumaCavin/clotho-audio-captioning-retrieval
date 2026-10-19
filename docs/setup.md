@@ -1,0 +1,94 @@
+# Setup
+
+Two ways to run this: a Colab GPU runtime (the notebook does everything for
+you), or a local environment.
+
+## Colab
+
+Open `notebooks/clotho_audio_captioning_retrieval.ipynb` and set the runtime to a
+GPU accelerator (`Runtime > Change runtime type > T4` at minimum). The notebook
+installs dependencies, mounts Google Drive, clones the repository and runs the
+pipeline in order.
+
+Set `FAST_MODE = True` in the first code cell for a roughly 40-minute subset
+rehearsal. Set it to `False` for the real run, which is a multi-hour job. The
+report is written from the full run.
+
+Everything is written under Google Drive so a disconnect costs one stage rather
+than the whole run. If Drive is unavailable the notebook falls back to the local
+Colab filesystem, which still works within a single session.
+
+## Local
+
+```bash
+git clone https://github.com/OumaCavin/clotho-audio-captioning-retrieval.git
+cd clotho-audio-captioning-retrieval
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[gpu,retrieval,metrics,dev]"
+```
+
+The extras are split so the CPU-only parts stay installable without a GPU
+toolchain: metrics, retrieval scoring, statistics and plots have no GPU
+dependency, and the test suite runs without one.
+
+### The version floors are requirements, not suggestions
+
+```
+transformers >= 5.5.2
+peft         >= 0.19.0
+trl          >= 1.4.0
+```
+
+| Floor | What installing below it actually breaks |
+|---|---|
+| `transformers >= 5.5.2` | No Gemma 4 support. Also fixes the `use_cache=False` KV-cache corruption bug and a spurious `mm_token_type_ids` requirement during training. |
+| `peft >= 0.19.0` | Older releases raise on `Gemma4ClippableLinear` and lack the Gemma 4 aware default target modules. |
+| `trl >= 1.4.0` | Chunked cross-entropy, which matters given E2B's large per-layer embedding tables. |
+
+`check_dependency_versions()` raises at the start of a run if any of these is
+unsatisfied, because a version that is merely "recent" is not sufficient for
+correct fine-tuning.
+
+## Hardware
+
+| Stage | Minimum | Comfortable |
+|---|---|---|
+| Inference (captioning) | T4, 16 GB | A100, 40 GB |
+| LoRA fine-tuning | T4, 16 GB | A100, 40 GB |
+| Retrieval and metrics | CPU is fine | - |
+
+E2B stores 5.1B parameters on disk despite the "2B effective" label, because
+each of the 35 decoder layers carries its own embedding lookup tables. Sizing
+hardware from the 2B figure understates the footprint substantially; Google
+reports about 11.4 GB for bf16 inference including roughly 20% overhead.
+
+`bfloat16` is used on every GPU. `fp16` has too narrow a range and overflows on a
+T4 during fine-tuning.
+
+## Verifying the install
+
+```bash
+python -c "from clotho_retrieval.constants import MIN_TRANSFORMERS_VERSION; print(MIN_TRANSFORMERS_VERSION)"
+python scripts/download_clotho.py --metadata-only --splits evaluation
+python -m pytest tests/ -q
+```
+
+The test suite needs no GPU and no dataset: it exercises the Clotho parsers
+against the quirks of the real files, audio resampling, rank tie-breaking, the
+cluster bootstrap, the failure categories and the figure renderers. A green suite
+means the parts that fail quietly are covered; it does not mean the model
+downloads.
+
+## Common failures
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| Captions unrelated to the audio, training loss near 2-3 | `processor.save_pretrained()` strips the feature extractor, so audio tokens are dropped | `verify_processor()` raises at load; do not reload a saved processor |
+| Generated captions ignore the clip entirely | `SFTTrainer` drops the audio columns | `remove_unused_columns: false` plus the initial-loss sanity check |
+| Corrupted attention during training | `use_cache=False` with gradient checkpointing | leave `use_cache` at `True` |
+| PEFT raises on `Gemma4ClippableLinear` | trying to tune the audio encoder | `tune_audio_encoder: false`; leave `target_modules` unset |
+| LoRA save is unusable after training | DeepSpeed ZeRO-3 scatters the adapter shards | do not use ZeRO-3 here |
+| Scores look plausible but the gallery is wrong | Protocol A numbers quoted as Protocol B | the protocol string is recorded in every result file |
+
+The last one produces no error at all. It is the reason every result file carries
+its protocol and split.
