@@ -8,7 +8,6 @@ signal that should produce it.
 from __future__ import annotations
 
 import numpy as np
-import pytest
 
 from clotho_retrieval.analysis.failures import (
     FailureCategory,
@@ -133,7 +132,7 @@ def _report_for(ranks: list[int]) -> FailureReport:
     }
     return failure_report(
         np.asarray(ranks),
-        [f"clip{i % 3}" for i in range(n)],
+        clip_ids,
         [f"a query describing clip {i % 3} in detail" for i in range(n)],
         captions,
         ["clip0", "clip1", "clip2"],

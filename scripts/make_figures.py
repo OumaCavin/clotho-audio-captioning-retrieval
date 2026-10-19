@@ -183,7 +183,7 @@ def figure_condition_gap(payload: dict[str, Any], out: Path) -> bool:
     # having to inspect the error bar.
     colours = [
         PALETTE[0] if lo <= 0.0 <= hi else (PALETTE[2] if hi > 0 else PALETTE[1])
-        for lo, hi in zip(lows, highs)
+        for lo, hi in zip(lows, highs, strict=False)
     ]
     axes[0].bar(positions, estimates, color=colours, alpha=0.85)
     axes[0].errorbar(
@@ -256,7 +256,7 @@ def figure_failure_modes(report: dict[str, Any], out: Path) -> bool:
 
     shares = [v / total for v in values]
     axes[1].barh(positions, shares, color=PALETTE[1], alpha=0.85)
-    for position, share in zip(positions, shares):
+    for position, share in zip(positions, shares, strict=False):
         axes[1].text(share, position, f" {share:.1%}", va="center", fontsize=7.5)
     axes[1].set_xlabel("Share of failures")
     axes[1].set_title("Where the failures go")

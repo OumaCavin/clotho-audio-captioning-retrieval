@@ -11,12 +11,13 @@ import json
 import logging
 import re
 import time
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Sequence
+from typing import Any
 
-from ..analysis.compute_cost import Stopwatch, StageCost
+from ..analysis.compute_cost import StageCost, Stopwatch
 from ..config import CaptionConfig, DataConfig
 from ..constants import GEMMA_EXPECTED_SAMPLE_RATE
 from ..data.audio import assert_gemma_compatible, load_audio
@@ -101,7 +102,7 @@ class CaptionRun:
         return path
 
     @classmethod
-    def load(cls, path: Path | str) -> "CaptionRun":
+    def load(cls, path: Path | str) -> CaptionRun:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         run = cls(
             stage=payload["stage"],

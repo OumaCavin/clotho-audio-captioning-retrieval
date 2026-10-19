@@ -18,7 +18,8 @@ Two encoders serve different purposes:
 from __future__ import annotations
 
 import logging
-from typing import Any, Sequence
+from collections.abc import Sequence
+from typing import Any
 
 import numpy as np
 
@@ -55,7 +56,7 @@ class SentenceEncoder:
         self._model: Any = None
         self._device = device
 
-    def load(self) -> "SentenceEncoder":
+    def load(self) -> SentenceEncoder:
         if self._model is None:
             from sentence_transformers import SentenceTransformer
 
@@ -112,7 +113,7 @@ class AudioTextEncoder:
         self._model: Any = None
         self._processor: Any = None
 
-    def load(self) -> "AudioTextEncoder":
+    def load(self) -> AudioTextEncoder:
         if self._model is None:
             from transformers import ClapModel, ClapProcessor
 

@@ -18,14 +18,13 @@ from clotho_retrieval.analysis.compute_cost import (
     markdown_cost_table,
     total_cost,
 )
-from clotho_retrieval.captioning.prompts import PROMPTS, build_messages
 from clotho_retrieval.captioning.generate import clean_caption
+from clotho_retrieval.captioning.prompts import PROMPTS, build_messages
 from clotho_retrieval.config import Config, load_config
 from clotho_retrieval.metrics.caption_metrics import (
     expected_score_ranges,
     flag_out_of_range,
 )
-
 
 # -- caption post-processing -------------------------------------------------
 

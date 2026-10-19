@@ -16,8 +16,9 @@ comparison.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -50,7 +51,7 @@ class BootstrapResult:
         payload["ci_width"] = self.width
         return payload
 
-    def overlaps(self, other: "BootstrapResult") -> bool:
+    def overlaps(self, other: BootstrapResult) -> bool:
         """Whether two intervals overlap.
 
         Overlap is a weak test and is easy to over-read: two intervals that

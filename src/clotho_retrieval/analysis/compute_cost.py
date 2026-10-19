@@ -20,9 +20,10 @@ from __future__ import annotations
 import json
 import platform
 import time
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 from ..constants import GPU_HOURLY_USD
 
@@ -41,7 +42,7 @@ class Stopwatch:
     start_time: float | None = None
     elapsed_s: float = 0.0
 
-    def start(self) -> "Stopwatch":
+    def start(self) -> Stopwatch:
         self.start_time = time.perf_counter()
         return self
 
@@ -52,7 +53,7 @@ class Stopwatch:
         self.start_time = None
         return self.elapsed_s
 
-    def __enter__(self) -> "Stopwatch":
+    def __enter__(self) -> Stopwatch:
         return self.start()
 
     def __exit__(self, *exc: object) -> None:
@@ -147,8 +148,8 @@ class StageCost:
         return payload
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "StageCost":
-        known = {f for f in cls.__dataclass_fields__}
+    def from_dict(cls, payload: dict[str, Any]) -> StageCost:
+        known = set(cls.__dataclass_fields__)
         return cls(**{k: v for k, v in payload.items() if k in known})
 
     @classmethod
@@ -164,7 +165,7 @@ class StageCost:
         audio_seconds: float = 0.0,
         gpu_name: str | None = None,
         notes: str = "",
-    ) -> "StageCost":
+    ) -> StageCost:
         return cls(
             stage=stage,
             wall_clock_s=wall_clock_s,

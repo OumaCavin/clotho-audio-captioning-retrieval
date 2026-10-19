@@ -15,9 +15,10 @@ import json
 import logging
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -60,7 +61,7 @@ class BM25Index:
     idf: dict[str, float] = field(default_factory=dict)
 
     @classmethod
-    def build(cls, keys: Sequence[str], texts: Sequence[str], **kwargs: Any) -> "BM25Index":
+    def build(cls, keys: Sequence[str], texts: Sequence[str], **kwargs: Any) -> BM25Index:
         index = cls(keys=list(keys), **kwargs)
         for text in texts:
             index.doc_freqs.append(Counter(tokenize(text)))
@@ -137,7 +138,7 @@ class CaptionIndex:
         *,
         text_encoder: Any = None,
         enable_bm25: bool = True,
-    ) -> "CaptionIndex":
+    ) -> CaptionIndex:
         """Build an index, embedding captions when an encoder is supplied."""
         missing = [c for c in clip_ids if c not in captions]
         if missing:
@@ -197,7 +198,7 @@ class CaptionIndex:
         return path
 
     @classmethod
-    def load(cls, path: Path | str, *, rebuild_bm25: bool = True) -> "CaptionIndex":
+    def load(cls, path: Path | str, *, rebuild_bm25: bool = True) -> CaptionIndex:
         """Reload an index saved by :meth:`save`."""
         path = Path(path)
         meta = json.loads(path.with_suffix(".captions.json").read_text(encoding="utf-8"))

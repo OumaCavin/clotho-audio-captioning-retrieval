@@ -278,10 +278,11 @@ def _coerce(cls: type, payload: dict[str, Any] | None) -> Any:
         return cls()
     kwargs = _filter_kwargs(cls, payload)
     # Tuple-typed fields arrive from YAML as lists. ``dataclasses.fields``
-    # yields Field objects, so the attribute name is read off the field.
-    for field in dataclasses.fields(cls):
-        if "tuple" in str(field.type) and isinstance(kwargs.get(field.name), list):
-            kwargs[field.name] = tuple(kwargs[field.name])
+    # yields Field objects, so the attribute name is read off the field. The
+    # loop variable is named ``spec`` so it does not shadow ``dataclasses.field``.
+    for spec in dataclasses.fields(cls):
+        if "tuple" in str(spec.type) and isinstance(kwargs.get(spec.name), list):
+            kwargs[spec.name] = tuple(kwargs[spec.name])
     return cls(**kwargs)
 
 

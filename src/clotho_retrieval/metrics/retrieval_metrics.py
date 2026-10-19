@@ -19,8 +19,9 @@ every result produced by this module records which protocol produced it.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -174,7 +175,7 @@ def compute_retrieval_metrics(
         query_clips = np.asarray(query_clip_ids, dtype=object)
         for k in sorted(set(recall_at)):
             best_rank_per_clip: dict[str, float] = {}
-            for clip, rank in zip(query_clips, ranks):
+            for clip, rank in zip(query_clips, ranks, strict=False):
                 current = best_rank_per_clip.get(clip)
                 if current is None or rank < current:
                     best_rank_per_clip[clip] = float(rank)

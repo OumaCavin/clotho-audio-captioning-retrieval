@@ -22,8 +22,9 @@ Two practical cautions carried into this module:
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +55,9 @@ class CaptionMetrics:
 def _check_aac_metrics_available() -> tuple[Any, str] | None:
     """Import the reference metric suite, or explain why it is unavailable."""
     try:
-        import aac_metrics
-
         from importlib.metadata import version
+
+        import aac_metrics
 
         return aac_metrics, version("aac-metrics")
     except Exception as exc:  # pragma: no cover - depends on optional install
@@ -245,10 +246,10 @@ def _run_fallback_metrics(
     references: Mapping[str, Sequence[str]],
 ) -> None:
     """Compute the metrics available without the reference suite."""
+    from importlib.metadata import version
+
     import numpy as np
     from torchmetrics.text import BLEUScore, ROUGEScore
-
-    from importlib.metadata import version
 
     result.implementations.setdefault("torchmetrics", version("torchmetrics"))
 
@@ -268,7 +269,7 @@ def _run_fallback_metrics(
     try:
         rouge = ROUGEScore(rouge_type="rougeL")
         scores = []
-        for candidate, refs in zip(flat_candidates, flat_references):
+        for candidate, refs in zip(flat_candidates, flat_references, strict=False):
             scores.append(float(rouge(candidate, refs)))
         result.metrics["ROUGE_L"] = float(np.mean(scores))
     except Exception as exc:
@@ -292,8 +293,9 @@ def _add_bertscore(
 ) -> None:
     """Add BERTScore F1 with the Clotho-appropriate settings."""
     try:
-        import bert_score
         from importlib.metadata import version
+
+        import bert_score
 
         result.implementations.setdefault("bert-score", version("bert-score"))
 

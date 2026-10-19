@@ -28,8 +28,9 @@ import argparse
 import json
 import logging
 import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -227,7 +228,7 @@ def main() -> int:
     per_condition_scores: dict[str, dict[str, np.ndarray]] = {}
     query_groups: dict[str, list[str]] = {}
 
-    for condition, caption_file in zip(args.conditions, caption_files):
+    for condition, caption_file in zip(args.conditions, caption_files, strict=False):
         logger.info("Evaluating condition %s from %s", condition, caption_file)
         path, evaluations = pipeline.retrieve(
             caption_file,
