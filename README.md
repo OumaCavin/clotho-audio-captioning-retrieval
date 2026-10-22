@@ -69,9 +69,12 @@ whose caches land at home dies part way through with
 When the stack is installed, the script verifies it rather than
 assuming it. `pip check` reports three dependency conflicts, and each one
 is classified separately with the reason it is harmless; anything else
-fails the install. The script then imports the metric stack and checks
-the exact names it uses, because a declaration that cannot be satisfied
-says nothing about whether the code runs.
+fails the install. The script also checks that the installed numpy and
+pyarrow can be used together, because pyarrow 26 refuses numpy 1 from
+inside its compiled module and no package metadata says so. It then
+imports the metric stack and checks the exact names it uses, because a
+declaration that cannot be satisfied says nothing about whether the code
+runs.
 
 `run_pipeline_chui.sh` runs the eight stages as a resumable Slurm job. It
 asks for the `gpulong` partition, which allows four days; `gpu1` allows
@@ -144,9 +147,10 @@ python scripts/verify_environment.py
 
 `pip check` reports three conflicts afterwards. It classifies each one
 separately, accepts the three that are accounted for with the reason each
-is harmless, and fails on anything else. It then imports the metric stack
-and checks the names it uses, which is the part that actually settles
-whether the deliberately broken declarations matter.
+is harmless, and fails on anything else. It then checks that the installed
+numpy and pyarrow can be used together, and imports the metric stack and
+checks the names it uses, which is the part that actually settles whether
+the deliberately broken declarations matter.
 
 Clotho is open access from Zenodo (record 4783391). No account, no licence
 click-through, about 7 GiB.
@@ -186,6 +190,7 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | `No matching distribution found for pythonwrench` during setup | every release in `aac-metrics`' own `>=0.3.0,<0.4.0` range has been yanked from PyPI, so the range selects nothing | the pin is moved to `>=0.4.3,<0.5.0`, the oldest range that still resolves |
 | The setup script reports one conflict while `pip check` printed three | the old check looked for the word `msclap` anywhere in the output, so it accepted every conflict in that family and then named only one | every line is classified separately, each known conflict carries its reason, and an unknown one fails the install |
 | `ModuleNotFoundError: No module named 'clotho_retrieval.data'` after a fresh clone | a `.gitignore` pattern with no leading slash matches at any depth, so `data/` excluded `src/clotho_retrieval/data/` | the directory patterns are anchored with `/`, and `tests/test_repository_layout.py` fails if a source module is untracked |
+| `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4` | pyarrow 26.0.0 refuses numpy 1.x from inside its compiled module, and the requirement is not in its metadata, so nothing installs it differently | pyarrow is capped below 26.0.0 in the constraints, and the pair is checked by version before the metric stack is imported |
 | fp16 overflow on a T4 | narrow range | `bfloat16` on every GPU |
 | Scores look plausible, gallery is wrong | Protocol A numbers quoted as Protocol B | protocol string recorded in every result file |
 

@@ -126,6 +126,50 @@ matters, so the report says which versions pip actually chose rather
 than leaving the reader to ask. `--skip-imports` restricts it to the
 classification alone.
 
+### pyarrow 26 cannot be imported under numpy 1
+
+The install keeps `numpy` on the 1.x line and caps `pyarrow` below
+`26.0.0`. The reason is not obvious, and it is the one dependency problem
+in this project that no tool reports.
+
+pyarrow 26.0.0 added a check to `pyarrow/lib.pyx`:
+
+```python
+# fmt: off
+# Initialize NumPy C API only if numpy was able to be imported
+if np is not None:
+    if int(np.__version__.partition('.')[0]) < 2:
+        raise ImportError(
+            f"pyarrow requires NumPy 2.0 or newer, found {np.__version__}"
+        )
+    arrow_init_numpy()
+# fmt: on
+```
+
+The requirement lives in the compiled module, not in the package metadata.
+pyarrow from 18.1.0 onwards declares no numpy requirement at all, so pip
+installs the pair without a word, `pip check` says nothing about it, and
+the failure appears only when something imports pyarrow:
+
+```
+ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4
+```
+
+pyarrow 25.0.1 is the newest release that imports under numpy 1.x, and it
+satisfies the `pyarrow>=24.0.0` that `datasets` 5.1.0 asks for, so the
+cap costs nothing.
+
+numpy stays on the 1.x line because every package in the stack accepts it.
+`datasets`, `transformers`, `sentence-transformers`, `scikit-learn`,
+`librosa`, `numba`, `pandas` and `scipy` all declare support for numpy 1,
+and `msclap` declares `numpy<2.0.0` outright. Moving the whole scientific
+stack to numpy 2 would change the numbers the scores come from, to fix a
+problem that one transitive package can be capped out of.
+
+`scripts/verify_environment.py` checks the pair by version, so the
+combination is reported with its cause instead of surfacing as an
+`ImportError` from the middle of a metric run.
+
 ### The version floors are requirements, not suggestions
 
 ```
@@ -171,10 +215,11 @@ python -m pytest tests/ -q
 
 The first command is the one that matters most after an install. It
 classifies the `pip check` conflicts, fails on any that is not one of the
-three accounted for, and then imports the metric stack and checks the
-names it uses. Everything after it checks a different thing: the second
-is the version floor, the third is that the released CSVs parse, and the
-last is the suite.
+three accounted for, checks that the installed numpy and pyarrow can be
+used together, and then imports the metric stack and checks the names it
+uses. Everything after it checks a different thing: the second is the
+version floor, the third is that the released CSVs parse, and the last is
+the suite.
 
 The test suite needs no GPU and no dataset: it exercises the Clotho parsers
 against the quirks of the real files, audio resampling, rank tie-breaking, the

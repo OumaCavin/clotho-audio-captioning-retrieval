@@ -65,7 +65,7 @@ the eight stages.
 | 2 | Creates the scratch directory tree |
 | 3 | Finds the repository and links `data`, `results`, `runs`, `figures` and `logs` into scratch |
 | 4 | Creates the `clotho_retrieval` conda environment under scratch with Python 3.12 |
-| 5 | Installs the dependency stack, classifies the dependency conflicts and proves the metric stack imports |
+| 5 | Installs the dependency stack, caps pyarrow below the release that refuses numpy 1, classifies the dependency conflicts and proves the metric stack imports |
 | 6 | Writes `chui_env.sh`, which redirects every cache into scratch |
 | 7 | Verifies the install on a compute node through `srun` |
 | 8 | Downloads the Clotho metadata and checks that it parses |
@@ -205,6 +205,12 @@ all three are still there in transformers 5.
 A constraints file, written to `~/scratch/clotho_retrieval/constraints.txt`,
 keeps every pip call from replacing the CUDA build of torch with the default
 PyPI one, and keeps numpy on the 1.x line that the older audio stack expects.
+It also caps pyarrow below 26.0.0. pyarrow 26 refuses to import under
+numpy 1 from inside its compiled module, and the requirement is not in its
+package metadata, so pip installs the pair happily, `pip check` says
+nothing about it, and the failure appears only when something imports
+pyarrow. pyarrow 25.0.1 is the newest release that imports under numpy 1,
+and it satisfies the `pyarrow>=24.0.0` that `datasets` 5.1.0 asks for.
 
 `pip check` reports three conflicts afterwards, not one. The `msclap`
 `transformers` pin is deliberate; the `msclap` `librosa` pin is stale
@@ -213,7 +219,8 @@ metadata that is never exercised, because msclap's audio path uses
 that PyPI has yanked, so it selects nothing. The setup script runs
 `scripts/verify_environment.py`, which classifies each line separately,
 accepts those three with the reason each one is harmless, fails on
-anything else, and then imports the metric stack to prove the resolved
+anything else, checks that the installed numpy and pyarrow can be used
+together, and then imports the metric stack to prove the resolved
 versions actually work.
 
 That last part is the point. The conflicts are statements about
@@ -345,7 +352,8 @@ home filesystem.
 | The job is killed before the fine-tune ends | the wall clock of the partition is shorter than the request | `gpulong` allows four days, `gpu1` only one; the job log prints both numbers |
 | `FileNotFoundError: No LoRA adapter` | the fine-tune stage has not finished | check `runs/gemma4-e2b-lora/adapter_config.json` |
 | `transformers` below 5.5.2 in the job | the environment was built by hand | re-run `./setup_chui.sh --recreate` |
-| The setup stops at "the environment did not pass scripts/verify_environment.py" | a dependency conflict that is not one of the three known ones, or a name the metric stack needs is missing | the report names the line or the name; a new conflict means a new release changed a declaration, so look at it before accepting it |
+| The setup stops at "the environment did not pass scripts/verify_environment.py" | a dependency conflict that is not one of the three known ones, a name the metric stack needs is missing, or a numpy and pyarrow that cannot be used together | the report names the line, the name or the pair; a new conflict means a new release changed a declaration, so look at it before accepting it |
+| `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4` | pyarrow 26.0.0 refuses numpy 1 from inside its compiled module, and it says so in no metadata, so nothing warns about it at install time | the install caps pyarrow below 26.0.0; re-run `./setup_chui.sh`, and the report names the pair if it is still wrong |
 | The job dies with "Device or resource busy" | the shared-memory allocator on a shared node | `chui_env.sh` sets `TORCH_LOADER_SHM_DISABLE=1`; make sure it is sourced |
 | The download stalls at 0 bytes | the transfer was interrupted | Zenodo honours range requests, so re-running resumes rather than restarting |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
