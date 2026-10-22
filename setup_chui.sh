@@ -477,18 +477,21 @@ pip_install install "${PIP_ARGS[@]}" \
   "torchlibrosa>=0.1.0,<0.2.0" \
   "scikit-learn>=1.3.1"
 
-print_step "Checking the environment"
-# pip check reports the one conflict that is deliberate: msclap asks for
-# transformers<5.0.0, and transformers 5.x is required for Gemma 4. Every
-# other line would be a real problem.
-PIP_CHECK_OUTPUT="$(python -m pip check 2>&1 || true)"
-print_info "${PIP_CHECK_OUTPUT}"
-if printf '%s' "${PIP_CHECK_OUTPUT}" | grep -q "msclap"; then
-  print_success "The only reported conflict is the deliberate msclap transformers pin"
-elif [ -n "${PIP_CHECK_OUTPUT}" ]; then
-  print_warning "pip check reported something other than the known msclap pin; read it above"
+print_step "Verifying the environment"
+# pip check compares the declared requirements of the installed packages with
+# each other. Three of the conflicts it reports are deliberate, and the old
+# check here treated any line mentioning msclap as the expected one, so a
+# second and third conflict were reported and then waved through.
+#
+# scripts/verify_environment.py classifies every line instead: the three
+# conflicts that are known are accepted with the reason they are harmless,
+# and anything else fails the install. It then imports the metric stack,
+# because a declaration that cannot be satisfied says nothing about whether
+# the code runs, and the resolved versions are the ones that decide that.
+if python "${REPO_DIR}/scripts/verify_environment.py"; then
+  print_success "The dependency conflicts are the expected ones and the metric stack imports"
 else
-  print_success "pip check is clean"
+  die "The environment did not pass scripts/verify_environment.py. Read the report above."
 fi
 
 print_step "Verifying the modelling stack version floors"
