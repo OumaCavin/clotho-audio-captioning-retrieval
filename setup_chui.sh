@@ -401,7 +401,17 @@ fi
 
 # Activate by path. A conda environment created with -p is not registered
 # under its name, so activating by name would fail.
-conda activate "${CONDA_ENV_PATH}" || die "Could not activate ${CONDA_ENV_PATH}"
+#
+# `conda activate` needs the conda shell function, which the activate script
+# above provides. When the fallback found conda as a plain executable
+# instead, the function is not there and the call fails with "Run 'conda
+# init' before 'conda activate'". Putting the environment's bin directory
+# on PATH is all that is needed from here on, so it is the fallback.
+if ! conda activate "${CONDA_ENV_PATH}" 2>/dev/null; then
+  print_warning "conda activate failed; putting the environment on PATH instead"
+  export PATH="${CONDA_ENV_PATH}/bin:${PATH}"
+  export CONDA_PREFIX="${CONDA_ENV_PATH}"
+fi
 print_success "Active environment: ${CONDA_ENV_NAME} (${CONDA_PREFIX})"
 python --version
 
@@ -544,6 +554,22 @@ export CLOTHO_CONDA_ENV_NAME="${CONDA_ENV_NAME}"
 export CLOTHO_CONDA_ENV_PATH="${CONDA_ENV_PATH}"
 export CLOTHO_REPO_DIR="${REPO_DIR}"
 
+# The environment's bin directory goes on PATH, and CONDA_PREFIX points at
+# the environment.
+#
+# This is what activating a conda environment does, and doing it here is
+# what makes the environment usable everywhere. `conda activate` needs the
+# conda shell function, and a non-interactive shell has not loaded it, so a
+# batch job that called it died with "conda: command not found" and then
+# with "python: command not found". The bin directory on PATH works in every
+# shell: an interactive one, a batch one, and the srun of the compute node
+# check.
+case ":\${PATH}:" in
+  *":${CONDA_ENV_PATH}/bin:"*) ;;
+  *) export PATH="${CONDA_ENV_PATH}/bin:\${PATH}" ;;
+esac
+export CONDA_PREFIX="${CONDA_ENV_PATH}"
+
 export HF_HOME="${SCRATCH_ROOT}/cache/huggingface"
 export HUGGINGFACE_HUB_CACHE="${SCRATCH_ROOT}/cache/huggingface/hub"
 export HF_HUB_DISABLE_TELEMETRY=1
@@ -596,11 +622,12 @@ else
        --job-name=clotho-verify \
        bash -c "
          source '${ENV_FILE}'
-         conda activate '${CONDA_ENV_PATH}'
          echo
          nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
          echo
          python - <<'PYEOF'
+import sys
+print('python', sys.version.split()[0], sys.executable)
 import torch
 print('torch', torch.__version__)
 print('cuda available', torch.cuda.is_available())
@@ -682,7 +709,8 @@ ${C_BLUE}Next steps${C_RESET}
 
   # 1. load the environment and the scratch redirections
   source ${ENV_FILE}
-  conda activate ${CONDA_ENV_PATH}
+  # The file above puts the environment's bin directory on PATH, so the
+  # environment is ready and there is nothing left to activate.
 
   # 2. run the whole pipeline as a batch job
   cd ${REPO_DIR}

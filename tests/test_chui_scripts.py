@@ -27,9 +27,11 @@ re-implementing any of it.
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -370,6 +372,211 @@ def test_the_configs_the_batch_script_uses_all_exist() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The environment activation
+# ---------------------------------------------------------------------------
+
+
+def _conda_activate_calls(path: Path) -> list[list[str]]:
+    """Every place where ``conda activate`` is run as a command.
+
+    The comments that mention the command are not commands, so the script is
+    read through the same tokeniser the other checks use.
+    """
+    calls = []
+    for tokens in _logical_commands(path):
+        for index, token in enumerate(tokens):
+            if token != "conda":
+                continue
+            if index + 1 < len(tokens) and tokens[index + 1] == "activate":
+                calls.append(tokens[index:])
+                break
+    return calls
+
+
+def _env_file_body() -> str:
+    """The here-document that ``setup_chui.sh`` writes into the environment file."""
+    text = SETUP.read_text(encoding="utf-8")
+    body = text.split('cat > "${ENV_FILE}" <<EOF', 1)
+    assert len(body) == 2, "the setup script does not write an environment file"
+    return body[1].split("\nEOF", 1)[0]
+
+
+def _rendered_env_file(scratch_root: Path, env_path: Path, repo_dir: Path) -> str:
+    """The environment file with its paths filled in.
+
+    The file is written from a here-document, so the paths are expanded when
+    it is written and the ones that are meant to be read when it is sourced
+    are escaped. This fills them in the way the shell would.
+    """
+    body = _env_file_body()
+    body = body.replace("${SCRATCH_ROOT}", str(scratch_root))
+    body = body.replace("${CONDA_ENV_NAME}", "clotho_retrieval")
+    body = body.replace("${CONDA_ENV_PATH}", str(env_path))
+    body = body.replace("${REPO_DIR}", str(repo_dir))
+    # The here-document is not quoted, so a backslash before a dollar sign
+    # is dropped and the variable it names is left for the shell that
+    # sources the file. That is what makes PATH expand at source time
+    # rather than at write time, and the rendering has to keep it.
+    body = body.replace("\\${", "${")
+    return body
+
+
+def _fake_environment(root: Path) -> tuple[Path, Path]:
+    """A directory that looks like an installed conda environment.
+
+    The ``python`` in it answers ``--version`` and fails on anything else,
+    which is enough for the shell to choose it and for the preflight to
+    report a missing torch rather than a missing interpreter.
+    """
+    env_path = root / "conda_local" / "envs" / "clotho_retrieval"
+    bin_dir = env_path / "bin"
+    bin_dir.mkdir(parents=True)
+    python = bin_dir / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  --version) echo "Python 3.12.15" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    return env_path, python
+
+
+def test_the_batch_script_does_not_activate_conda() -> None:
+    """``conda activate`` needs the conda shell function, and a job has not
+    loaded it.
+
+    The first batch job died in its first second with "conda: command not
+    found", and then with "python: command not found", because the
+    environment's bin directory was never on PATH. The environment goes on
+    PATH instead, which is the part of the activation a script needs.
+    """
+    assert not _conda_activate_calls(PIPELINE), (
+        "the batch script calls conda activate, which does not work in a "
+        "non-interactive shell"
+    )
+
+
+def test_the_environment_file_puts_the_environment_on_path() -> None:
+    """The environment file is what the job sources, so it is what has to
+    make the environment findable.
+
+    The activation is the environment's bin directory at the front of PATH.
+    Anything less and a shell that has not loaded conda cannot find the
+    interpreter the whole pipeline runs on.
+    """
+    body = _env_file_body()
+    assert 'export PATH="${CONDA_ENV_PATH}/bin:' in body, (
+        "the environment file does not put the environment on PATH"
+    )
+    assert 'export CONDA_PREFIX="${CONDA_ENV_PATH}"' in body
+
+
+def test_the_environment_file_finds_the_python_in_a_bare_shell() -> None:
+    """The check that would have caught the failed job.
+
+    A Slurm job runs a non-interactive shell with nothing on PATH but the
+    system utilities. The environment file is sourced there, and the
+    environment's own python has to be the one that is found afterwards.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env_path, python = _fake_environment(root)
+        env_file = root / "chui_env.sh"
+        env_file.write_text(
+            _rendered_env_file(root, env_path, root), encoding="utf-8"
+        )
+
+        result = subprocess.run(
+            [
+                "bash",
+                "--noprofile",
+                "--norc",
+                "-c",
+                f". '{env_file}'\ncommand -v python",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == str(python), (
+            "the environment file did not put the environment's python on PATH"
+        )
+
+
+def test_the_batch_script_finds_its_python_in_a_bare_shell() -> None:
+    """The job has to find the environment even without the environment file.
+
+    A job submitted against an environment that an older version of the
+    setup script built has an environment file without the PATH line in it.
+    The batch script puts the environment on PATH itself, so the job works
+    either way.
+
+    The run stops at the preflight, because the fake environment has no
+    torch, and that is the point: the complaint has to be about the missing
+    torch and not about a missing interpreter.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        env_path, python = _fake_environment(root)
+        scratch = root / "scratch"
+        scratch.mkdir()
+        env_file = scratch / "chui_env.sh"
+        env_file.write_text(
+            _rendered_env_file(scratch, env_path, root), encoding="utf-8"
+        )
+
+        result = subprocess.run(
+            ["bash", str(PIPELINE)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(root),
+                "SCRATCH_ROOT": str(scratch),
+                "CONDA_ENV_PATH": str(env_path),
+                "ENV_FILE": str(env_file),
+                # No stage is named "none", and the script falls back to
+                # every stage when this variable is empty.
+                "STAGES": "none",
+            },
+        )
+        output = result.stdout + result.stderr
+        assert "command not found" not in output, (
+            f"the job could not find its interpreter:\n{output}"
+        )
+        assert str(python) in output, (
+            f"the job did not use the environment's python:\n{output}"
+        )
+        assert "torch is not installed" in output, (
+            f"the preflight did not run:\n{output}"
+        )
+
+
+def test_the_setup_script_falls_back_to_path_when_conda_cannot_activate() -> None:
+    """``conda activate`` fails when conda was found as a plain executable.
+
+    The setup script looks for conda in three places, and the last of them
+    is whatever is on PATH. That one has no shell function, and the call
+    fails with "Run 'conda init' before 'conda activate'". Putting the
+    environment on PATH is enough for everything the script does after
+    that, so it is the fallback.
+    """
+    text = SETUP.read_text(encoding="utf-8")
+    assert 'if ! conda activate "${CONDA_ENV_PATH}"' in text, (
+        "the activation is not guarded"
+    )
+    assert 'export PATH="${CONDA_ENV_PATH}/bin:${PATH}"' in text, (
+        "there is no fallback that puts the environment on PATH"
+    )
+
+
+# ---------------------------------------------------------------------------
 # The setup script
 # ---------------------------------------------------------------------------
 
@@ -650,11 +857,162 @@ def test_the_batch_script_states_the_wall_clock_it_was_given() -> None:
     """A clamped request has to be visible in the log.
 
     The job prints the limit of its partition next to the limit it was
-    given, so an operator can see straight away that the two differ.
+    given, so an operator can see straight away that the two differ. The
+    limit the job was given is read from scontrol, because that is the
+    limit Slurm enforces. The environment variable that was used for it
+    does not exist, so the log said "unknown minutes" on every run and the
+    comparison it was written for never happened.
     """
     text = PIPELINE.read_text(encoding="utf-8")
     assert "MaxTime" in text
-    assert "SLURM_JOB_TIME_LIMIT" in text
+    assert "scontrol show job" in text
+    assert "TimeLimit=" in text
+    assert "SLURM_JOB_TIME_LIMIT" not in text
+
+
+def _run_with_a_fake_scontrol(root: Path, max_time: str) -> str:
+    """Run the batch script against a partition with a given wall clock.
+
+    A fake ``scontrol`` answers the two questions the script asks: the limit
+    of the job and the limit of the partition. The run stops at the
+    preflight, because the fake environment has no torch, and the log up to
+    that point is what the test looks at.
+    """
+    env_path, _ = _fake_environment(root)
+    scratch = root / "scratch"
+    scratch.mkdir(exist_ok=True)
+    repo = root / "repo"
+    repo.mkdir(exist_ok=True)
+    env_file = scratch / "chui_env.sh"
+    env_file.write_text(_rendered_env_file(scratch, env_path, repo), encoding="utf-8")
+
+    fakebin = root / "fakebin"
+    fakebin.mkdir(exist_ok=True)
+    scontrol = fakebin / "scontrol"
+    scontrol.write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        '  "show job 57684")\n'
+        '    echo "JobId=57684 Partition=gpulong TimeLimit=2-00:00:00" ;;\n'
+        "  \"show partition gpulong\")\n"
+        f'    echo "PartitionName=gpulong MaxTime={max_time}" ;;\n'
+        "  *) exit 1 ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    scontrol.chmod(0o755)
+
+    result = subprocess.run(
+        ["bash", str(PIPELINE)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            "PATH": f"{fakebin}:/usr/bin:/bin",
+            "HOME": str(root),
+            "SCRATCH_ROOT": str(scratch),
+            "CONDA_ENV_PATH": str(env_path),
+            "ENV_FILE": str(env_file),
+            "CLOTHO_REPO_DIR": str(repo),
+            "STAGES": "none",
+            "SLURM_JOB_ID": "57684",
+            "SLURM_JOB_PARTITION": "gpulong",
+        },
+    )
+    return result.stdout + result.stderr
+
+
+def test_the_batch_script_warns_when_the_request_exceeds_the_partition() -> None:
+    """A request the partition cannot satisfy has to say so.
+
+    The pipeline asks for two days. On a partition that allows one day,
+    Slurm either refuses the request or clamps it, and a job that is killed
+    at the limit leaves an incomplete run behind. The comparison has to be
+    the right way round: a request that fits is not a warning, and a
+    request that does not fit is.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        output = _run_with_a_fake_scontrol(Path(tmp), "1-00:00:00")
+    assert "the job asked for 2-00:00:00 while the partition allows 1-00:00:00" in output, (
+        f"the oversized request was not reported:\n{output}"
+    )
+
+
+def test_the_batch_script_does_not_warn_when_the_request_fits_the_partition() -> None:
+    """The normal case has to stay quiet.
+
+    The pipeline asks for two days and ``gpulong`` allows four, so the
+    comparison finds nothing to complain about. A check that reported that
+    as a problem would put a warning in every log of every good run.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        output = _run_with_a_fake_scontrol(Path(tmp), "4-00:01:00")
+    assert "the job asked for" not in output, (
+        f"a request that fits was reported:\n{output}"
+    )
+    assert "partition gpulong allows 4-00:01:00" in output
+
+
+def test_the_batch_script_does_not_warn_when_the_partition_has_no_limit() -> None:
+    """A partition with no limit of its own is not a number of minutes.
+
+    Slurm writes such a partition as UNLIMITED, and converting that to
+    minutes gives zero. A comparison against zero would find every request
+    too large, so the check has to leave the limit alone.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        output = _run_with_a_fake_scontrol(Path(tmp), "UNLIMITED")
+    assert "the job asked for" not in output, (
+        f"a partition without a limit was reported:\n{output}"
+    )
+
+
+def _wall_clock_in_minutes(spec: str) -> int:
+    """Run the batch script's own conversion on a wall clock."""
+    text = PIPELINE.read_text(encoding="utf-8")
+    match = re.search(
+        r"^time_to_minutes\(\) \{.*?^\}\n", text, re.MULTILINE | re.DOTALL
+    )
+    assert match, "the batch script has no wall clock conversion"
+    with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False) as handle:
+        handle.write(match.group(0))
+        path = handle.name
+    try:
+        result = subprocess.run(
+            ["bash", "-c", f'. "{path}"\ntime_to_minutes "{spec}"'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    finally:
+        os.unlink(path)
+    assert result.returncode == 0, result.stderr
+    return int(result.stdout.strip())
+
+
+@pytest.mark.parametrize(
+    ("spec", "minutes"),
+    [
+        ("4-00:01:00", 5761),
+        ("2-00:00:00", 2880),
+        ("1-00:00:00", 1440),
+        ("0-01:00:00", 60),
+        ("00:30:00", 30),
+        ("30:00", 30),
+    ],
+)
+def test_the_batch_script_converts_a_wall_clock_into_minutes(
+    spec: str, minutes: int
+) -> None:
+    """The clamp check compares two wall clocks, so both become one number
+    first.
+
+    Slurm writes a wall clock as D-HH:MM:SS when it is a day or more, as
+    HH:MM:SS when it is not and as MM:SS when it is under an hour. A
+    comparison that only understood the first form would report a clamped
+    job that was not clamped, or miss one that was.
+    """
+    assert _wall_clock_in_minutes(spec) == minutes
 
 
 def test_the_batch_script_checks_the_environment_before_it_starts() -> None:

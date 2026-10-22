@@ -125,6 +125,42 @@ report_space() {
     awk '{printf "    %-8s %-26s %8s used of %8s, %8s free (%s)\n", "scratch", $1, $3, $2, $4, $5}'
 }
 
+# A Slurm wall clock is written D-HH:MM:SS when it is a day or more and
+# HH:MM:SS when it is not, and MM:SS when it is under an hour. It is turned
+# into minutes so that the limit the job was given and the limit its
+# partition allows can be compared with each other.
+time_to_minutes() {
+  printf '%s\n' "$1" | awk '{
+    clock = $0
+    days = 0
+    if (index(clock, "-") > 0) {
+      split(clock, parts, "-")
+      days = parts[1]
+      clock = parts[2]
+    }
+    count = split(clock, parts, ":")
+    if (count == 3) { h = parts[1]; m = parts[2]; s = parts[3] }
+    else if (count == 2) { h = 0; m = parts[1]; s = parts[2] }
+    else { h = 0; m = 0; s = parts[1] }
+    printf "%d\n", days * 1440 + h * 60 + m + int((s + 59) / 60)
+  }'
+}
+
+# The environment's bin directory goes on PATH, once.
+#
+# A conda environment is activated by putting its bin directory at the front
+# of PATH. That is all `conda activate` does, and it is the part that a
+# script needs, so the script does it directly. `conda activate` itself
+# needs the conda shell function, which a non-interactive shell does not
+# have.
+put_environment_on_path() {
+  case ":${PATH}:" in
+    *":${CONDA_ENV_PATH}/bin:"*) ;;
+    *) export PATH="${CONDA_ENV_PATH}/bin:${PATH}" ;;
+  esac
+  export CONDA_PREFIX="${CONDA_ENV_PATH}"
+}
+
 # The environment is checked before any stage runs. An environment that was
 # left half installed by a failed setup is the failure mode that costs the
 # most: the job starts, allocates a GPU, downloads the dataset and the model
@@ -168,14 +204,40 @@ log "repository: ${REPO_DIR}"
 log "scratch root: ${SCRATCH_ROOT}"
 
 # The wall clock the partition allows and the wall clock the job was given
-# are worth comparing explicitly. When the second is smaller than the first,
-# Slurm clamped the request, and a job that is killed at the limit leaves an
-# incomplete run that has to be resubmitted.
+# are worth comparing explicitly. A request that is larger than the
+# partition allows is either refused or clamped, and a job that is killed
+# at the limit leaves an incomplete run that has to be resubmitted.
+#
+# The limit the job was given is read from scontrol, because that is the
+# limit Slurm will enforce. The limit this script asked for is read from its
+# own directive, and it is the one the partition is compared against.
+REQUESTED_TIME="$(sed -n 's/^#SBATCH --time=\(.*\)$/\1/p' "${SCRIPT_PATH}" | head -n 1)"
+GIVEN_TIME="${REQUESTED_TIME}"
+if command -v scontrol >/dev/null 2>&1 && [ -n "${SLURM_JOB_ID:-}" ]; then
+  REPORTED_TIME="$(scontrol show job "${SLURM_JOB_ID}" 2>/dev/null \
+    | sed -n 's/.*TimeLimit=\([^ ]*\).*/\1/p')"
+  if [ -n "${REPORTED_TIME}" ]; then
+    GIVEN_TIME="${REPORTED_TIME}"
+  fi
+fi
 if [ -n "${SLURM_JOB_PARTITION:-}" ] && command -v scontrol >/dev/null 2>&1; then
   MAXTIME="$(scontrol show partition "${SLURM_JOB_PARTITION}" 2>/dev/null \
     | sed -n 's/.*MaxTime=\([^ ]*\).*/\1/p')"
   if [ -n "${MAXTIME}" ]; then
-    log "partition ${SLURM_JOB_PARTITION} allows ${MAXTIME}; this job was given ${SLURM_JOB_TIME_LIMIT:-unknown} minutes"
+    log "partition ${SLURM_JOB_PARTITION} allows ${MAXTIME}; this job was given ${GIVEN_TIME:-unknown}"
+    if [ -n "${REQUESTED_TIME}" ]; then
+      ALLOWED_MINUTES="$(time_to_minutes "${MAXTIME}")"
+      REQUESTED_MINUTES="$(time_to_minutes "${REQUESTED_TIME}")"
+      # A partition with no limit of its own is written UNLIMITED, and that
+      # is not a number of minutes. Nothing is clamped there, so there is
+      # nothing to compare.
+      if [ "${ALLOWED_MINUTES}" -gt 0 ] && [ "${REQUESTED_MINUTES}" -gt "${ALLOWED_MINUTES}" ]; then
+        log "WARNING: the job asked for ${REQUESTED_TIME} while the partition allows ${MAXTIME}."
+        log "WARNING: Slurm refuses such a request or clamps it, and a job that is killed at the"
+        log "WARNING: limit leaves an incomplete run behind, so lower --time or ask for a longer"
+        log "WARNING: partition."
+      fi
+    fi
   fi
 fi
 
@@ -185,18 +247,23 @@ else
   log "WARNING: ${ENV_FILE} not found, run ./setup_chui.sh first"
 fi
 
-if [ -f "${CONDA_ACTIVATE_PATH:-}" ]; then
-  # shellcheck disable=SC1090
-  . "${CONDA_ACTIVATE_PATH}"
-fi
-if [ -d "${CONDA_ENV_PATH}" ]; then
-  conda activate "${CONDA_ENV_PATH}" || fail "could not activate ${CONDA_ENV_PATH}"
+# The environment is put on PATH rather than activated with `conda activate`.
+#
+# A Slurm job runs a non-interactive shell, and the conda shell function is
+# not loaded there. `conda activate` in that shell fails with "conda: command
+# not found", and the job then dies with "python: command not found" as
+# well, because the environment's bin directory was never on PATH and the
+# preflight finds no torch. Putting the bin directory on PATH is the part
+# of the activation that matters, and it works in every shell.
+if [ -d "${CONDA_ENV_PATH}/bin" ]; then
+  put_environment_on_path
+  log "environment: ${CONDA_ENV_PATH}"
 else
   fail "no conda environment at ${CONDA_ENV_PATH}; run ./setup_chui.sh first"
   exit 1
 fi
 
-log "python: $(python --version 2>&1)"
+log "python: $(command -v python 2>/dev/null) $(python --version 2>&1)"
 
 if command -v nvidia-smi >/dev/null 2>&1; then
   log "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tr '\n' ' ')"
