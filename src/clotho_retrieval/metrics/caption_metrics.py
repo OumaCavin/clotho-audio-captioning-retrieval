@@ -278,7 +278,7 @@ def _run_fallback_metrics(
     for name in ("METEOR", "CIDEr", "SPICE"):
         result.skipped.setdefault(
             name,
-            "requires aac-metrics (pip install 'clotho-retrieval[metrics]')",
+            "requires aac-metrics (pip install --no-deps 'aac-metrics>=0.5.5' 'msclap~=1.3.3')",
         )
 
 
@@ -312,7 +312,7 @@ def _add_bertscore(
         result.implementations["BERTScore_rescaled"] = str(rescale)
     except Exception as exc:
         result.skipped["BERTScore_F1"] = (
-            f"{exc}. Install with: pip install 'clotho-retrieval[metrics]'"
+            f"{exc}. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'"
         )
 
 

@@ -26,12 +26,35 @@ Colab filesystem, which still works within a single session.
 git clone https://github.com/OumaCavin/clotho-audio-captioning-retrieval.git
 cd clotho-audio-captioning-retrieval
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[gpu,retrieval,metrics,dev]"
+pip install -e ".[gpu,retrieval,dev]"
+pip install "bert-score>=0.3.13" "nltk>=3.8.1"
+pip install --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
+pip install "pythonwrench>=0.3.0,<0.4.0" "torchmetrics>=0.11.4" \
+            "torchlibrosa>=0.1.0,<0.2.0" "scikit-learn>=1.3.1"
 ```
 
 The extras are split so the CPU-only parts stay installable without a GPU
 toolchain: metrics, retrieval scoring, statistics and plots have no GPU
 dependency, and the test suite runs without one.
+
+### The `metrics` extra is installed by hand, on purpose
+
+`pip install -e ".[gpu,retrieval,metrics,dev]"` does not work, and the
+failure is silent. The `metrics` extra pulls in `aac-metrics`, which
+depends on `msclap`, and `msclap` declares `transformers<5.0.0`. The
+resolver honours that pin and downgrades `transformers` below the
+`5.5.2` floor that Gemma 4 requires, so the install succeeds and the
+model then fails to load. The two metric packages are therefore installed
+with `--no-deps`, and their genuine runtime dependencies are named
+explicitly on the last line.
+
+The pin is a metadata restriction only. `msclap` itself imports just
+`AutoModel`, `AutoTokenizer` and `GPT2LMHeadModel`, all of which are
+present in `transformers` 5, so the code runs; only the declared
+dependency is out of date. `pip check` reports that one conflict
+afterwards, and it is expected.
+
+`setup_chui.sh` does exactly the above, in the same order.
 
 ### The version floors are requirements, not suggestions
 

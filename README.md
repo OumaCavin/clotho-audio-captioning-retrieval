@@ -25,13 +25,15 @@ the two arms differ in nothing but the weights.
 ## What is here
 
 ```
-configs/        three run configurations: default, zeroshot, finetune
-scripts/        one entry point per stage
-src/            the library: data, captioning, finetuning, retrieval, metrics, analysis
-notebooks/      the end-to-end Colab notebook
-docs/           setup, dataset and metrics notes
-reports/        the report
-tests/          the suite that covers the parts that fail quietly
+configs/              three run configurations: default, zeroshot, finetune
+scripts/              one entry point per stage
+src/                  the library: data, captioning, finetuning, retrieval, metrics, analysis
+notebooks/            the end-to-end Colab notebook
+docs/                 setup, dataset and metrics notes
+reports/              the report
+tests/                the suite that covers the parts that fail quietly
+setup_chui.sh         one-time setup on the KENET CHUI cluster
+run_pipeline_chui.sh  the eight stages as a resumable Slurm job
 ```
 
 | Document | What it covers |
@@ -56,10 +58,32 @@ chmod +x setup_chui.sh run_pipeline_chui.sh
 sbatch run_pipeline_chui.sh
 ```
 
-`setup_chui.sh` creates a dedicated conda environment, installs the
-dependency stack, and redirects every cache into the scratch filesystem.
-`run_pipeline_chui.sh` runs the eight stages as a resumable Slurm job. See
-[`docs/chui.md`](docs/chui.md) for the full manual.
+`setup_chui.sh` creates a dedicated conda environment on the scratch
+filesystem, installs the dependency stack, and points every cache at
+scratch **before the first download**. That ordering is the whole point:
+the home directory of a CHUI account has a quota of a few hundred
+megabytes, and the CUDA stack is about three gigabytes, so an install
+whose caches land at home dies part way through with
+`OSError: [Errno 122] Disk quota exceeded`.
+
+`run_pipeline_chui.sh` runs the eight stages as a resumable Slurm job. It
+asks for the `gpulong` partition, which allows four days; `gpu1` allows
+only one, and a job that asks it for two is killed before the fine-tune
+finishes. It checks the environment before it allocates a GPU, so a
+half-installed environment fails in a second instead of after a 7 GiB
+download.
+
+If an install does fail on the quota, clear the cache and re-run. The
+script is safe to re-run: the conda environment is reused and the stages
+that already have an output are skipped.
+
+```bash
+rm -rf ~/.cache/pip ~/.conda/pkgs
+./setup_chui.sh
+```
+
+See [`docs/chui.md`](docs/chui.md) for the full manual, the partition
+table and the troubleshooting notes.
 
 ### Colab
 
@@ -73,7 +97,12 @@ one stage rather than the whole run.
 ### Locally
 
 ```bash
-pip install -e ".[gpu,retrieval,metrics,dev]"
+pip install -e ".[gpu,retrieval,dev]"
+pip install "bert-score>=0.3.13" "nltk>=3.8.1"
+pip install --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
+pip install "pythonwrench>=0.3.0,<0.4.0" "torchmetrics>=0.11.4" \
+            "torchlibrosa>=0.1.0,<0.2.0" "scikit-learn>=1.3.1"
+
 python scripts/download_clotho.py
 python scripts/run_captioning.py  --config configs/zeroshot.yaml --condition zero_shot
 python scripts/run_finetune.py    --config configs/finetune.yaml
@@ -82,6 +111,15 @@ python scripts/run_retrieval_eval.py --conditions zero_shot fine_tuned --with-cl
 python scripts/run_failure_analysis.py --condition zero_shot
 python scripts/make_figures.py
 ```
+
+Do **not** install the `metrics` extra. `aac-metrics` depends on `msclap`,
+and `msclap` pins `transformers<5.0.0`, which is below the floor Gemma 4
+needs. Installing the extra normally silently downgrades `transformers`
+and breaks the model, so the two metric packages are installed with
+`--no-deps` and their real runtime dependencies are named by hand. The
+`msclap` pin is a metadata restriction only: `msclap` itself uses just
+`AutoModel`, `AutoTokenizer` and `GPT2LMHeadModel`, all of which survive
+in `transformers` 5.
 
 Clotho is open access from Zenodo (record 4783391). No account, no licence
 click-through, about 7 GiB.
@@ -117,6 +155,7 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | Generated captions ignore the clip entirely | `SFTTrainer` drops the audio columns | `remove_unused_columns: false`, plus the initial-loss sanity check |
 | Corrupted attention during training | `use_cache=False` with gradient checkpointing | set explicitly in the trainer |
 | LoRA save unusable | DeepSpeed ZeRO-3 scatters the adapter shards | documented; do not use ZeRO-3 here |
+| Gemma 4 will not load after a clean install | `msclap` pins `transformers<5.0.0`, so the `metrics` extra downgrades it below the floor | the metric packages are installed with `--no-deps`; `check_dependency_versions()` raises |
 | fp16 overflow on a T4 | narrow range | `bfloat16` on every GPU |
 | Scores look plausible, gallery is wrong | Protocol A numbers quoted as Protocol B | protocol string recorded in every result file |
 
