@@ -16,11 +16,14 @@ from typing import Any
 import yaml
 
 from .constants import (
+    BERTSCORE_MODEL,
     CLOTHO_SPLIT_SIZES,
     GEMMA_ATTN_IMPLEMENTATION,
     GEMMA_EXPECTED_SAMPLE_RATE,
     GEMMA_MODEL_ID,
     GEMMA_RESAMPLE_TYPE,
+    RETRIEVAL_AUDIO_TEXT_MODEL,
+    RETRIEVAL_TEXT_ENCODER,
 )
 
 
@@ -137,9 +140,9 @@ class RetrievalConfig:
     #: Sentence encoder applied to both generated captions and the human
     #: query captions. Both sides must use the same encoder or the cosine
     #: similarities are meaningless.
-    text_encoder: str = "sentence-transformers/all-MiniLM-L6-v2"
+    text_encoder: str = RETRIEVAL_TEXT_ENCODER
     #: Dedicated audio-text model, evaluated as the reference ceiling.
-    audio_text_model: str = "laion/clap-htsat-unfused"
+    audio_text_model: str = RETRIEVAL_AUDIO_TEXT_MODEL
     batch_size: int = 64
     gallery_split: str = "evaluation"
     #: Per query, one clip is relevant, so AP@K reduces to 1/rank when the
@@ -175,7 +178,7 @@ class MetricsConfig:
     #: See docs/metrics.md for the Java setup; it is skipped with a warning
     #: rather than failing the run when the JVM is absent.
     spice_java_path: str | None = None
-    bertscore_model: str = "microsoft/deberta-xlarge-mnli"
+    bertscore_model: str = BERTSCORE_MODEL
     #: Raw BERTScore sits in 0.85-0.95 on Clotho for every model because the
     #: captions share vocabulary, so it carries almost no signal unscaled.
     bertscore_rescale_with_baseline: bool = True

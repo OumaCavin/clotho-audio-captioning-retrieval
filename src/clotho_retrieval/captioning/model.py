@@ -29,6 +29,7 @@ from ..constants import (
     MIN_TRANSFORMERS_VERSION,
     MIN_TRL_VERSION,
 )
+from ..hub import load_with_hub_guidance, offline_is_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -229,17 +230,26 @@ def load_captioner(
     dtype = resolve_dtype(config.dtype)
     logger.info("Loading %s (dtype=%s, attn=%s)", config.model_id, config.dtype, config.attn_implementation)
 
-    processor = AutoProcessor.from_pretrained(
-        config.model_id, trust_remote_code=config.trust_remote_code
+    processor = load_with_hub_guidance(
+        lambda: AutoProcessor.from_pretrained(
+            config.model_id,
+            trust_remote_code=config.trust_remote_code,
+            local_files_only=offline_is_enabled(),
+        ),
+        model_id=config.model_id,
     )
     processor_info = verify_processor(processor)
 
-    model = AutoModelForMultimodalLM.from_pretrained(
-        config.model_id,
-        dtype=dtype,
-        device_map="auto" if config.device == "cuda" else None,
-        attn_implementation=config.attn_implementation,
-        trust_remote_code=config.trust_remote_code,
+    model = load_with_hub_guidance(
+        lambda: AutoModelForMultimodalLM.from_pretrained(
+            config.model_id,
+            dtype=dtype,
+            device_map="auto" if config.device == "cuda" else None,
+            attn_implementation=config.attn_implementation,
+            trust_remote_code=config.trust_remote_code,
+            local_files_only=offline_is_enabled(),
+        ),
+        model_id=config.model_id,
     )
 
     provenance: dict = {

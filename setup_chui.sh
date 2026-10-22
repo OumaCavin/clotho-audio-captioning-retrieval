@@ -12,19 +12,23 @@
 #   6. write an environment file that redirects every cache into scratch
 #   7. verify the install on a compute node, because the login node has no GPU
 #   8. fetch the Clotho dataset, here on the login node rather than in the job
-#   9. run the test suite and print the usage banner
+#   9. fetch the model weights, here on the login node rather than in the job
+#  10. run the test suite and print the usage banner
 #
 # Usage:
 #   ./setup_chui.sh                  set up, keeping an existing environment
 #   ./setup_chui.sh --recreate       rebuild the conda environment from scratch
 #   ./setup_chui.sh --no-audio       set up the environment without the dataset
+#   ./setup_chui.sh --no-weights     set up the environment without the weights
 #   ./setup_chui.sh --skip-gpu-check skip the compute-node verification
 #
-# The dataset is fetched here rather than by the batch job because the
-# compute nodes of this cluster have no route out to the internet. A job that
-# tried to download it died with "Failed to resolve 'zenodo.org'", and the
-# login node, which does have the route, fetched the same host without
-# trouble. Run this script on the login node.
+# The dataset and the model weights are fetched here rather than by the batch
+# job because the compute nodes of this cluster have no route out to the
+# internet. A job that tried to download the dataset died with "Failed to
+# resolve 'zenodo.org'", and a job that tried to load a model it did not have
+# died with "We couldn't connect to 'https://huggingface.co' to load the
+# files", after four minutes of retries. The login node, which does have the
+# route, fetched both without trouble. Run this script on the login node.
 #
 # Everything large (dataset, model weights, conda environment, logs, results)
 # is written to the scratch filesystem. The home directory keeps only the git
@@ -76,14 +80,21 @@ RUN_TESTS=1
 # case where only the environment is wanted.
 WITH_AUDIO="${WITH_AUDIO:-1}"
 
+# The model weights are fetched here for the same reason as the audio. They
+# are several gigabytes, which is most of what the job needs from the
+# network.
+WITH_WEIGHTS="${WITH_WEIGHTS:-1}"
+
 for arg in "$@"; do
   case "${arg}" in
     --recreate) RECREATE_ENV=1 ;;
     --with-data) WITH_AUDIO=1 ;;
     --no-audio) WITH_AUDIO=0 ;;
+    --with-weights) WITH_WEIGHTS=1 ;;
+    --no-weights) WITH_WEIGHTS=0 ;;
     --skip-gpu-check) SKIP_GPU_CHECK=1 ;;
     --no-tests) RUN_TESTS=0 ;;
-    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "Unknown option: ${arg}" >&2; exit 2 ;;
   esac
 done
@@ -112,7 +123,7 @@ print_step()    { printf '\n%s>> %s%s\n' "${C_BLUE}" "$1" "${C_RESET}"; }
 
 die() { print_error "$1"; exit 1; }
 
-TOTAL_STEPS=9
+TOTAL_STEPS=10
 
 # The free space of each filesystem. A quota failure is much easier to read
 # back from the log when the numbers were printed before the download, so
@@ -760,7 +771,62 @@ else
 fi
 
 # --------------------------------------------------------------------------
-# Step 9: verification and banner
+# Step 9: model weights
+# --------------------------------------------------------------------------
+
+print_header "Fetching the model weights"
+
+# The weights are fetched here, on the node this script is running on, and not
+# by the batch job.
+#
+# The compute nodes of this cluster have no route out to the internet, while
+# the login node does. A job that tried to load a model it did not already
+# have died with "We couldn't connect to 'https://huggingface.co' to load the
+# files, and couldn't find them in the cached files", after four minutes of
+# retries across six configuration files. The cache is on scratch, so the
+# weights fetched here are the weights the job reads, and the transfer
+# resumes, so an interrupted fetch is not lost.
+#
+# The probe below says which of the two nodes this script is running on
+# before a multi-gigabyte transfer is started.
+HUB_STATUS=0
+( cd "${REPO_DIR}" && python scripts/fetch_model.py --check-only ) || HUB_STATUS=$?
+if [ "${HUB_STATUS}" -eq 0 ]; then
+  print_success "The Hugging Face Hub is reachable from this node"
+elif [ "${HUB_STATUS}" -eq 3 ]; then
+  print_error "The Hugging Face Hub cannot be reached from this node."
+  print_error ""
+  print_error "The compute nodes of this cluster have no route out to the internet,"
+  print_error "so the weights have to be fetched on the login node. Run this script"
+  print_error "there, and check the proxy settings if the login node cannot reach"
+  print_error "the Hub either:"
+  print_error ""
+  print_error "  cd ${REPO_DIR}"
+  print_error "  source ${ENV_FILE}"
+  print_error "  python scripts/fetch_model.py"
+  die "The model weights cannot be fetched from this node."
+else
+  die "The reachability check failed with exit status ${HUB_STATUS}."
+fi
+
+if [ "${WITH_WEIGHTS}" = "1" ]; then
+  print_step "Downloading the model weights (several gigabytes, on this node)"
+  # The pipeline runs one configuration per stage, and they do not all name
+  # the same checkpoints, so every one of them is given and the union of
+  # their model lists is fetched. One fetch is enough for the whole job.
+  ( cd "${REPO_DIR}" && python scripts/fetch_model.py \
+      --config configs/default.yaml \
+      --config configs/zeroshot.yaml \
+      --config configs/finetune.yaml )
+  print_success "The weights are in place"
+else
+  print_warning "The weights were not fetched, so the job will fail as soon as it"
+  print_warning "loads a model. Fetch them by hand and submit the job again:"
+  print_warning "  python scripts/fetch_model.py"
+fi
+
+# --------------------------------------------------------------------------
+# Step 10: verification and banner
 # --------------------------------------------------------------------------
 
 print_header "Running the checks"
@@ -786,6 +852,7 @@ ${C_GREEN}Setup is complete.${C_RESET}
   Environment   ${CONDA_ENV_NAME}  (${CONDA_ENV_PATH})
   Env file      ${ENV_FILE}
   Dataset       ${SCRATCH_ROOT}/data/clotho
+  Weights       ${HUGGINGFACE_HUB_CACHE}
 
 ${C_BLUE}Next steps${C_RESET}
 
@@ -802,9 +869,9 @@ ${C_BLUE}Next steps${C_RESET}
   squeue -u ${USER}
   tail -f ${SCRATCH_ROOT}/logs/pipeline_<jobid>.out
 
-  # The dataset was fetched here, on the login node, because the compute
-  # nodes have no route out to the internet. The job finds it in place and
-  # skips the download.
+  # The dataset and the model weights were fetched here, on the login node,
+  # because the compute nodes have no route out to the internet. The job
+  # finds both in place and skips the download.
 
 ${C_BLUE}Useful variations${C_RESET}
 

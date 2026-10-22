@@ -53,10 +53,11 @@ tail -f ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.out
 ```
 
 `setup_chui.sh` takes a few minutes. It creates the conda environment, which
-is the slow part, and it fetches the 7 GiB dataset **on the login node**, where
-the route out to the internet is. The batch job then runs the eight stages and
-finds the audio already in place. See
-[The dataset and the route out](#the-dataset-and-the-route-out).
+is the slow part, and it fetches the 7 GiB dataset and the model weights **on
+the login node**, where the route out to the internet is. The batch job then
+runs the eight stages and finds the audio and the weights already in place.
+See [The dataset and the route out](#the-dataset-and-the-route-out) and
+[The model weights and the route out](#the-model-weights-and-the-route-out).
 
 ## What the setup script does
 
@@ -71,19 +72,22 @@ finds the audio already in place. See
 | 6 | Writes `chui_env.sh`, which redirects every cache into scratch, puts the environment's `bin` directory on `PATH` and carries the proxy settings of the login node |
 | 7 | Verifies the install on a compute node through `srun` |
 | 8 | Fetches the Clotho v2.1 dataset, about 7 GiB, on the node the script runs on, and checks that the captions parse |
-| 9 | Runs the test suite and the linter, then prints the usage banner |
+| 9 | Fetches the model weights, about 8 GB, on the node the script runs on |
+| 10 | Runs the test suite and the linter, then prints the usage banner |
 
 Useful flags:
 
 ```bash
 ./setup_chui.sh --recreate       # rebuild the conda environment from scratch
 ./setup_chui.sh --no-audio       # fetch only the metadata, leave the 7 GiB of audio
+./setup_chui.sh --no-weights     # leave the model weights, they are fetched by hand
 ./setup_chui.sh --skip-gpu-check # skip the compute-node verification
 ./setup_chui.sh --no-tests       # skip the test suite
 ```
 
 `--with-data` is still accepted and means the same as the default, which is to
-fetch the audio. `--no-audio` is the opposite.
+fetch the audio. `--no-audio` is the opposite. `--with-weights` and
+`--no-weights` do the same for the model weights.
 
 Every path is overridable, so the script is not tied to one account layout:
 
@@ -165,7 +169,7 @@ Roughly what the whole run needs on scratch:
 | Item | Size |
 |---|---|
 | the conda environment | 5 GB |
-| the model weights | 1 GB |
+| the model weights | about 8 GB |
 | the Clotho audio | 7 GB |
 | the captions, the metrics and the figures | under 1 GB |
 
@@ -339,7 +343,10 @@ The `dataset` stage is the odd one out. It is the only stage that needs the
 internet, and the compute nodes do not have a route out to it, so it skips
 itself when the audio is already on disk and otherwise fails with an
 instruction rather than a traceback. It is described in
-[The dataset and the route out](#the-dataset-and-the-route-out).
+[The dataset and the route out](#the-dataset-and-the-route-out). The model
+weights are the other thing that comes from the internet, and they are handled
+the same way: see
+[The model weights and the route out](#the-model-weights-and-the-route-out).
 
 ### Running a subset
 
@@ -428,6 +435,80 @@ The CoreNLP jar is downloaded into `AAC_METRICS_CACHE_PATH`, which
 `chui_env.sh` points at scratch, so a few hundred megabytes stay off the
 home filesystem.
 
+## The model weights and the route out
+
+The pipeline loads four checkpoints from the Hugging Face Hub, and the compute
+nodes cannot reach it. The second stage of the pipeline died on them in job
+57815, after four minutes of retries:
+
+```
+httpcore2.ConnectError: [Errno -2] Name or service not known
+huggingface_hub.errors.LocalEntryNotFoundError: Cannot find the requested files
+    in the local cache and outgoing traffic has been disabled.
+```
+
+The four minutes are the worst of it. `transformers` does not fail fast: it
+retries five times for each of the six configuration files it looks for, and
+only then raises an error whose message names neither the node that failed nor
+the node that would have worked. The traceback is then the only thing in the
+log, and the one line of it that matters is buried in the middle.
+
+| Checkpoint | Used by |
+|---|---|
+| `google/gemma-4-E2B-it` | the captioning stages and the fine-tune |
+| `sentence-transformers/all-MiniLM-L6-v2` | the retrieval text encoder, on both sides |
+| `laion/clap-htsat-unfused` | the audio-text reference ceiling |
+| `microsoft/deberta-xlarge-mnli` | BERTScore |
+
+The weights are therefore fetched on the login node, by `setup_chui.sh`, into
+the Hugging Face cache on scratch that the compute node reads, and the job
+loads them from there. The transfer resumes, so an interrupted fetch is not
+lost.
+
+The list of what to fetch is read from the configurations rather than written
+out, so a config that names a different checkpoint is fetched and not the one
+that happens to be the default. The three pipeline configurations name the
+same four models between them, and the union of the three is fetched.
+
+### The probe and the cache check
+
+```bash
+# can this node reach the Hub at all?
+python scripts/fetch_model.py --check-only
+# huggingface.co is reachable
+
+# what is in the local cache, without touching the network?
+python scripts/fetch_model.py --cached
+#   cached    google/gemma-4-E2B-it  (the captioning and fine-tuning model)
+#   MISSING   laion/clap-htsat-unfused  (the audio-text reference encoder)
+```
+
+The exit status is **3** when the Hub cannot be reached and **4** when the
+weights are not in the local cache, both distinct from 1, so a wrapper can
+tell the network from a failed download and an empty cache from a failed
+check.
+
+### What the job does when the weights are missing
+
+The preflight checks the cache before any stage runs, so the job says so in
+its first second rather than four minutes into the captioning stage, and it
+says which node would have worked:
+
+```
+[pipeline] ERROR: the model weights are not in /home/cavin/scratch/clotho_retrieval/cache/huggingface/hub
+[pipeline] ERROR: the compute nodes of this cluster have no route out to the internet, so
+[pipeline] ERROR: the weights have to be fetched on the login node before the job is
+[pipeline] ERROR: submitted:
+[pipeline] ERROR:   cd /home/cavin/Clotho/clotho-audio-captioning-retrieval
+[pipeline] ERROR:   source /home/cavin/scratch/clotho_retrieval/chui_env.sh
+[pipeline] ERROR:   python scripts/fetch_model.py
+```
+
+The job also runs with `HF_HUB_OFFLINE=1`, so a load that reaches for the Hub
+fails immediately instead of retrying. The setting is left overridable, so the
+same script can be run by hand on the login node, where the download is
+possible.
+
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
@@ -449,6 +530,10 @@ home filesystem.
 | `Failed to resolve 'zenodo.org'` in the job log | the compute nodes have no route out to the internet, and the login node does | fetch the dataset on the login node: `./setup_chui.sh`, or `python scripts/download_clotho.py --root ~/scratch/clotho_retrieval/data/clotho`, then submit the job again |
 | The job stops with "Zenodo cannot be reached from node" | the same, caught by the probe before the transfer starts | the log names the node and the command to run on the login node; the transfer resumes, so a partial download is not lost |
 | The setup script stops with "Zenodo cannot be reached from this node" | the setup script was run on a compute node, or the login node needs a proxy | run it on the login node; if the login node cannot reach Zenodo either, set the proxy variables in your shell and run it again, so that they are carried into `chui_env.sh` |
+| `Name or service not known` for `huggingface.co` in the job log | the compute nodes have no route out to the internet, and the login node does | fetch the weights on the login node: `python scripts/fetch_model.py`, then submit the job again |
+| The job stops with "the model weights are not in" | the weights were never fetched, or they were fetched into a cache the job does not read | fetch them on the login node with `python scripts/fetch_model.py`; the cache has to be the one `chui_env.sh` points at |
+| `LocalEntryNotFoundError` in the job log | the same, caught by the loader rather than by the preflight | the message now names the model and the command to run on the login node; the job also runs with `HF_HUB_OFFLINE=1`, so it fails in a second rather than after four minutes of retries |
+| The setup script stops with "The Hugging Face Hub cannot be reached from this node" | the setup script was run on a compute node, or the login node needs a proxy | run it on the login node; the probe distinguishes a name that does not resolve from a connection that is refused |
 | `FileNotFoundError` for a WAV file in the fine-tune stage | the validation audio is missing, and the dataset stage only checked two splits | fetch the whole dataset on the login node; the stage now checks all three splits |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
 

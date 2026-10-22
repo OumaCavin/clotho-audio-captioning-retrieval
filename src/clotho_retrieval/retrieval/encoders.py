@@ -24,7 +24,12 @@ from typing import Any
 import numpy as np
 
 from ..analysis.compute_cost import StageCost, Stopwatch
-from ..constants import GEMMA_EXPECTED_SAMPLE_RATE
+from ..constants import (
+    GEMMA_EXPECTED_SAMPLE_RATE,
+    RETRIEVAL_AUDIO_TEXT_MODEL,
+    RETRIEVAL_TEXT_ENCODER,
+)
+from ..hub import load_with_hub_guidance, offline_is_enabled, offline_only_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +49,7 @@ class SentenceEncoder:
 
     def __init__(
         self,
-        model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+        model_name: str = RETRIEVAL_TEXT_ENCODER,
         *,
         device: str | None = None,
         batch_size: int = 64,
@@ -61,7 +66,14 @@ class SentenceEncoder:
             from sentence_transformers import SentenceTransformer
 
             logger.info("Loading sentence encoder %s", self.model_name)
-            self._model = SentenceTransformer(self.model_name, device=self._device)
+            self._model = load_with_hub_guidance(
+                lambda: SentenceTransformer(
+                    self.model_name,
+                    device=self._device,
+                    **offline_only_kwargs(SentenceTransformer),
+                ),
+                model_id=self.model_name,
+            )
         return self
 
     @property
@@ -98,7 +110,7 @@ class AudioTextEncoder:
 
     def __init__(
         self,
-        model_name: str = "laion/clap-htsat-unfused",
+        model_name: str = RETRIEVAL_AUDIO_TEXT_MODEL,
         *,
         device: str | None = None,
         sample_rate: int = 48_000,
@@ -118,8 +130,18 @@ class AudioTextEncoder:
             from transformers import ClapModel, ClapProcessor
 
             logger.info("Loading audio-text encoder %s", self.model_name)
-            self._processor = ClapProcessor.from_pretrained(self.model_name)
-            self._model = ClapModel.from_pretrained(self.model_name).to(self._device).eval()
+            self._processor = load_with_hub_guidance(
+                lambda: ClapProcessor.from_pretrained(
+                    self.model_name, local_files_only=offline_is_enabled()
+                ),
+                model_id=self.model_name,
+            )
+            self._model = load_with_hub_guidance(
+                lambda: ClapModel.from_pretrained(
+                    self.model_name, local_files_only=offline_is_enabled()
+                ).to(self._device).eval(),
+                model_id=self.model_name,
+            )
         return self
 
     def encode_audio(self, audio_paths: Sequence[Any], *, show_progress: bool = False) -> np.ndarray:

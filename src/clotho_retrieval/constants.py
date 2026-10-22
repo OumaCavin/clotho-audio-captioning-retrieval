@@ -153,6 +153,29 @@ GEMMA_E2B_EFFECTIVE_PARAMS_B: Final[float] = 2.3
 IGNORE_INDEX: Final[int] = -100
 
 # --------------------------------------------------------------------------
+# The models the pipeline loads from the Hugging Face Hub
+# --------------------------------------------------------------------------
+#
+# Every one of these has to be fetched on a node that can reach the Hub,
+# because the compute nodes of the KENET CHUI cluster have no route out to
+# the internet. They live here rather than being written out at each use
+# site, because the list of what has to be fetched and the list of what the
+# code actually loads have to be the same list.
+
+#: The sentence encoder applied to both the generated captions and the human
+#: query captions. Both sides must use the same encoder or the cosine
+#: similarities are meaningless.
+RETRIEVAL_TEXT_ENCODER: Final[str] = "sentence-transformers/all-MiniLM-L6-v2"
+
+#: The dedicated audio-text model used as the reference ceiling for the
+#: retrieval stage. It embeds the waveform directly and never sees a caption.
+RETRIEVAL_AUDIO_TEXT_MODEL: Final[str] = "laion/clap-htsat-unfused"
+
+#: The checkpoint BERTScore scores with. Raw BERTScore sits in 0.85-0.95 on
+#: Clotho for every model, so the report rescales it against the baseline.
+BERTSCORE_MODEL: Final[str] = "microsoft/deberta-xlarge-mnli"
+
+# --------------------------------------------------------------------------
 # Retrieval evaluation protocol
 # --------------------------------------------------------------------------
 #: "Protocol B": the 5 human captions of every clip in a split are treated as

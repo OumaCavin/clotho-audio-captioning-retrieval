@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from ..analysis.compute_cost import StageCost
+from ..constants import RETRIEVAL_AUDIO_TEXT_MODEL
 from ..data.clotho import ClothoSplit, iter_query_caption_pairs
 from ..metrics.retrieval_metrics import (
     RetrievalMetrics,
@@ -228,7 +229,7 @@ def evaluate_clap(
     audio_dir: Path,
     *,
     encoder: AudioTextEncoder | None = None,
-    model_name: str = "laion/clap-htsat-unfused",
+    model_name: str = RETRIEVAL_AUDIO_TEXT_MODEL,
     recall_at: Sequence[int] = (1, 5, 10),
     map_at: Sequence[int] = (10,),
 ) -> RetrievalEvaluation:

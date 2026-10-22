@@ -26,6 +26,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ..constants import BERTSCORE_MODEL
+from ..hub import ModelUnavailable, load_with_hub_guidance
+
 logger = logging.getLogger(__name__)
 
 
@@ -129,7 +132,7 @@ def compute_caption_metrics(
     split: str = "evaluation",
     use_aac_metrics: bool = True,
     spice_java_path: str | None = None,
-    bertscore_model: str = "microsoft/deberta-xlarge-mnli",
+    bertscore_model: str = BERTSCORE_MODEL,
     bertscore_rescale_with_baseline: bool = True,
     bertscore_batch_size: int = 32,
     skip_spice: bool = False,
@@ -304,12 +307,22 @@ def _add_bertscore(
         # aac-metrics style: score against all five references and take the
         # best-matching one, which is the convention used on Clotho.
         refs: list[list[str]] = [list(references[k]) for k in keys]
-        _, _, f1 = bert_score.score(
-            hyp, refs, model_type=model, rescale_with_baseline=rescale, batch_size=batch_size
+        _, _, f1 = load_with_hub_guidance(
+            lambda: bert_score.score(
+                hyp, refs, model_type=model, rescale_with_baseline=rescale, batch_size=batch_size
+            ),
+            model_id=model,
         )
         result.metrics["BERTScore_F1"] = float(f1.mean().item())
         result.implementations["BERTScore_model"] = model
         result.implementations["BERTScore_rescaled"] = str(rescale)
+    except ModelUnavailable:
+        # A checkpoint that cannot be loaded is not a metric that is
+        # unavailable, and recording it as one would quietly change the
+        # contents of the report: the table would show BERTScore as "not
+        # computed" for a reason that has nothing to do with the metric
+        # itself, and the run would look complete.
+        raise
     except Exception as exc:
         result.skipped["BERTScore_F1"] = (
             f"{exc}. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'"

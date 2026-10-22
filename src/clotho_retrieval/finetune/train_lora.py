@@ -31,6 +31,7 @@ from typing import Any
 
 from ..analysis.compute_cost import StageCost, Stopwatch, environment_fingerprint
 from ..config import CaptionConfig, DataConfig, ModelConfig, TrainConfig
+from ..hub import load_with_hub_guidance, offline_is_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -169,7 +170,12 @@ def run_lora_finetune(
     if train_split is None:
         raise ValueError("run_lora_finetune() needs a training split.")
 
-    processor = AutoProcessor.from_pretrained(model_config.model_id)
+    processor = load_with_hub_guidance(
+        lambda: AutoProcessor.from_pretrained(
+            model_config.model_id, local_files_only=offline_is_enabled()
+        ),
+        model_id=model_config.model_id,
+    )
     verify_processor(processor)
 
     dataset = collate_split(train_split, prompt, data_config, audio_root=data_config.root / "clotho")
@@ -179,10 +185,14 @@ def run_lora_finetune(
         else None
     )
 
-    model = AutoModelForMultimodalLM.from_pretrained(
-        model_config.model_id,
-        dtype=_resolve_dtype(model_config.dtype),
-        attn_implementation=model_config.attn_implementation,
+    model = load_with_hub_guidance(
+        lambda: AutoModelForMultimodalLM.from_pretrained(
+            model_config.model_id,
+            dtype=_resolve_dtype(model_config.dtype),
+            attn_implementation=model_config.attn_implementation,
+            local_files_only=offline_is_enabled(),
+        ),
+        model_id=model_config.model_id,
     )
     model.config.use_cache = True  # Load-bearing for Gemma 4 KV sharing.
 

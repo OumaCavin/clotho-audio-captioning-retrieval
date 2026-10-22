@@ -1098,21 +1098,27 @@ def _write_split(root: Path, name: str, count: int = 100) -> None:
         (directory / f"{name}-{index:05d}.wav").write_bytes(b"")
 
 
-def _fake_interpreter(root: Path, probe_status: int) -> Path:
+def _fake_interpreter(root: Path, probe_status: int, cached_status: int | None = None) -> Path:
     """A ``python`` that records its arguments and answers the probe.
 
     The probe is the call that carries ``--check-only``; the exit status
     of that call is what the scripts branch on, so the fake honours it.
+    The cache check carries ``--cached`` and has a status of its own, so a
+    test can say what the cache holds without building a cache.
     """
     fakebin = root / "fakebin"
     fakebin.mkdir(exist_ok=True)
     calls = root / "calls.log"
     python = fakebin / "python"
+    cached_case = (
+        f"  *--cached*) exit {cached_status} ;;\n" if cached_status is not None else ""
+    )
     python.write_text(
         "#!/bin/sh\n"
         f'echo "$*" >> "{calls}"\n'
         'case "$*" in\n'
         f"  *--check-only*) exit {probe_status} ;;\n"
+        f"{cached_case}"
         "esac\n"
         "exit 0\n",
         encoding="utf-8",
@@ -1457,4 +1463,269 @@ def test_the_setup_script_offers_to_leave_the_audio_out() -> None:
     text = SETUP.read_text(encoding="utf-8")
     assert "--no-audio" in text
     assert "--with-data" in text, "the old flag has to keep working"
+
+
+# ---------------------------------------------------------------------------
+# The model weights
+# ---------------------------------------------------------------------------
+#
+# The pipeline loads four checkpoints from the Hugging Face Hub, and the
+# compute nodes of this cluster have no route out to the internet. Job 57815
+# died in the first stage that needed one, after four minutes of retries:
+#
+#     httpcore2.ConnectError: [Errno -2] Name or service not known
+#     huggingface_hub.errors.LocalEntryNotFoundError: Cannot find the
+#         requested files in the local cache
+#
+# So the weights are fetched on the login node, where the route out is, into
+# the cache on scratch that the compute node reads. The tests below check
+# that the setup script fetches them, and that the job refuses to start
+# without them.
+
+
+def _setup_weights_block() -> str:
+    """The step of the setup script that fetches the model weights."""
+    text = SETUP.read_text(encoding="utf-8")
+    start = text.find("# Step 9: model weights")
+    end = text.find("# Step 10:")
+    assert start >= 0 and end > start, "the setup script has no weights step"
+    return text[start:end]
+
+
+def _run_the_setup_weights_step(
+    root: Path, *, probe_status: int, with_weights: int = 1
+) -> tuple[int, str, str]:
+    """Run the setup script's weights step against a fake interpreter."""
+    fakebin = _fake_interpreter(root, probe_status)
+    harness = root / "setup_weights.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'REPO_DIR="{ROOT}"',
+                f'SCRATCH_ROOT="{root}"',
+                f'ENV_FILE="{root / "chui_env.sh"}"',
+                f'WITH_WEIGHTS="{with_weights}"',
+                'print_header() { printf "%s\\n" "$*"; }',
+                'print_step() { printf "%s\\n" "$*"; }',
+                'print_success() { printf "%s\\n" "$*"; }',
+                'print_warning() { printf "%s\\n" "$*"; }',
+                'print_error() { printf "%s\\n" "$*" >&2; }',
+                'die() { printf "DIE: %s\\n" "$*" >&2; exit 1; }',
+                _setup_weights_block(),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(root)},
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+def test_the_setup_script_fetches_the_weights_where_it_runs() -> None:
+    """The weights are fetched on the node the setup script runs on.
+
+    The setup script is run by hand on the login node, and the login node
+    is the one with the route out. The cache is on scratch, so the weights
+    fetched there are the weights the job reads.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_the_setup_weights_step(root, probe_status=0)
+        calls = root / "calls.log"
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    assert status == 0, f"the step did not succeed:\n{out}\n{err}"
+    assert "The Hugging Face Hub is reachable from this node" in out
+    assert "--check-only" in recorded, recorded
+    # Every configuration is given, because the stages do not all name the
+    # same checkpoints and one fetch is enough for the whole job.
+    assert "configs/default.yaml" in recorded, recorded
+    assert "configs/zeroshot.yaml" in recorded, recorded
+    assert "configs/finetune.yaml" in recorded, recorded
+
+
+def test_the_setup_script_stops_when_the_hub_is_unreachable() -> None:
+    """An unreachable Hub must stop the script before the transfer.
+
+    The script is the last thing that runs on the login node before the job
+    is submitted, so it is the last chance to tell the operator that the
+    weights could not be fetched. The message has to name the login node,
+    because the whole point is that this node is not the one with the route
+    out.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_the_setup_weights_step(root, probe_status=3)
+        calls = root / "calls.log"
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    assert status == 1, f"the step did not stop:\n{out}\n{err}"
+    assert "the weights have to be fetched on the login node" in err, err
+    assert "fetch_model.py" in err, err
+    # Only the probe ran. The transfer was never started.
+    assert recorded.count("--check-only") == 1, recorded
+
+
+def test_the_setup_script_can_leave_the_weights_out() -> None:
+    """A rehearsal that skips the weights has to say what is missing.
+
+    The option exists for a quick check of the environment, and a reader
+    who used it has to be told that the job will fail as soon as it loads a
+    model.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_the_setup_weights_step(
+            root, probe_status=0, with_weights=0
+        )
+        calls = root / "calls.log"
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    assert status == 0, f"the step did not succeed:\n{out}\n{err}"
+    assert "will fail as soon as it" in out, out
+    assert "fetch_model.py" in out, out
+    # The probe ran, but no transfer was started.
+    assert "--check-only" in recorded, recorded
+    assert "configs/default.yaml" not in recorded, recorded
+
+
+def test_the_setup_script_offers_to_leave_the_weights_out() -> None:
+    """The option has to be discoverable from the usage text."""
+    text = SETUP.read_text(encoding="utf-8")
+    assert "--no-weights" in text
+    assert "--with-weights" in text
+
+
+def _run_the_cache_check(root: Path, *, cached_status: int) -> tuple[int, str, str]:
+    """Run the batch script's cache check against a fake interpreter."""
+    fakebin = _fake_interpreter(root, probe_status=0, cached_status=cached_status)
+    harness = root / "cache_check.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'REPO_DIR="{ROOT}"',
+                f'ENV_FILE="{root / "chui_env.sh"}"',
+                f'HUGGINGFACE_HUB_CACHE="{root / "hub"}"',
+                'SLURM_NODELIST="hpc-icolo-12"',
+                f'cd "{ROOT}"',
+                _shell_function(PIPELINE, "log"),
+                _shell_function(PIPELINE, "fail"),
+                _shell_function(PIPELINE, "check_model_cache"),
+                "check_model_cache",
+                'status=$?',
+                'echo "check_status=${status}"',
+                'exit "${status}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(root)},
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+def test_the_batch_script_names_the_login_node_when_the_weights_are_missing() -> None:
+    """The job must refuse to start, and say what to do about it.
+
+    The check runs in the preflight, so it costs a second and saves a GPU
+    allocation. The message names the node that would have worked, because
+    the operator reading the log is on a compute node and cannot fetch
+    anything there.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        status, out, err = _run_the_cache_check(Path(tmp), cached_status=4)
+
+    assert status == 1, f"the check did not fail:\n{out}\n{err}"
+    assert "the model weights are not in" in err, err
+    assert "login node" in err, err
+    assert "fetch_model.py" in err, err
+    assert "resumes" in err, err
+
+
+def test_the_batch_script_passes_the_cache_check_when_the_weights_are_there() -> None:
+    """A cache that holds the weights must not stop the job."""
+    with tempfile.TemporaryDirectory() as tmp:
+        status, out, err = _run_the_cache_check(Path(tmp), cached_status=0)
+
+    assert status == 0, f"the check did not pass:\n{out}\n{err}"
+    assert "check_status=0" in out
+
+
+def test_the_batch_script_runs_the_job_offline() -> None:
+    """The job must not wait for a Hub it cannot reach.
+
+    Offline mode turns four minutes of retries into an immediate error, and
+    the error says the checkpoint is missing from the cache. The setting is
+    left overridable so that the script can also be run by hand on the login
+    node, where the download is possible.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    assert 'export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"' in text, (
+        "the job does not run offline"
+    )
+
+
+def test_the_batch_script_checks_the_weights_before_the_first_stage() -> None:
+    """The check has to be in the preflight, not in a stage.
+
+    A check inside the captioning stage would still catch it, but only
+    after the dataset stage has run and after the GPU has been allocated.
+    The preflight is the one place that costs nothing.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    preflight = _shell_function(PIPELINE, "preflight")
+    assert "check_model_cache" in preflight, preflight
+
+    preflight_at = text.find(preflight)
+    stages_at = text.find("for stage in ${ALL_STAGES}")
+    assert 0 < preflight_at < stages_at, (
+        "the weights are checked after the stages have started"
+    )
+
+
+def test_the_cache_check_asks_for_the_models_of_every_configuration() -> None:
+    """One check has to cover every checkpoint the job will load.
+
+    The stages do not all name the same models, so a check that read one
+    configuration would let the job start and then fail in the score stage,
+    hours later, with the same error the check was meant to prevent.
+    """
+    check = _shell_function(PIPELINE, "check_model_cache")
+    assert "--cached" in check, check
+    for name in ("default.yaml", "zeroshot.yaml", "finetune.yaml"):
+        assert name in check, f"the check does not ask for {name}"
+
+
+def test_the_guide_documents_the_model_weights() -> None:
+    """The failure that cost the second run has to be written down.
+
+    The traceback of job 57815 names neither the node that failed nor the
+    node that would have worked, so the explanation and the recovery have to
+    be in the guide, next to the ones for the dataset.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    assert "The model weights and the route out" in guide
+    assert "scripts/fetch_model.py" in guide
+    assert "HF_HUB_OFFLINE" in guide
+    assert "google/gemma-4-E2B-it" in guide
+    assert "laion/clap-htsat-unfused" in guide
+    # The setup script grew a step, and the table of steps has to agree.
+    assert "| 9 | Fetches the model weights" in guide
+    assert "| 10 | Runs the test suite" in guide
 

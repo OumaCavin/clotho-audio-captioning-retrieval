@@ -78,6 +78,20 @@ if [ -f "${ENV_FILE}" ]; then
   # shellcheck disable=SC1090
   . "${ENV_FILE}"
 fi
+
+# The job runs offline.
+#
+# The compute nodes of this cluster have no route out to the internet, so a
+# load that reaches for the Hub retries five times for each of the six
+# configuration files it looks for, which takes about four minutes, and
+# then fails with a message that names neither the node that failed nor the
+# one that would have worked. Offline mode makes the load read the cache
+# and nothing else, so a missing checkpoint is reported in a second and the
+# cache check in the preflight has already named the checkpoint.
+#
+# The setting is left overridable so that the script can also be run by hand
+# on the login node, where the download is possible.
+export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export SCRATCH_ROOT
 export PYTHONPATH="${SCRIPT_PATH%/run_pipeline_chui.sh}/src${PYTHONPATH:+:${PYTHONPATH}}"
 
@@ -197,6 +211,37 @@ put_environment_on_path() {
   export CONDA_PREFIX="${CONDA_ENV_PATH}"
 }
 
+# The model weights are checked before the first stage, because a job that
+# discovers the weights are missing discovers it four minutes into the
+# captioning stage, after the retry storm that a missing cache causes.
+#
+# The check touches no network: a compute node cannot ask the Hub anything,
+# and the answer it can give is the one that matters, which is whether the
+# cache on scratch holds the checkpoints the stages are about to load.
+check_model_cache() {
+  local status=0
+  python scripts/fetch_model.py --cached \
+    --config configs/default.yaml \
+    --config configs/zeroshot.yaml \
+    --config configs/finetune.yaml || status=$?
+  if [ "${status}" -eq 4 ]; then
+    fail "the model weights are not in ${HUGGINGFACE_HUB_CACHE:-the Hugging Face cache}"
+    fail "the compute nodes of this cluster have no route out to the internet, so"
+    fail "the weights have to be fetched on the login node before the job is"
+    fail "submitted:"
+    fail "  cd ${REPO_DIR}"
+    fail "  source ${ENV_FILE}"
+    fail "  python scripts/fetch_model.py"
+    fail "The transfer resumes, and the job finds the weights once they are there."
+    return 1
+  fi
+  if [ "${status}" -ne 0 ]; then
+    fail "the model cache check failed with exit status ${status}"
+    return 1
+  fi
+  return 0
+}
+
 # The environment is checked before any stage runs. An environment that was
 # left half installed by a failed setup is the failure mode that costs the
 # most: the job starts, allocates a GPU, downloads the dataset and the model
@@ -228,6 +273,10 @@ preflight() {
     fail "the environment is not ready. Run ./setup_chui.sh, then submit the job again."
     exit 1
   fi
+
+  # The weights are checked once the environment is known to be sound,
+  # because a check that runs against a broken interpreter says nothing.
+  check_model_cache || exit 1
 }
 
 # --------------------------------------------------------------------------
