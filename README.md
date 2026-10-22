@@ -66,6 +66,13 @@ megabytes, and the CUDA stack is about three gigabytes, so an install
 whose caches land at home dies part way through with
 `OSError: [Errno 122] Disk quota exceeded`.
 
+When the stack is installed, the script verifies it rather than
+assuming it. `pip check` reports three dependency conflicts, and each one
+is classified separately with the reason it is harmless; anything else
+fails the install. The script then imports the metric stack and checks
+the exact names it uses, because a declaration that cannot be satisfied
+says nothing about whether the code runs.
+
 `run_pipeline_chui.sh` runs the eight stages as a resumable Slurm job. It
 asks for the `gpulong` partition, which allows four days; `gpu1` allows
 only one, and a job that asks it for two is killed before the fine-tune
@@ -129,6 +136,18 @@ that range, so the declared range now selects nothing and pip reports
 still installable, and the ceiling stays below `0.5.0` because
 `aac-metrics` was written against the 0.4 line.
 
+After any install, check it:
+
+```bash
+python scripts/verify_environment.py
+```
+
+`pip check` reports three conflicts afterwards. It classifies each one
+separately, accepts the three that are accounted for with the reason each
+is harmless, and fails on anything else. It then imports the metric stack
+and checks the names it uses, which is the part that actually settles
+whether the deliberately broken declarations matter.
+
 Clotho is open access from Zenodo (record 4783391). No account, no licence
 click-through, about 7 GiB.
 
@@ -165,6 +184,8 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | LoRA save unusable | DeepSpeed ZeRO-3 scatters the adapter shards | documented; do not use ZeRO-3 here |
 | Gemma 4 will not load after a clean install | `msclap` pins `transformers<5.0.0`, so the `metrics` extra downgrades it below the floor | the metric packages are installed with `--no-deps`; `check_dependency_versions()` raises |
 | `No matching distribution found for pythonwrench` during setup | every release in `aac-metrics`' own `>=0.3.0,<0.4.0` range has been yanked from PyPI, so the range selects nothing | the pin is moved to `>=0.4.3,<0.5.0`, the oldest range that still resolves |
+| The setup script reports one conflict while `pip check` printed three | the old check looked for the word `msclap` anywhere in the output, so it accepted every conflict in that family and then named only one | every line is classified separately, each known conflict carries its reason, and an unknown one fails the install |
+| `ModuleNotFoundError: No module named 'clotho_retrieval.data'` after a fresh clone | a `.gitignore` pattern with no leading slash matches at any depth, so `data/` excluded `src/clotho_retrieval/data/` | the directory patterns are anchored with `/`, and `tests/test_repository_layout.py` fails if a source module is untracked |
 | fp16 overflow on a T4 | narrow range | `bfloat16` on every GPU |
 | Scores look plausible, gallery is wrong | Protocol A numbers quoted as Protocol B | protocol string recorded in every result file |
 
@@ -180,6 +201,14 @@ No GPU and no dataset required. The suite covers the parts that fail without
 raising: the Clotho parsers against the quirks of the real files, audio
 resampling, rank tie-breaking, the cluster bootstrap, the failure categories and
 the figure renderers.
+
+Two of the files are about the repository rather than the pipeline, and both
+exist because something failed quietly:
+
+| File | What it pins |
+|---|---|
+| `tests/test_repository_layout.py` | every source module is tracked by git, no directory pattern is unanchored, and the committed tree imports |
+| `tests/test_environment_verification.py` | the three known dependency conflicts are the only ones accepted, each carries a reason, and the metric stack's names are checked |
 
 ---
 

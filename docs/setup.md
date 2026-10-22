@@ -51,8 +51,7 @@ explicitly on the last line.
 The pin is a metadata restriction only. `msclap` itself imports just
 `AutoModel`, `AutoTokenizer` and `GPT2LMHeadModel`, all of which are
 present in `transformers` 5, so the code runs; only the declared
-dependency is out of date. `pip check` reports that one conflict
-afterwards, and it is expected.
+dependency is out of date.
 
 ### The `pythonwrench` range is not the one `aac-metrics` declares
 
@@ -89,6 +88,43 @@ python -m pip index versions pythonwrench
 ```
 
 `setup_chui.sh` does exactly the above, in the same order.
+
+### `pip check` reports three conflicts, and all three are accounted for
+
+With the install past, `pip check` reports three lines. They are not three
+variants of the same problem, and treating them as one is what made the
+setup script's own check wrong for months: it looked for the word
+`msclap` anywhere in the output, so it accepted the `librosa` and
+`pythonwrench` lines as well, and then announced that the only reported
+conflict was the deliberate `msclap` pin. The reader was shown three
+conflicts and told there were none.
+
+| Reported | What it actually is |
+|---|---|
+| `msclap` wants `transformers<5.0.0` | deliberate, and harmless: the three names `msclap` uses are all present in transformers 5 |
+| `msclap` wants `librosa<0.11.0` | stale metadata: msclap 1.3.4 never imports `librosa`, its audio path uses `torchlibrosa` |
+| `aac-metrics` wants `pythonwrench<0.4.0` | the range above, which PyPI has emptied, so the declaration selects nothing |
+
+None of that can be settled from the metadata, because the metadata is
+exactly what is in dispute. Only an import settles it, which is why
+`scripts/verify_environment.py` exists. It classifies every line
+`pip check` prints, accepts those three with the reason each one is
+harmless, and fails on any line that is not on the list. It then imports
+the metric stack and checks, by name, the exact symbols the metric stage
+uses: the seven `pythonwrench` names and `pythonwrench.semver.Version`
+that `aac-metrics` calls, the three `transformers` names that `msclap`
+calls, and `msclap.CLAP` itself, which `aac-metrics` imports at module
+level. A new release of either package that drops one of those names
+fails the check instead of failing later, in the middle of a metric run.
+
+```bash
+python scripts/verify_environment.py
+```
+
+The script prints the resolved version of every distribution that
+matters, so the report says which versions pip actually chose rather
+than leaving the reader to ask. `--skip-imports` restricts it to the
+classification alone.
 
 ### The version floors are requirements, not suggestions
 
@@ -127,10 +163,18 @@ T4 during fine-tuning.
 ## Verifying the install
 
 ```bash
+python scripts/verify_environment.py
 python -c "from clotho_retrieval.constants import MIN_TRANSFORMERS_VERSION; print(MIN_TRANSFORMERS_VERSION)"
 python scripts/download_clotho.py --metadata-only --splits evaluation
 python -m pytest tests/ -q
 ```
+
+The first command is the one that matters most after an install. It
+classifies the `pip check` conflicts, fails on any that is not one of the
+three accounted for, and then imports the metric stack and checks the
+names it uses. Everything after it checks a different thing: the second
+is the version floor, the third is that the released CSVs parse, and the
+last is the suite.
 
 The test suite needs no GPU and no dataset: it exercises the Clotho parsers
 against the quirks of the real files, audio resampling, rank tie-breaking, the
