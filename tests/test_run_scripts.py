@@ -10,13 +10,16 @@ against synthetic payloads rather than being trusted until someone runs them.
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
 
 
 def _load_script(name: str):
@@ -38,6 +41,170 @@ def eval_script():
 @pytest.fixture(scope="module")
 def figures_script():
     return _load_script("make_figures")
+
+
+@pytest.fixture(scope="module")
+def finetune_script():
+    return _load_script("run_finetune")
+
+
+# -- the fine-tune entry point ----------------------------------------------
+#
+# The fine-tune is the longest stage of the job and the last one that runs
+# before the captioning that depends on it, so a call that does not match the
+# trainer's signature is not a crash in the first second. It is a crash after
+# the model has been loaded onto the GPU, and it happens hours into a
+# two-day allocation, with everything before it already spent.
+
+
+def _fake_split(name: str, count: int = 5):
+    """A split of the right shape, without any data on disk."""
+    from clotho_retrieval.data.clotho import ClothoItem, ClothoSplit
+
+    items = [
+        ClothoItem(
+            file_name=f"{name}-{index}.wav",
+            split=name,
+            captions=("A caption for the clip", "Another caption for it"),
+        )
+        for index in range(count)
+    ]
+    return ClothoSplit(name=name, items=items)
+
+
+def _patch_the_finetune_script(finetune_script, monkeypatch, recorded, tmp_path):
+    """Replace everything the entry point calls with something cheap.
+
+    The trainer is the part that cannot run here, so it is replaced by a
+    recorder. The recorder still binds its call against the real signature,
+    which is the point of the test.
+    """
+    from clotho_retrieval.finetune.train_lora import run_lora_finetune
+
+    monkeypatch.setattr(
+        finetune_script, "check_dependency_versions", lambda *a, **k: None
+    )
+
+    def fake_load_split(root, split, require_audio=False):
+        return _fake_split(split)
+
+    monkeypatch.setattr(finetune_script, "load_split", fake_load_split)
+
+    def fake_trainer(*args, **kwargs):
+        # Binding against the real signature turns a mismatched call into a
+        # failure here, where the message can be read, rather than into a
+        # TypeError on a GPU node hours later.
+        inspect.signature(run_lora_finetune).bind(*args, **kwargs)
+        recorded["args"] = args
+        recorded["kwargs"] = kwargs
+        return SimpleNamespace(
+            adapter_path=tmp_path / "adapter",
+            final_loss=1.25,
+            wall_clock_s=60.0,
+            cost_usd=0.5,
+            peak_gpu_gb=10.0,
+        )
+
+    monkeypatch.setattr(finetune_script, "run_lora_finetune", fake_trainer)
+    return recorded
+
+
+def test_the_finetune_entry_point_calls_the_trainer_with_the_arguments_it_takes(
+    finetune_script, monkeypatch, tmp_path
+):
+    """The trainer's signature is not the script's to guess.
+
+    The script used to call the trainer with the whole configuration object
+    and a ``limit`` keyword. The trainer takes four configuration objects,
+    two of them required, and has no ``limit`` parameter at all, so the call
+    raised a TypeError. Nothing about that is visible without a GPU, and the
+    stage it breaks is the one that follows the two-hour captioning stage.
+    """
+    recorded: dict = {}
+    _patch_the_finetune_script(finetune_script, monkeypatch, recorded, tmp_path)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["run_finetune.py", "--config", str(ROOT / "configs" / "finetune.yaml")],
+    )
+
+    status = finetune_script.main()
+
+    assert status == 0
+    assert len(recorded["args"]) == 4, (
+        "the trainer takes the four configuration objects, one per argument"
+    )
+    config = finetune_script.load_config(ROOT / "configs" / "finetune.yaml")
+    assert recorded["args"] == (config.train, config.model, config.data, config.caption)
+    assert "train_split" in recorded["kwargs"]
+    assert "eval_split" in recorded["kwargs"]
+
+
+def test_the_finetune_entry_point_limits_the_split_it_trains_on(
+    finetune_script, monkeypatch, tmp_path
+):
+    """A smoke test has to train on fewer clips, and the index has to follow.
+
+    The split is indexed by clip name, and the index is derived from the
+    items. A truncated split that kept the full index would still answer for
+    clips that are not in it, and the trainer would collate a clip that the
+    caller believes is not there.
+    """
+    recorded: dict = {}
+    _patch_the_finetune_script(finetune_script, monkeypatch, recorded, tmp_path)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_finetune.py",
+            "--config",
+            str(ROOT / "configs" / "finetune.yaml"),
+            "--limit",
+            "2",
+        ],
+    )
+
+    status = finetune_script.main()
+
+    assert status == 0
+    train_split = recorded["kwargs"]["train_split"]
+    assert len(train_split) == 2
+    assert train_split.file_names == ["development-0.wav", "development-1.wav"]
+    # The third clip is not in the split, and the index has to say so.
+    assert train_split.get("development-2.wav") is None
+    with pytest.raises(KeyError):
+        train_split["development-2.wav"]
+
+
+def test_the_finetune_entry_point_can_skip_the_evaluation(
+    finetune_script, monkeypatch, tmp_path
+):
+    """The evaluation split is optional, and saying so has to be enough.
+
+    The validation audio is a precondition for the training split only when
+    the evaluation runs. A rehearsal on a machine that has the development
+    audio but not the validation audio has to be able to say so.
+    """
+    recorded: dict = {}
+    _patch_the_finetune_script(finetune_script, monkeypatch, recorded, tmp_path)
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "run_finetune.py",
+            "--config",
+            str(ROOT / "configs" / "finetune.yaml"),
+            "--no-eval",
+        ],
+    )
+
+    status = finetune_script.main()
+
+    assert status == 0
+    assert recorded["kwargs"]["eval_split"] is None
 
 
 # -- per-query scores -------------------------------------------------------

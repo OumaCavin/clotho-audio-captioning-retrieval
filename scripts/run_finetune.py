@@ -13,6 +13,7 @@ is the single most common way this setup silently fails.
 Examples:
     python scripts/run_finetune.py --config configs/finetune.yaml
     python scripts/run_finetune.py --config configs/finetune.yaml --epochs 1
+    python scripts/run_finetune.py --limit 32 --epochs 1  # smoke test
 """
 
 from __future__ import annotations
@@ -27,9 +28,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from clotho_retrieval.captioning.model import check_dependency_versions  # noqa: E402
 from clotho_retrieval.config import load_config  # noqa: E402
+from clotho_retrieval.data.clotho import load_split  # noqa: E402
 from clotho_retrieval.finetune.train_lora import run_lora_finetune  # noqa: E402
 
 logger = logging.getLogger("run_finetune")
+
+
+def _limited(split, limit: int | None):
+    """The first ``limit`` clips of a split, or the whole split.
+
+    The trainer takes a split rather than a count, so a smoke test is made by
+    handing it a shorter split. The lookup index is rebuilt with it, because
+    it is derived from the items: a truncated split that kept the full index
+    would still answer for clips that are not there.
+    """
+    if limit is None or limit >= len(split):
+        return split
+    return dataclasses.replace(split, items=split.items[:limit])
 
 
 def main() -> int:
@@ -41,6 +56,11 @@ def main() -> int:
         type=int,
         default=None,
         help="Train on the first N clips only, to validate the setup.",
+    )
+    parser.add_argument(
+        "--no-eval",
+        action="store_true",
+        help="Skip the per-epoch evaluation on the validation split.",
     )
     args = parser.parse_args()
 
@@ -60,7 +80,36 @@ def main() -> int:
             train=dataclasses.replace(config.train, num_train_epochs=args.epochs),
         )
 
-    outcome = run_lora_finetune(config, limit=args.limit)
+    # The trainer takes the four configuration objects and the two splits
+    # separately, the same way the command line interface calls it. Building
+    # the splits here keeps the trainer independent of the data layout.
+    train_split = _limited(
+        load_split(config.data.root, config.data.train_split, require_audio=True),
+        args.limit,
+    )
+    eval_split = None
+    if not args.no_eval:
+        eval_split = _limited(
+            load_split(config.data.root, config.data.validation_split, require_audio=True),
+            args.limit,
+        )
+    logger.info(
+        "Training on %d clips of %s, evaluating on %d clips of %s",
+        len(train_split),
+        config.data.train_split,
+        len(eval_split) if eval_split is not None else 0,
+        config.data.validation_split,
+    )
+
+    outcome = run_lora_finetune(
+        config.train,
+        config.model,
+        config.data,
+        config.caption,
+        output_dir=config.train.output_dir,
+        train_split=train_split,
+        eval_split=eval_split,
+    )
 
     print(f"\nAdapter written to {outcome.adapter_path}")
     print(f"Final training loss: {outcome.final_loss:.4f}")
