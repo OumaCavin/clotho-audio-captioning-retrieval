@@ -8,12 +8,29 @@ this project there. `setup_chui.sh` builds the environment and
 ## The cluster in one paragraph
 
 Each node has 96 cores, 355 GB of RAM and two NVIDIA L40S cards with 48 GB
-each. The partitions are `normal`, `gpu1`, `gpulong` and `gpupmi`. The
-cluster asks that **nothing large is stored in the home directory**: the home
-directory holds the git checkout, and the scratch filesystem holds the
+each. The partitions, with the wall clock each one allows:
+
+| Partition | Wall clock | Use |
+|---|---|---|
+| `test` | 1 hour | smoke tests |
+| `debug` | 30 minutes | debugging |
+| `gpu1` | 1 day | short GPU jobs |
+| `normal` | 1 day | the default |
+| `gpulong` | 4 days | the pipeline |
+| `cpulong` | 8 days | long CPU jobs |
+
+The cluster asks that **nothing large is stored in the home directory**: the
+home directory holds the git checkout, and the scratch filesystem holds the
 dataset, the model weights, the conda environment, the logs and the results.
 `setup_chui.sh` enforces that by putting symlinks in the checkout and
 pointing every cache into scratch.
+
+That request is not advisory. The home directory of an account has a quota
+of a few hundred megabytes, and the CUDA stack alone is about three
+gigabytes. Any tool that downloads something by default puts it at home
+unless it is told otherwise, so the redirections have to be in place
+*before* the first download and not after it. See
+[Disk space and the home quota](#disk-space-and-the-home-quota).
 
 The login node has no GPU driver. Anything that needs a GPU has to go
 through `srun` or a batch job, and that includes checking the install.
@@ -43,7 +60,8 @@ the eight stages.
 
 | Step | What it does |
 |---|---|
-| 1 | Checks that Slurm is present and lists the partitions |
+| 0 | Points every cache at scratch, before anything is downloaded |
+| 1 | Checks that Slurm is present, lists the partitions and reports the free space of each filesystem |
 | 2 | Creates the scratch directory tree |
 | 3 | Finds the repository and links `data`, `results`, `runs`, `figures` and `logs` into scratch |
 | 4 | Creates the `clotho_retrieval` conda environment under scratch with Python 3.12 |
@@ -83,6 +101,7 @@ VERIFY_PARTITION=gpulong \
 
 ~/scratch/clotho_retrieval/
   conda_local/envs/clotho_retrieval/    the conda environment
+  conda_local/pkgs/                     the conda package cache
   data/clotho/                          Clotho v2.1, about 7 GiB
   results/zeroshot/                     the zero-shot captions and metrics
   results/finetuned/                    the fine-tuned captions and metrics
@@ -99,6 +118,68 @@ The configs use relative paths on purpose, so the same checkout runs on
 Colab, on a laptop and on the cluster. The symlinks are what move those
 relative paths onto scratch. Every one of them is already listed in
 `.gitignore`, so the working tree stays clean.
+
+## Disk space and the home quota
+
+The home directory of a CHUI account is small, and the failure it produces
+is a slow one. The install of the CUDA stack pulls about three gigabytes of
+wheels, and pip writes every one of them into its cache before unpacking it.
+If that cache is at home, the install fills the home quota part way through
+the download of the last wheel and stops with
+
+```
+ERROR: Could not install packages due to an OSError: [Errno 122] Disk quota exceeded
+```
+
+which reads like a broken mirror and is not one. Everything that was
+downloaded before that point is still at home, taking up the space that was
+left, so a second attempt fails sooner.
+
+Three things prevent it, and all three have to be in place *before* the
+first download:
+
+| What | Where it goes |
+|---|---|
+| the pip wheel cache | `PIP_CACHE_DIR` -> `~/scratch/clotho_retrieval/cache/pip` |
+| the conda package cache | `CONDA_PKGS_DIRS` -> `~/scratch/clotho_retrieval/conda_local/pkgs` |
+| the temporary download directory | `TMPDIR` -> `~/scratch/clotho_retrieval/tmp` |
+
+`setup_chui.sh` exports all three in its step 0, and it also passes
+`--no-cache-dir` to every pip call, so the wheels are unpacked and then
+discarded instead of being kept a second time. That saves about three
+gigabytes of scratch as well, at the cost of re-downloading the wheels if
+the install is repeated.
+
+The script prints the free space of the home filesystem and of scratch
+before the install and again after it, removes a stale pip or conda cache
+left at home by an earlier run, and if an install still fails it says which
+filesystem to look at.
+
+Roughly what the whole run needs on scratch:
+
+| Item | Size |
+|---|---|
+| the conda environment | 5 GB |
+| the model weights | 1 GB |
+| the Clotho audio | 7 GB |
+| the captions, the metrics and the figures | under 1 GB |
+
+To check it by hand:
+
+```bash
+df -h ~ ~/scratch
+du -sh ~/scratch/clotho_retrieval/*
+```
+
+To recover from a quota failure without re-running everything:
+
+```bash
+rm -rf ~/.cache/pip ~/.conda/pkgs
+./setup_chui.sh
+```
+
+The setup script is safe to re-run. The conda environment is reused, and the
+stages of the pipeline that already have an output are skipped.
 
 ## The dependency conflict, and why the install is not one pip command
 
@@ -180,7 +261,20 @@ times, and every completed stage is skipped on the next attempt.
 
 ## Resources
 
-The default request is one L40S, 16 CPUs and 64 GB of memory for 48 hours.
+The default request is one L40S, 16 CPUs and 64 GB of memory for 48 hours
+on the `gpulong` partition.
+
+`gpulong` is the partition the pipeline asks for, and the reason is the wall
+clock. `gpu1` allows one day and `gpulong` allows four, and the fine-tuning
+stage is the long one: three epochs over the 3,839 development clips, each
+with five reference captions. A job that asks for two days on `gpu1` is not
+admitted, or is admitted with a clamped limit and killed before the
+fine-tune finishes. The job log states both numbers on its first lines, so
+a clamped request is visible immediately:
+
+```
+[pipeline] partition gpulong allows 4-00:01:00; this job was given 2880 minutes
+```
 
 One GPU is enough. The node has two L40S cards, but a second one does not
 help: the fine-tuning stage is single-device, and the captioning stage is
@@ -191,9 +285,7 @@ The memory request is for the host, not for the card. `jobmem` reports what a
 running job actually needed, which is the number to trust when the request
 is too small.
 
-The wall clock is the real constraint. The fine-tuning stage is the long one:
-three epochs over the 3,839 development clips, each with five reference
-captions.
+To use the full four days of the partition:
 
 ```bash
 sbatch --time=4-00:00:00 run_pipeline_chui.sh
@@ -225,9 +317,12 @@ home filesystem.
 | Symptom | Cause | Fix |
 |---|---|---|
 | `sbatch` fails with "Unable to open file .../logs/pipeline_1.out" | the log directory does not exist yet | run `./setup_chui.sh`, or `mkdir -p ~/scratch/clotho_retrieval/logs` |
+| `OSError: [Errno 122] Disk quota exceeded` during the install | a cache was written to the home directory | `rm -rf ~/.cache/pip ~/.conda/pkgs` and re-run `./setup_chui.sh`; the script now points the pip and conda caches at scratch before the first download |
 | `CUDA available: False` in the job log | the job landed on a node without a GPU | check the partition, `gpulong` and `gpu1` are the GPU ones |
 | `nvidia-smi: command not found` | the login node has no driver | use `srun` or a batch job |
 | `No module named torch` in the job | the environment was not activated | check that `CONDA_ENV_PATH` points at the scratch environment |
+| The job stops with "the environment is not ready" | the install did not finish | the preflight checks torch, transformers and the package before any stage runs; re-run `./setup_chui.sh` |
+| The job is killed before the fine-tune ends | the wall clock of the partition is shorter than the request | `gpulong` allows four days, `gpu1` only one; the job log prints both numbers |
 | `FileNotFoundError: No LoRA adapter` | the fine-tune stage has not finished | check `runs/gemma4-e2b-lora/adapter_config.json` |
 | `transformers` below 5.5.2 in the job | the environment was built by hand | re-run `./setup_chui.sh --recreate` |
 | The job dies with "Device or resource busy" | the shared-memory allocator on a shared node | `chui_env.sh` sets `TORCH_LOADER_SHM_DISABLE=1`; make sure it is sourced |
@@ -242,7 +337,7 @@ conda activate ~/scratch/clotho_retrieval/conda_local/envs/clotho_retrieval
 cd ~/clotho-audio-captioning-retrieval
 
 # an interactive GPU session
-srun --partition=gpu1 --gres=gpu:1 --cpus-per-task=16 --mem=64G \
+srun --partition=gpulong --gres=gpu:1 --cpus-per-task=16 --mem=64G \
      --time=02:00:00 --pty bash -i
 
 # inside it
