@@ -28,8 +28,17 @@
 #   AUTO_RESUBMIT  set to 1 to resubmit the job if the run is incomplete
 #   MAX_RESUBMITS  how many times to resubmit (default 3)
 #
+# The GPU partitions of this cluster have different wall clock limits: gpu1
+# allows one day, gpulong four days and cpulong eight. The pipeline needs up
+# to two days, so it asks for gpulong. A job that requests more time than its
+# partition allows is not admitted, and a job admitted with a clamped limit
+# is killed before the fine-tune finishes.
+#
+# The output paths below are absolute, so the job can be submitted from any
+# directory. The directory has to exist before the job starts, because Slurm
+# opens the log file before it runs the script; setup_chui.sh creates it.
 #SBATCH --job-name=clotho-pipeline
-#SBATCH --partition=gpu1
+#SBATCH --partition=gpulong
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=64G
@@ -106,6 +115,49 @@ should_skip() {
 mark_done() { COMPLETED_STAGES="${COMPLETED_STAGES} $1"; }
 mark_failed() { FAILED_STAGES="${FAILED_STAGES} $1"; }
 
+# The free space of each filesystem. The job downloads the dataset, the model
+# weights and the captions, so it is worth knowing up front how much room
+# there is on each side.
+report_space() {
+  df -h "${HOME}" 2>/dev/null | tail -n 1 | \
+    awk '{printf "    %-8s %-26s %8s used of %8s, %8s free (%s)\n", "home", $1, $3, $2, $4, $5}'
+  df -h "${SCRATCH_ROOT}" 2>/dev/null | tail -n 1 | \
+    awk '{printf "    %-8s %-26s %8s used of %8s, %8s free (%s)\n", "scratch", $1, $3, $2, $4, $5}'
+}
+
+# The environment is checked before any stage runs. An environment that was
+# left half installed by a failed setup is the failure mode that costs the
+# most: the job starts, allocates a GPU, downloads the dataset and the model
+# weights, and only then discovers that torch is not there. The check takes
+# a second and saves the whole allocation.
+preflight() {
+  local problems=0
+
+  if ! python -c "import torch" >/dev/null 2>&1; then
+    fail "torch is not installed in ${CONDA_ENV_PATH}"
+    problems=1
+  else
+    log "torch $(python -c 'import torch; print(torch.__version__)')"
+  fi
+
+  if ! python -c "import transformers" >/dev/null 2>&1; then
+    fail "transformers is not installed in ${CONDA_ENV_PATH}"
+    problems=1
+  else
+    log "transformers $(python -c 'import transformers; print(transformers.__version__)')"
+  fi
+
+  if ! python -c "import clotho_retrieval" >/dev/null 2>&1; then
+    fail "the project package is not importable; check PYTHONPATH"
+    problems=1
+  fi
+
+  if [ "${problems}" -ne 0 ]; then
+    fail "the environment is not ready. Run ./setup_chui.sh, then submit the job again."
+    exit 1
+  fi
+}
+
 # --------------------------------------------------------------------------
 # Environment
 # --------------------------------------------------------------------------
@@ -114,6 +166,18 @@ log "job ${SLURM_JOB_ID:-none} on node ${SLURM_NODELIST:-none}, partition ${SLUR
 log "stages requested: ${STAGES}"
 log "repository: ${REPO_DIR}"
 log "scratch root: ${SCRATCH_ROOT}"
+
+# The wall clock the partition allows and the wall clock the job was given
+# are worth comparing explicitly. When the second is smaller than the first,
+# Slurm clamped the request, and a job that is killed at the limit leaves an
+# incomplete run that has to be resubmitted.
+if [ -n "${SLURM_JOB_PARTITION:-}" ] && command -v scontrol >/dev/null 2>&1; then
+  MAXTIME="$(scontrol show partition "${SLURM_JOB_PARTITION}" 2>/dev/null \
+    | sed -n 's/.*MaxTime=\([^ ]*\).*/\1/p')"
+  if [ -n "${MAXTIME}" ]; then
+    log "partition ${SLURM_JOB_PARTITION} allows ${MAXTIME}; this job was given ${SLURM_JOB_TIME_LIMIT:-unknown} minutes"
+  fi
+fi
 
 if [ -f "${ENV_FILE}" ]; then
   log "sourced ${ENV_FILE}"
@@ -141,6 +205,11 @@ else
 fi
 
 mkdir -p "${SCRATCH_ROOT}/logs" "${TMPDIR:-${SCRATCH_ROOT}/tmp}"
+
+log "free space:"
+report_space
+
+preflight
 
 # --------------------------------------------------------------------------
 # Stage functions

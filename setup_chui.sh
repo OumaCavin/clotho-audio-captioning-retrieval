@@ -3,6 +3,7 @@
 # Set up the Clotho retrieval project on the KENET CHUI cluster.
 #
 # The steps, in order:
+#   0. redirect every cache into scratch, before anything is downloaded
 #   1. check that Slurm is present and list the partitions
 #   2. create the scratch directory tree
 #   3. locate the repository and link the scratch directories into it
@@ -50,8 +51,11 @@ PYTORCH_INDEX_URL="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}"
 CONDA_ACTIVATE_PATH="${CONDA_ACTIVATE_PATH:-/scratch/lustre/apps/eng/gpu/miniconda3/bin/activate}"
 
 # The verification step needs a GPU, and the login node does not have one, so
-# it has to go through a compute node.
-VERIFY_PARTITION="${VERIFY_PARTITION:-gpu1}"
+# it has to go through a compute node. The GPU partitions differ in the wall
+# clock they allow: gpu1 one day, gpulong four days, cpulong eight days. A
+# job that asks for more time than its partition allows is not admitted, so
+# the long partition is the safe default for the pipeline.
+VERIFY_PARTITION="${VERIFY_PARTITION:-gpulong}"
 VERIFY_CPUS="${VERIFY_CPUS:-8}"
 VERIFY_MEM="${VERIFY_MEM:-32G}"
 VERIFY_TIME="${VERIFY_TIME:-00:10:00}"
@@ -98,6 +102,117 @@ die() { print_error "$1"; exit 1; }
 
 TOTAL_STEPS=9
 
+# The free space of each filesystem. A quota failure is much easier to read
+# back from the log when the numbers were printed before the download, so
+# this is called on both sides of the install.
+report_space() {
+  local label="$1"
+  print_info "${label}"
+  df -h "${HOME}" 2>/dev/null | tail -n 1 | \
+    awk '{printf "    %-8s %-26s %8s used of %8s, %8s free (%s)\n", "home", $1, $3, $2, $4, $5}'
+  df -h "${SCRATCH_ROOT}" 2>/dev/null | tail -n 1 | \
+    awk '{printf "    %-8s %-26s %8s used of %8s, %8s free (%s)\n", "scratch", $1, $3, $2, $4, $5}'
+}
+
+directory_size() {
+  du -sh "$1" 2>/dev/null | awk '{print $1}'
+}
+
+# A previous run of this script, or any other use of pip and conda on this
+# account, leaves a cache in the home directory. That cache is competing for
+# the same few hundred megabytes the install needs, and it is worth nothing:
+# the scratch filesystem holds the real one, and a cache can always be
+# rebuilt. Removing it is safe, and the size is reported so the log says
+# where the space went. Set KEEP_HOME_CACHE=1 to leave the caches alone.
+clean_home_caches() {
+  local removed=0
+  for cache in "${HOME}/.cache/pip" "${HOME}/.conda/pkgs"; do
+    if [ ! -d "${cache}" ]; then
+      continue
+    fi
+    if [ "${KEEP_HOME_CACHE:-0}" = "1" ]; then
+      print_info "keeping ${cache} as requested"
+      continue
+    fi
+    local size
+    size="$(directory_size "${cache}")"
+    if rm -rf "${cache}"; then
+      print_success "removed the home cache ${cache} (${size})"
+      removed=1
+    else
+      print_warning "could not remove ${cache}; remove it by hand"
+    fi
+  done
+  if [ "${removed}" = "0" ]; then
+    print_info "no cache was found in the home directory"
+  fi
+}
+
+# Run a pip install and, when it fails, say what to do about it. The usual
+# failure on this cluster is a full quota, and the raw pip traceback does
+# not say which filesystem filled up or how to get out of it.
+pip_install() {
+  if python -m pip "$@"; then
+    return 0
+  fi
+  print_error "pip $1 failed."
+  print_error ""
+  print_error "If the message above says 'Disk quota exceeded', a filesystem is"
+  print_error "full. The free space of each one was printed before the install."
+  print_error "The caches and the conda environment are on scratch, so the full"
+  print_error "one is almost always the home directory."
+  print_error ""
+  print_error "  df -h ${HOME} ${SCRATCH_ROOT}"
+  print_error "  rm -rf ${HOME}/.cache/pip ${HOME}/.conda/pkgs"
+  print_error ""
+  print_error "Then run this script again. It is safe to re-run: the conda"
+  print_error "environment is reused and the stages that already have an output"
+  print_error "are skipped."
+  exit 1
+}
+
+# --------------------------------------------------------------------------
+# Step 0: the caches, before anything is downloaded
+# --------------------------------------------------------------------------
+
+# Every cache is redirected into the scratch filesystem here, before the
+# first download, and that ordering is the whole point of this step. pip
+# writes the wheels it fetches into PIP_CACHE_DIR and XDG_CACHE_HOME, and
+# conda writes the packages it fetches into CONDA_PKGS_DIRS. When they are
+# unset they land in the home directory, and the home directory of a CHUI
+# account has a quota of a few hundred megabytes. The CUDA stack alone is
+# about three gigabytes, so an install that follows the default of the tools
+# does not fail cleanly: it dies part way through the download of the last
+# CUDA wheel with "Errno 122 Disk quota exceeded", and everything fetched
+# before that is still sitting in the home directory taking up the space that
+# was left.
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${SCRATCH_ROOT}/cache/xdg}"
+export HF_HOME="${HF_HOME:-${SCRATCH_ROOT}/cache/huggingface}"
+export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE:-${SCRATCH_ROOT}/cache/huggingface/hub}"
+export TORCH_HOME="${TORCH_HOME:-${SCRATCH_ROOT}/cache/torch}"
+export MPLCONFIGDIR="${MPLCONFIGDIR:-${SCRATCH_ROOT}/cache/matplotlib}"
+export AAC_METRICS_CACHE_PATH="${AAC_METRICS_CACHE_PATH:-${SCRATCH_ROOT}/cache/aac_metrics}"
+export NLTK_DATA="${NLTK_DATA:-${SCRATCH_ROOT}/cache/nltk}"
+export PIP_CACHE_DIR="${PIP_CACHE_DIR:-${SCRATCH_ROOT}/cache/pip}"
+export CONDA_PKGS_DIRS="${CONDA_PKGS_DIRS:-${SCRATCH_ROOT}/conda_local/pkgs}"
+export TMPDIR="${TMPDIR:-${SCRATCH_ROOT}/tmp}"
+export TEMP="${TEMP:-${SCRATCH_ROOT}/tmp}"
+export TMP="${TMP:-${SCRATCH_ROOT}/tmp}"
+export TORCH_LOADER_SHM_DISABLE=1
+export TOKENIZERS_PARALLELISM=false
+export HF_HUB_DISABLE_TELEMETRY=1
+
+mkdir -p "${XDG_CACHE_HOME}" "${HF_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" \
+         "${MPLCONFIGDIR}" "${AAC_METRICS_CACHE_PATH}" "${NLTK_DATA}" "${PIP_CACHE_DIR}" \
+         "${CONDA_PKGS_DIRS}" "${TMPDIR}"
+
+# The redirection above only governs what this run writes. A cache left in the
+# home directory by an earlier run is still sitting there, competing for the
+# same few hundred megabytes, so it goes before the install starts rather
+# than in the middle of it.
+print_step "Clearing the caches left in the home directory"
+clean_home_caches
+
 # --------------------------------------------------------------------------
 # Step 1: cluster preflight
 # --------------------------------------------------------------------------
@@ -131,6 +246,14 @@ if [ ! -w "${SCRATCH_ROOT}" ]; then
 fi
 print_success "Scratch root is writable: ${SCRATCH_ROOT}"
 
+# The two filesystems have very different budgets, and the whole install
+# depends on knowing which one is which. The home directory of a CHUI
+# account holds the checkout and nothing else; the scratch filesystem holds
+# the environment, the caches and the dataset.
+report_space "Free space before the install"
+print_info "the install needs about 5 GB of scratch for the environment and"
+print_info "about 3 GB of downloads that are not kept"
+
 # --------------------------------------------------------------------------
 # Step 2: directory structure
 # --------------------------------------------------------------------------
@@ -152,12 +275,14 @@ SCRATCH_DIRS=(
   "${SCRATCH_ROOT}/cache/matplotlib"
   "${SCRATCH_ROOT}/cache/aac_metrics"
   "${SCRATCH_ROOT}/cache/nltk"
+  "${SCRATCH_ROOT}/cache/pip"
   "${SCRATCH_ROOT}/conda_local/envs"
+  "${SCRATCH_ROOT}/conda_local/pkgs"
 )
 for d in "${SCRATCH_DIRS[@]}"; do
   mkdir -p "${d}"
 done
-print_success "Created ${#SCRATCH_DIRS[@]} directories under ${SCRATCH_ROOT}"
+print_success "Ensured ${#SCRATCH_DIRS[@]} directories under ${SCRATCH_ROOT}"
 
 # --------------------------------------------------------------------------
 # Step 3: repository and scratch links
@@ -290,13 +415,17 @@ trl>=1.4.0
 EOF
 print_success "Wrote ${CONSTRAINTS}"
 
-PIP_ARGS=(--disable-pip-version-check -c "${CONSTRAINTS}")
+# --no-cache-dir keeps pip from keeping a second copy of every wheel it
+# downloads. The CUDA stack is about three gigabytes, and a cached copy of it
+# is three gigabytes of scratch that buys nothing: the environment holds the
+# packages anyway, and the cache is only useful if the install is repeated.
+PIP_ARGS=(--disable-pip-version-check --no-cache-dir -c "${CONSTRAINTS}")
 
 print_step "Upgrading the build tools"
-python -m pip install --upgrade pip setuptools wheel
+pip_install install --no-cache-dir --upgrade pip setuptools wheel
 
 print_step "Installing torch ${TORCH_VERSION} and torchaudio ${TORCHAUDIO_VERSION} (${TORCH_CUDA_INDEX})"
-python -m pip install "${PIP_ARGS[@]}" \
+pip_install install "${PIP_ARGS[@]}" \
   "torch==${TORCH_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}" \
   --index-url "${PYTORCH_INDEX_URL}"
 
@@ -306,19 +435,19 @@ print_step "Installing the project, the modelling stack and the tooling"
 # project needs for Gemma 4. Installing the extra normally would silently
 # downgrade transformers and break the model. The metric packages are put in
 # by hand in the next step, with their real dependencies.
-python -m pip install "${PIP_ARGS[@]}" -e ".[gpu,retrieval,dev]"
+pip_install install "${PIP_ARGS[@]}" -e ".[gpu,retrieval,dev]"
 
 print_step "Installing the reference metric suite"
 # bert-score and nltk are the parts of the metrics extra that resolve cleanly.
-python -m pip install "${PIP_ARGS[@]}" "bert-score>=0.3.13" "nltk>=3.8.1"
+pip_install install "${PIP_ARGS[@]}" "bert-score>=0.3.13" "nltk>=3.8.1"
 
 print_step "Installing aac-metrics and msclap without their dependency pins"
 # --no-deps is what keeps msclap from dragging transformers back below 5.0.0.
 # Their genuine runtime requirements are installed explicitly on the next
 # line, and msclap itself only uses AutoModel, AutoTokenizer and
 # GPT2LMHeadModel from transformers, all of which survive in transformers 5.
-python -m pip install "${PIP_ARGS[@]}" --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
-python -m pip install "${PIP_ARGS[@]}" \
+pip_install install "${PIP_ARGS[@]}" --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
+pip_install install "${PIP_ARGS[@]}" \
   "pythonwrench>=0.3.0,<0.4.0" \
   "torchmetrics>=0.11.4" \
   "torchlibrosa>=0.1.0,<0.2.0" \
@@ -346,6 +475,9 @@ for name, parsed in versions.items():
     print('  ' + name + ' ' + '.'.join(str(p) for p in parsed))
 " || die "The modelling stack does not satisfy the version floors"
 
+report_space "Free space after the install"
+print_info "the conda environment now takes $(directory_size "${CONDA_ENV_PATH}") on scratch"
+
 # --------------------------------------------------------------------------
 # Step 6: environment file
 # --------------------------------------------------------------------------
@@ -370,6 +502,8 @@ export HUGGINGFACE_HUB_CACHE="${SCRATCH_ROOT}/cache/huggingface/hub"
 export HF_HUB_DISABLE_TELEMETRY=1
 export TORCH_HOME="${SCRATCH_ROOT}/cache/torch"
 export XDG_CACHE_HOME="${SCRATCH_ROOT}/cache/xdg"
+export PIP_CACHE_DIR="${SCRATCH_ROOT}/cache/pip"
+export CONDA_PKGS_DIRS="${SCRATCH_ROOT}/conda_local/pkgs"
 export MPLCONFIGDIR="${SCRATCH_ROOT}/cache/matplotlib"
 
 # aac-metrics downloads the Stanford CoreNLP jar into its cache. Pointing it
@@ -520,7 +654,7 @@ ${C_BLUE}Useful variations${C_RESET}
   LIMIT=50 sbatch run_pipeline_chui.sh
 
   # an interactive GPU session
-  srun --partition=gpu1 --gres=gpu:1 --cpus-per-task=16 --mem=64G \\
+  srun --partition=gpulong --gres=gpu:1 --cpus-per-task=16 --mem=64G \\
        --time=02:00:00 --pty bash -i
 
 EOF
