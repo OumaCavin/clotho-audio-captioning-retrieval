@@ -27,6 +27,7 @@ from __future__ import annotations
 import inspect
 import logging
 import os
+import shutil
 import socket
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -63,6 +64,15 @@ the pipeline again:
 
 The transfer resumes, so an interrupted download is not lost, and the job
 finds the weights in the cache once they are there.
+
+The weights can also be uploaded to the cluster by hand, when they have been
+downloaded somewhere else:
+
+  python scripts/install_model_cache.py --model-id <repository> \
+      --source <the folder holding the downloaded files>
+
+The files to upload, and the layout they have to end up in, are listed in
+docs/chui.md under "Bringing the weights in by hand".
 """
 
 #: The models the pipeline loads, and what each one is for.
@@ -80,15 +90,86 @@ PIPELINE_MODELS: tuple[tuple[str, str], ...] = (
 
 #: Weight files that the Hub keeps alongside the ones that are read. The
 #: safetensors files are what ``from_pretrained`` reads, and the others are
-#: the TensorFlow, Flax and ONNX copies of the same tensors, which are
-#: several gigabytes each for a model this size.
+#: the TensorFlow, Flax, ONNX and OpenVINO copies of the same tensors, which
+#: are several gigabytes each for a model this size.
+#:
+#: The patterns are matched with ``fnmatch``, where ``*`` crosses a directory
+#: separator, so ``*.onnx`` covers ``onnx/model.onnx`` as well. The OpenVINO
+#: copies of the sentence encoder are a directory of their own and have to be
+#: named as one.
 WEIGHT_IGNORE_PATTERNS: tuple[str, ...] = (
     "*.h5",
     "*.msgpack",
     "*.tflite",
     "*.onnx",
     "*.ot",
+    "openvino/*",
 )
+
+#: The files each model needs before it can be loaded.
+#:
+#: These are the files the loaders read, not every file the repository
+#: holds. The difference matters: the sentence encoder ships seven copies of
+#: the same tensors for seven runtimes, and the BERTScore checkpoint ships a
+#: three-gigabyte TensorFlow copy of the weights, and none of them are read.
+#:
+#: The list is what makes an installed cache checkable. A cache that holds
+#: the weights but not the chat template loads the model and then fails at
+#: the first generated caption, hours into a job, so a check that only asks
+#: whether the snapshot directory is non-empty is not good enough.
+REQUIRED_FILES: dict[str, tuple[str, ...]] = {
+    GEMMA_MODEL_ID: (
+        "config.json",
+        "generation_config.json",
+        "chat_template.jinja",
+        "processor_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "model.safetensors",
+    ),
+    RETRIEVAL_TEXT_ENCODER: (
+        "config.json",
+        "config_sentence_transformers.json",
+        "modules.json",
+        "sentence_bert_config.json",
+        "special_tokens_map.json",
+        "1_Pooling/config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.txt",
+        "model.safetensors",
+    ),
+    RETRIEVAL_AUDIO_TEXT_MODEL: (
+        "config.json",
+        "preprocessor_config.json",
+        "special_tokens_map.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "pytorch_model.bin",
+    ),
+    BERTSCORE_MODEL: (
+        "config.json",
+        "tokenizer_config.json",
+        "vocab.json",
+        "merges.txt",
+        "bpe_encoder.bin",
+        "pytorch_model.bin",
+    ),
+}
+
+#: The revision name used when the Hub cannot be asked which commit the
+#: files came from. It is a name and not a commit hash, and it says so, so a
+#: reader of the cache can tell that the files were installed by hand.
+LOCAL_REVISION = "main-local"
+
+#: The files that may hold the revision of a hand-installed model.
+#:
+#: A folder downloaded from the Hub's file browser carries no record of which
+#: commit it came from, so one can be dropped into it to say.
+_REVISION_MARKERS: tuple[str, ...] = ("revision.txt", ".revision")
+
 
 #: The error names that mean "the weights are not in the local cache".
 #:
@@ -224,13 +305,18 @@ def model_is_cached(model_id: str) -> bool:
     points at, because that is what ``from_pretrained`` reads. A cache that
     holds only a lock file, or a revision that points at a directory that
     was never written, is not a cache.
+
+    The revision is read the way the Hub client reads it, which is verbatim.
+    A reference file written with a trailing newline names a directory that
+    does not exist, so a cache that the loader would refuse is not reported
+    as cached here either.
     """
     root = model_cache_dir(model_id)
     reference = root / "refs" / "main"
     if not reference.is_file():
         return False
     try:
-        revision = reference.read_text(encoding="utf-8").strip()
+        revision = reference.read_text(encoding="utf-8")
     except OSError:
         return False
     if not revision:
@@ -447,3 +533,249 @@ def fetch_model(
         raise failure from error
     logger.info("Fetched %s into %s", model_id, path)
     return Path(path)
+
+
+def hub_main_sha(model_id: str, *, timeout: float = 10.0) -> str | None:
+    """The commit the Hub currently serves for a repository, or ``None``.
+
+    This is how a hand-installed model records which commit its files came
+    from. The answer is only a cache key: the loader reads the files whatever
+    the name of the revision is. It still matters, because a cache that
+    claims a revision it does not hold is a cache that the Hub client will
+    later refuse to refresh.
+    """
+    try:
+        response = requests.get(
+            f"https://{HUB_HOST}/api/models/{model_id}",
+            timeout=timeout,
+        )
+    except requests.RequestException:
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    sha = payload.get("sha")
+    return sha if isinstance(sha, str) and sha else None
+
+
+def resolve_install_revision(
+    model_id: str, source: Path, *, revision: str | None = None
+) -> tuple[str, str]:
+    """Which revision name a hand-installed model should record, and why.
+
+    The name is taken from the first of these that is available:
+
+    * the revision given on the command line;
+    * a ``revision.txt`` or ``.revision`` file in the downloaded folder, which
+      is how the commit is recorded when the folder was downloaded by hand;
+    * the commit the Hub currently serves, which is what a folder downloaded
+      from the repository's file browser holds;
+    * a local name, when the Hub cannot be asked.
+
+    The first two are the ones to use when the files came from somewhere
+    other than the current head of the branch.
+    """
+    if revision:
+        given = revision.strip()
+        if given:
+            return given, "the command line"
+
+    for marker in _REVISION_MARKERS:
+        path = source / marker
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8").strip()
+            except OSError:
+                text = ""
+            if text:
+                return text, marker
+
+    sha = hub_main_sha(model_id)
+    if sha:
+        return sha, "the Hub"
+
+    return LOCAL_REVISION, "a local name, because the Hub could not be reached"
+
+
+def _collect_model_files(source: Path) -> dict[str, Path]:
+    """The files in a downloaded folder, keyed by their path inside it.
+
+    The revision markers are left out: they say which commit the files came
+    from and are not part of the model.
+    """
+    found: dict[str, Path] = {}
+    for path in sorted(source.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(source).as_posix()
+        if relative in _REVISION_MARKERS:
+            continue
+        found[relative] = path
+    return found
+
+
+def _place_file(source_file: Path, target: Path, *, link_mode: str) -> None:
+    """Put one file into the snapshot.
+
+    The weights are ten gigabytes, so they are linked rather than copied
+    whenever the filesystem allows it. A hard link cannot cross a filesystem,
+    and an upload may well have landed on a different one from the cache, so
+    a failed link falls back to a copy rather than failing the install.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() or target.is_symlink():
+        target.unlink()
+
+    if link_mode == "move":
+        shutil.move(str(source_file), str(target))
+        return
+    if link_mode == "symlink":
+        os.symlink(source_file.resolve(), target)
+        return
+    if link_mode == "copy":
+        shutil.copy2(source_file, target)
+        return
+    try:
+        os.link(source_file, target)
+    except OSError:
+        shutil.copy2(source_file, target)
+
+
+def install_model_cache(
+    model_id: str,
+    source: Path,
+    *,
+    revision: str | None = None,
+    cache_dir: Path | None = None,
+    link_mode: str = "hardlink",
+) -> Path:
+    """Install a folder of downloaded model files into the Hub cache.
+
+    The Hub cache is not a folder of model files: it is a directory per
+    repository, a ``refs`` file naming the revision, and a snapshot
+    directory named after that revision. The reader resolves ``main`` through
+    the reference file and then looks in the snapshot directory whose name
+    matches it exactly, so the two names have to agree or the load fails
+    with the same error as an empty cache.
+
+    The reference file is written without a trailing newline, because its
+    content is read verbatim. A newline becomes part of the revision name,
+    and the directory it names does not exist.
+
+    Returns:
+        The path of the snapshot directory the files were installed into.
+    """
+    source = Path(source)
+    if not source.is_dir():
+        raise FileNotFoundError(f"{source} is not a directory")
+
+    files = _collect_model_files(source)
+    if not files:
+        raise FileNotFoundError(f"{source} holds no files to install")
+
+    chosen, origin = resolve_install_revision(model_id, source, revision=revision)
+    logger.info("Installing %s as revision %s (from %s)", model_id, chosen, origin)
+
+    root = (Path(cache_dir) if cache_dir else hub_cache_root()) / (
+        "models--" + model_id.replace("/", "--")
+    )
+    snapshot = root / "snapshots" / chosen
+    snapshot.mkdir(parents=True, exist_ok=True)
+
+    for relative, path in files.items():
+        _place_file(path, snapshot / relative, link_mode=link_mode)
+
+    reference = root / "refs" / "main"
+    reference.parent.mkdir(parents=True, exist_ok=True)
+    reference.write_text(chosen, encoding="utf-8")
+    return snapshot
+
+
+def cached_file_names(model_id: str) -> tuple[str, ...]:
+    """The files a model needs before it can be loaded.
+
+    An unknown model has no list, because nothing is known about what it
+    needs; the check then falls back to asking whether the snapshot is
+    non-empty.
+    """
+    return REQUIRED_FILES.get(model_id, ())
+
+
+def _cached_file_on_disk(model_id: str, name: str, *, cache_root: Path | None = None) -> bool:
+    """Whether one file is in the cache, read the way the loader reads it.
+
+    The reference file is read verbatim, because the Hub client reads it that
+    way. A trailing newline becomes part of the revision name, and the
+    directory it names does not exist, so a cache written with ``echo`` is
+    reported here as the empty cache it is.
+    """
+    root = (Path(cache_root) if cache_root else hub_cache_root()) / (
+        "models--" + model_id.replace("/", "--")
+    )
+    reference = root / "refs" / "main"
+    if not reference.is_file():
+        return False
+    try:
+        revision = reference.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    if not revision:
+        return False
+    return (root / "snapshots" / revision / name).is_file()
+
+
+def cached_file_exists(
+    model_id: str, name: str, *, cache_root: Path | None = None
+) -> bool:
+    """Whether the loader would find one file in the cache.
+
+    The Hub client is asked when it is installed, because its answer is the
+    one that matters, and the filesystem is consulted when it is not. The two
+    disagree in one case that has bitten people before: the client reads the
+    reference file verbatim, so a trailing newline in it names a revision
+    directory that does not exist.
+    """
+    root = Path(cache_root) if cache_root else hub_cache_root()
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        return _cached_file_on_disk(model_id, name, cache_root=root)
+
+    try:
+        found = try_to_load_from_cache(
+            repo_id=model_id,
+            filename=name,
+            cache_dir=str(root),
+        )
+    except Exception:  # noqa: BLE001 - a broken cache is simply not a cache
+        return False
+    return isinstance(found, str)
+
+
+def verify_model_cache(
+    model_id: str,
+    *,
+    files: Sequence[str] | None = None,
+    cache_root: Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Whether the cache holds the files the model needs, and what is missing.
+
+    The check is the answer to a question the cache check cannot answer: a
+    snapshot directory that is not empty may still be missing the chat
+    template or the tokenizer, and the job would then fail at the first
+    generated caption rather than at the load.
+    """
+    required = tuple(files) if files is not None else cached_file_names(model_id)
+    if not required:
+        return model_is_cached(model_id), []
+
+    missing = [
+        name
+        for name in required
+        if not cached_file_exists(model_id, name, cache_root=cache_root)
+    ]
+    return (not missing), missing
+

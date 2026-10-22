@@ -72,7 +72,7 @@ See [The dataset and the route out](#the-dataset-and-the-route-out) and
 | 6 | Writes `chui_env.sh`, which redirects every cache into scratch, puts the environment's `bin` directory on `PATH` and carries the proxy settings of the login node |
 | 7 | Verifies the install on a compute node through `srun` |
 | 8 | Fetches the Clotho v2.1 dataset, about 7 GiB, on the node the script runs on, and checks that the captions parse |
-| 9 | Fetches the model weights, about 8 GB, on the node the script runs on |
+| 9 | Fetches the model weights, about 14 GB, on the node the script runs on |
 | 10 | Runs the test suite and the linter, then prints the usage banner |
 
 Useful flags:
@@ -169,7 +169,7 @@ Roughly what the whole run needs on scratch:
 | Item | Size |
 |---|---|
 | the conda environment | 5 GB |
-| the model weights | about 8 GB |
+| the model weights | about 14 GB |
 | the Clotho audio | 7 GB |
 | the captions, the metrics and the figures | under 1 GB |
 
@@ -488,6 +488,92 @@ weights are not in the local cache, both distinct from 1, so a wrapper can
 tell the network from a failed download and an empty cache from a failed
 check.
 
+The cache check is per file, not per model. A snapshot directory that is not
+empty can still be missing the chat template or the tokenizer, and the job
+would then load the model and fail at the first generated caption, which is a
+much worse place to find out.
+
+### Bringing the weights in by hand
+
+The weights can also be downloaded somewhere else and uploaded to the cluster.
+This is the path to take when the transfer through the login node is not
+wanted, or when the files have already been fetched.
+
+**Which files to upload.** For each checkpoint, the files the loader reads.
+The Hub also keeps the same tensors in other runtimes, and those copies are
+several gigabytes that nothing in this pipeline reads.
+
+| Checkpoint | Commit | Files to upload | Size |
+|---|---|---|---|
+| `google/gemma-4-E2B-it` | `3e22461f65e89153144f8adb70e3b8c2cc9845a7` | `config.json`, `generation_config.json`, `chat_template.jinja`, `processor_config.json`, `tokenizer.json`, `tokenizer_config.json`, `model.safetensors` | 10.3 GB |
+| `sentence-transformers/all-MiniLM-L6-v2` | `1110a243fdf4706b3f48f1d95db1a4f5529b4d41` | `config.json`, `config_sentence_transformers.json`, `modules.json`, `sentence_bert_config.json`, `special_tokens_map.json`, `1_Pooling/config.json`, `tokenizer.json`, `tokenizer_config.json`, `vocab.txt`, `model.safetensors` | 92 MB |
+| `laion/clap-htsat-unfused` | `8fa0f1c6d0433df6e97c127f64b2a1d6c0dcda8a` | `config.json`, `preprocessor_config.json`, `special_tokens_map.json`, `tokenizer.json`, `tokenizer_config.json`, `vocab.json`, `merges.txt`, `pytorch_model.bin` | 618 MB |
+| `microsoft/deberta-xlarge-mnli` | `5b07a9086c1dbb79981ff7b05b4d1ad83b3af51c` | `config.json`, `tokenizer_config.json`, `vocab.json`, `merges.txt`, `bpe_encoder.bin`, `pytorch_model.bin` | 3.0 GB |
+
+That is about **14 GB** in total, of which Gemma is 10.3 GB. None of the four
+is gated, so no Hub account is needed to download them.
+
+`chat_template.jinja` is not optional. The captioning code applies it to
+build the prompt, so a cache that holds the weights but not the template
+loads the model and then fails at the first generated caption.
+
+The `1_Pooling/config.json` of the sentence encoder is a file in a
+subdirectory, and it has to arrive at that same relative path.
+
+**Where to put them.** Upload each checkpoint into a folder of its own, on
+scratch, and let the installer lay the cache out:
+
+```bash
+# on the login node, once the folders are on scratch
+cd /home/cavin/Clotho/clotho-audio-captioning-retrieval
+source /home/cavin/scratch/clotho_retrieval/chui_env.sh
+
+python scripts/install_model_cache.py \
+  --model-id google/gemma-4-E2B-it \
+  --source ~/scratch/clotho_retrieval/models/gemma-4-E2B-it \
+  --revision 3e22461f65e89153144f8adb70e3b8c2cc9845a7 \
+  --cache-dir "$HUGGINGFACE_HUB_CACHE"
+```
+
+`--cache-dir` is optional; without it the cache is the one `chui_env.sh`
+points at, which is the one the job reads. `--revision` is optional too: the
+installer takes the commit from a `revision.txt` in the folder, and otherwise
+asks the Hub. `--link-mode` is `hardlink` by default, so the ten gigabytes
+are linked rather than copied; a link that cannot cross a filesystem falls
+back to a copy on its own.
+
+The installer then asks the Hub client whether the cache it just built can be
+loaded, and prints what is missing if it cannot. The exit status is **5** when
+the cache is incomplete, and `--strict` makes it refuse to install at all
+when a file the model needs is absent from the source folder.
+
+**The layout it produces.** The Hub cache is not a folder of model files. It
+is a directory per repository, a reference file naming the revision, and a
+snapshot directory whose name has to be that same string:
+
+```
+$HUGGINGFACE_HUB_CACHE/
+└── models--google--gemma-4-E2B-it/
+    ├── refs/main                        the commit, and nothing else
+    └── snapshots/3e22461f65e89153144f8adb70e3b8c2cc9845a7/
+        ├── config.json
+        ├── chat_template.jinja
+        ├── model.safetensors
+        └── ...
+```
+
+Two details decide whether the load works, and both were found by asking the
+library rather than by reading about it:
+
+- the reference file is read **verbatim**, so a trailing newline becomes part
+  of the revision name and names a directory that does not exist. `echo` into
+  it breaks the cache; the installer writes it without one;
+- the snapshot directory name and the reference have to be the same string. A
+  short commit in one and a long one in the other is not found at all.
+
+Either mistake produces the same error as an empty cache, four minutes into
+the job, which points at the network rather than at the layout.
+
 ### What the job does when the weights are missing
 
 The preflight checks the cache before any stage runs, so the job says so in
@@ -534,6 +620,8 @@ possible.
 | The job stops with "the model weights are not in" | the weights were never fetched, or they were fetched into a cache the job does not read | fetch them on the login node with `python scripts/fetch_model.py`; the cache has to be the one `chui_env.sh` points at |
 | `LocalEntryNotFoundError` in the job log | the same, caught by the loader rather than by the preflight | the message now names the model and the command to run on the login node; the job also runs with `HF_HUB_OFFLINE=1`, so it fails in a second rather than after four minutes of retries |
 | The setup script stops with "The Hugging Face Hub cannot be reached from this node" | the setup script was run on a compute node, or the login node needs a proxy | run it on the login node; the probe distinguishes a name that does not resolve from a connection that is refused |
+| The installer exits with status 5 | a file the model needs is not in the source folder | the message names the file; upload it and run the installer again |
+| `LocalEntryNotFoundError` after installing the weights by hand | the reference file and the snapshot directory name do not agree, or the reference file has a trailing newline, so it names a directory that does not exist | install with `scripts/install_model_cache.py`, which writes both from the same string; if the cache was made by hand, write the reference with `printf` and not with `echo` |
 | `FileNotFoundError` for a WAV file in the fine-tune stage | the validation audio is missing, and the dataset stage only checked two splits | fetch the whole dataset on the login node; the stage now checks all three splits |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
 

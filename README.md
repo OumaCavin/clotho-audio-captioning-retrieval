@@ -105,6 +105,16 @@ rm -rf ~/.cache/pip ~/.conda/pkgs
 See [`docs/chui.md`](docs/chui.md) for the full manual, the partition
 table and the troubleshooting notes.
 
+The model weights can also be brought to the cluster by hand, when they have
+been downloaded somewhere else. The files to upload and the layout they have
+to end up in are listed in [`docs/chui.md`](docs/chui.md) under "Bringing the
+weights in by hand", and the arrangement is made by
+
+```bash
+python scripts/install_model_cache.py --model-id google/gemma-4-E2B-it \
+    --source <the folder holding the downloaded files>
+```
+
 ### Colab
 
 Open `notebooks/clotho_audio_captioning_retrieval.ipynb`, set a GPU runtime, and

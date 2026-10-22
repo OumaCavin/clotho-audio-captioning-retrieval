@@ -337,6 +337,18 @@ def test_the_remedy_names_the_command_to_run(hub_module):
     assert "resumes" in hint
 
 
+def test_the_remedy_names_the_manual_path_too(hub_module):
+    """There is a second way to get the weights, and it is a real one.
+
+    The weights can be downloaded on a machine that has a route out and
+    uploaded to the cluster, so the hint has to name that path as well. It
+    is the path to take when the login node cannot reach the Hub either.
+    """
+    hint = hub_module.MODEL_FETCH_HINT
+    assert "scripts/install_model_cache.py" in hint
+    assert "--source" in hint
+
+
 def test_a_load_that_fails_is_wrapped_by_the_loader(hub_module, monkeypatch, tmp_path):
     """Every model load in the project goes through the wrapper.
 
@@ -547,7 +559,9 @@ def test_the_cache_report_names_the_models_that_are_missing(
     monkeypatch.setattr(
         sys, "argv", ["fetch_model.py", "--cached", "--model-id", "google/gemma-4-E2B-it"]
     )
-    monkeypatch.setattr(fetch_script, "model_is_cached", lambda model_id: False)
+    monkeypatch.setattr(
+        fetch_script, "verify_model_cache", lambda model_id, **kwargs: (False, ["model.safetensors"])
+    )
 
     status = fetch_script.main()
     captured = capsys.readouterr()
@@ -556,6 +570,7 @@ def test_the_cache_report_names_the_models_that_are_missing(
     assert status not in (0, 1)
     assert "MISSING" in captured.out
     assert "google/gemma-4-E2B-it" in captured.out
+    assert "model.safetensors" in captured.err
     assert "login node" in captured.err
 
 
@@ -566,7 +581,9 @@ def test_the_cache_report_is_quiet_when_everything_is_there(
     monkeypatch.setattr(
         sys, "argv", ["fetch_model.py", "--cached", "--model-id", "google/gemma-4-E2B-it"]
     )
-    monkeypatch.setattr(fetch_script, "model_is_cached", lambda model_id: True)
+    monkeypatch.setattr(
+        fetch_script, "verify_model_cache", lambda model_id, **kwargs: (True, [])
+    )
 
     status = fetch_script.main()
     captured = capsys.readouterr()
@@ -689,3 +706,448 @@ def test_a_missing_bertscore_checkpoint_is_not_recorded_as_a_skipped_metric(
 
     assert "BERTScore_F1" not in result.metrics
     assert "BERTScore_F1" not in result.skipped
+
+
+# ---------------------------------------------------------------------------
+# Installing a model by hand
+# ---------------------------------------------------------------------------
+#
+# The weights can be brought to the cluster by hand, because the Hub is
+# reachable from a browser and the cluster is not. That is the path taken when
+# the transfer through the login node is not wanted, or when the weights have
+# already been downloaded somewhere else.
+#
+# The arrangement it needs is not obvious. The cache is not a folder of model
+# files: it is a directory per repository, a reference file naming the
+# revision, and a snapshot directory whose name has to match that reference
+# exactly. A folder that looks right can still be refused, and the refusal
+# comes back as the same error as an empty cache, four minutes into a job.
+#
+# The traps these tests cover were found by asking the library rather than by
+# reading about it: a reference file written with a trailing newline names a
+# directory that does not exist, and a snapshot directory whose name differs
+# from the reference is not found at all.
+
+GEMMA_ID = "google/gemma-4-E2B-it"
+
+#: The files the Gemma checkpoint is read from. The chat template is in the
+#: list because the captioning code applies it; a cache without it loads the
+#: model and then fails at the first generated caption.
+GEMMA_FILES = (
+    "config.json",
+    "generation_config.json",
+    "chat_template.jinja",
+    "processor_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "model.safetensors",
+)
+
+
+def _downloaded_model(folder: Path, files=GEMMA_FILES) -> Path:
+    """A folder holding a downloaded model, as a browser download leaves it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in files:
+        target = folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"the contents of {name}\n", encoding="utf-8")
+    return folder
+
+
+def _install_script():
+    return _load_script("install_model_cache")
+
+
+def test_the_installer_builds_the_layout_the_loader_expects(hub_module, tmp_path):
+    """The three parts have to be there and they have to agree.
+
+    The directory per repository, the reference file, and the snapshot
+    directory named after the reference. The name of the snapshot directory is
+    the commit the files came from, and it has to be the same string as the
+    one in the reference file.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+
+    snapshot = hub_module.install_model_cache(
+        GEMMA_ID, source, revision="3e22461f", cache_dir=cache
+    )
+
+    root = cache / "models--google--gemma-4-E2B-it"
+    assert (root / "refs" / "main").read_text(encoding="utf-8") == "3e22461f"
+    assert snapshot == root / "snapshots" / "3e22461f"
+    for name in GEMMA_FILES:
+        assert (snapshot / name).read_text(encoding="utf-8") == (
+            f"the contents of {name}\n"
+        )
+
+
+def test_the_reference_file_is_written_without_a_trailing_newline(
+    hub_module, tmp_path
+):
+    """The one detail that silently breaks an otherwise correct cache.
+
+    The Hub client reads the reference file verbatim, so the newline is part
+    of the revision name, and the directory it names does not exist. The load
+    then fails with the same error as an empty cache, which points at the
+    network and not at the newline.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+
+    hub_module.install_model_cache(
+        GEMMA_ID, source, revision="3e22461f", cache_dir=cache
+    )
+
+    reference = cache / "models--google--gemma-4-E2B-it" / "refs" / "main"
+    assert not reference.read_bytes().endswith(b"\n")
+
+
+def test_a_reference_file_written_with_a_newline_is_not_a_cache(
+    hub_module, monkeypatch, tmp_path
+):
+    """A cache made by hand with ``echo`` is the empty cache it looks like.
+
+    This is what the check has to catch, because the person who wrote the
+    file did everything right and still gets a load failure that names the
+    network.
+    """
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "hub"))
+    root = tmp_path / "hub" / "models--google--gemma-4-E2B-it"
+    (root / "refs").mkdir(parents=True)
+    (root / "refs" / "main").write_text("3e22461f\n", encoding="utf-8")
+    snapshot = root / "snapshots" / "3e22461f"
+    snapshot.mkdir(parents=True)
+    for name in GEMMA_FILES:
+        (snapshot / name).write_text("{}", encoding="utf-8")
+
+    assert hub_module.model_is_cached(GEMMA_ID) is False
+    complete, missing = hub_module.verify_model_cache(GEMMA_ID)
+    assert complete is False
+    assert missing
+
+
+def test_the_snapshot_directory_has_to_be_named_after_the_reference(
+    hub_module, monkeypatch, tmp_path
+):
+    """The reference and the directory name are the same string.
+
+    A short commit and a long one are different strings, so a cache whose
+    reference holds the long commit and whose directory holds the short one
+    is not found.
+    """
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "hub"))
+    root = tmp_path / "hub" / "models--google--gemma-4-E2B-it"
+    (root / "refs").mkdir(parents=True)
+    (root / "refs" / "main").write_text("3e22461f65e89153", encoding="utf-8")
+    snapshot = root / "snapshots" / "3e22461f"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+
+    assert hub_module.model_is_cached(GEMMA_ID) is False
+
+
+def test_the_files_in_subdirectories_keep_their_path(hub_module, tmp_path):
+    """A model is not only a flat list of files.
+
+    The sentence encoder keeps its pooling configuration in a directory, and
+    the file has to arrive at the same relative path, because that is where
+    the loader looks for it.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    (source / "1_Pooling").mkdir()
+    (source / "1_Pooling" / "config.json").write_text("{}", encoding="utf-8")
+    cache = tmp_path / "hub"
+
+    snapshot = hub_module.install_model_cache(
+        "sentence-transformers/all-MiniLM-L6-v2",
+        source,
+        revision="abc123",
+        cache_dir=cache,
+    )
+
+    assert (snapshot / "1_Pooling" / "config.json").is_file()
+
+
+def test_the_revision_comes_from_the_command_line(hub_module, tmp_path):
+    """The commit the files came from is the name of the snapshot directory."""
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+
+    snapshot = hub_module.install_model_cache(
+        GEMMA_ID, source, revision="3e22461f", cache_dir=cache
+    )
+
+    assert snapshot.name == "3e22461f"
+
+
+def test_the_revision_comes_from_a_marker_in_the_folder(hub_module, tmp_path):
+    """A downloaded folder can say which commit it holds.
+
+    The marker is read before the Hub is asked, so a folder that was
+    downloaded by hand and carries the commit installs under that commit
+    even when the Hub is not reachable from the machine doing the install.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    (source / "revision.txt").write_text("3e22461f\n", encoding="utf-8")
+    cache = tmp_path / "hub"
+
+    snapshot = hub_module.install_model_cache(GEMMA_ID, source, cache_dir=cache)
+
+    assert snapshot.name == "3e22461f"
+
+
+def test_the_revision_comes_from_the_hub_when_nothing_else_says(
+    hub_module, monkeypatch, tmp_path
+):
+    """Without a marker, the Hub says which commit it is serving."""
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(
+        hub_module, "hub_main_sha", lambda model_id, **kwargs: "3e22461f"
+    )
+
+    snapshot = hub_module.install_model_cache(GEMMA_ID, source, cache_dir=cache)
+
+    assert snapshot.name == "3e22461f"
+
+
+def test_a_local_name_is_used_when_the_hub_cannot_be_reached(
+    hub_module, monkeypatch, tmp_path
+):
+    """The install must work on a machine with no route out.
+
+    The name does not have to be a commit, because nothing looks it up: it
+    only has to be the same string in the reference file and in the name of
+    the snapshot directory.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(hub_module, "hub_main_sha", lambda model_id, **kwargs: None)
+
+    snapshot = hub_module.install_model_cache(GEMMA_ID, source, cache_dir=cache)
+
+    reference = cache / "models--google--gemma-4-E2B-it" / "refs" / "main"
+    assert reference.read_text(encoding="utf-8") == snapshot.name
+
+
+def test_the_weights_are_linked_rather_than_copied(hub_module, tmp_path):
+    """Ten gigabytes of weights are not copied into the cache.
+
+    The upload lands on scratch and the cache is on scratch, so a hard link
+    makes one copy of the bytes instead of two.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+
+    snapshot = hub_module.install_model_cache(
+        GEMMA_ID, source, revision="abc123", cache_dir=cache
+    )
+
+    assert (snapshot / "model.safetensors").stat().st_ino == (
+        source / "model.safetensors"
+    ).stat().st_ino
+
+
+def test_a_link_that_cannot_cross_a_filesystem_falls_back_to_a_copy(
+    hub_module, monkeypatch, tmp_path
+):
+    """An upload may land on a different filesystem from the cache.
+
+    A hard link cannot cross one, and failing the install over it would
+    leave the person who uploaded the weights with no way forward.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+
+    def refuse(*args, **kwargs):
+        raise OSError("Invalid cross-device link")
+
+    monkeypatch.setattr(hub_module.os, "link", refuse)
+
+    snapshot = hub_module.install_model_cache(
+        GEMMA_ID, source, revision="abc123", cache_dir=cache
+    )
+
+    assert (snapshot / "model.safetensors").read_text(encoding="utf-8") == (
+        "the contents of model.safetensors\n"
+    )
+    assert (snapshot / "model.safetensors").stat().st_ino != (
+        source / "model.safetensors"
+    ).stat().st_ino
+
+
+def test_a_folder_that_does_not_exist_is_refused(hub_module, tmp_path):
+    """The install says what is wrong rather than creating an empty cache."""
+    with pytest.raises(FileNotFoundError):
+        hub_module.install_model_cache(
+            GEMMA_ID, tmp_path / "nowhere", revision="abc123", cache_dir=tmp_path / "hub"
+        )
+
+
+def test_an_empty_folder_is_refused(hub_module, tmp_path):
+    """An empty folder would install a cache that loads nothing."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    with pytest.raises(FileNotFoundError):
+        hub_module.install_model_cache(
+            GEMMA_ID, empty, revision="abc123", cache_dir=tmp_path / "hub"
+        )
+
+
+def test_the_revision_marker_is_not_installed_as_a_model_file(hub_module, tmp_path):
+    """The marker is bookkeeping, not part of the model."""
+    source = _downloaded_model(tmp_path / "downloaded")
+    (source / "revision.txt").write_text("3e22461f\n", encoding="utf-8")
+    cache = tmp_path / "hub"
+
+    snapshot = hub_module.install_model_cache(
+        GEMMA_ID, source, revision="3e22461f", cache_dir=cache
+    )
+
+    assert not (snapshot / "revision.txt").exists()
+
+
+def test_the_verification_names_the_files_that_are_absent(hub_module, tmp_path):
+    """A missing file has to be named, not counted."""
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+    (source / "chat_template.jinja").unlink()
+    hub_module.install_model_cache(GEMMA_ID, source, revision="abc123", cache_dir=cache)
+
+    complete, missing = hub_module.verify_model_cache(GEMMA_ID, cache_root=cache)
+
+    assert complete is False
+    assert missing == ["chat_template.jinja"]
+
+
+def test_a_cache_without_the_chat_template_is_not_accepted(hub_module, tmp_path):
+    """A cache that holds the weights but not the template is not a cache.
+
+    The model loads, and the failure comes at the first generated caption,
+    which in a two-day job is hours after the point where it could have been
+    caught.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+    (source / "chat_template.jinja").unlink()
+    hub_module.install_model_cache(GEMMA_ID, source, revision="abc123", cache_dir=cache)
+
+    complete, missing = hub_module.verify_model_cache(GEMMA_ID, cache_root=cache)
+
+    assert complete is False
+    assert "chat_template.jinja" in missing
+    assert "model.safetensors" not in missing
+
+
+def test_the_command_line_tool_refuses_a_partial_cache(monkeypatch, tmp_path, capsys):
+    """The tool has to say that the install is incomplete and say why.
+
+    The status is its own so that a wrapper can tell an incomplete install
+    from a failure of some other kind.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    (source / "chat_template.jinja").unlink()
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "install_model_cache.py",
+            "--model-id",
+            GEMMA_ID,
+            "--source",
+            str(source),
+            "--revision",
+            "abc123",
+            "--cache-dir",
+            str(cache),
+            "--strict",
+        ],
+    )
+
+    status = _install_script().main()
+    captured = capsys.readouterr()
+
+    assert status == 5
+    assert "chat_template.jinja" in captured.err
+
+
+def test_the_command_line_tool_reports_a_complete_install(monkeypatch, tmp_path, capsys):
+    """A good install says so, and says where the weights are."""
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "install_model_cache.py",
+            "--model-id",
+            GEMMA_ID,
+            "--source",
+            str(source),
+            "--revision",
+            "abc123",
+            "--cache-dir",
+            str(cache),
+        ],
+    )
+
+    status = _install_script().main()
+    captured = capsys.readouterr()
+
+    assert status == 0
+    assert "verified" in captured.out
+    assert str(cache) in captured.out
+
+
+def test_an_installed_cache_passes_the_check_the_compute_node_runs(
+    fetch_script, monkeypatch, tmp_path, capsys
+):
+    """The manual path has to satisfy the same check as the fetched path.
+
+    The compute node asks one question: are the weights in the cache. A
+    cache installed by hand that the check does not accept is not a
+    solution, and the whole point of the installer is that it is.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+    monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(cache))
+    from clotho_retrieval.hub import install_model_cache
+
+    install_model_cache(GEMMA_ID, source, revision="abc123", cache_dir=cache)
+
+    monkeypatch.setattr(
+        sys, "argv", ["fetch_model.py", "--cached", "--model-id", GEMMA_ID]
+    )
+
+    status = fetch_script.main()
+    captured = capsys.readouterr()
+
+    assert status == 0
+    assert "MISSING" not in captured.out
+    assert "cached" in captured.out
+
+
+def test_the_real_hub_client_can_load_an_installed_cache(hub_module, tmp_path):
+    """The decisive check: the library itself has to accept the result.
+
+    Everything above is this project's idea of the layout. The library is
+    what the job will ask, so the library is what the answer has to come
+    from. The test is skipped when the library is not installed, because it
+    is not a dependency of the test environment, and the cluster has it.
+    """
+    hub = pytest.importorskip("huggingface_hub")
+    source = _downloaded_model(tmp_path / "downloaded")
+    cache = tmp_path / "hub"
+
+    hub_module.install_model_cache(GEMMA_ID, source, revision="abc123", cache_dir=cache)
+
+    for name in GEMMA_FILES:
+        found = hub.hf_hub_download(
+            GEMMA_ID, name, cache_dir=str(cache), local_files_only=True
+        )
+        assert Path(found).read_text(encoding="utf-8") == (
+            f"the contents of {name}\n"
+        )

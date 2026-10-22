@@ -35,6 +35,7 @@ from clotho_retrieval.hub import (  # noqa: E402
     hub_cache_root,
     model_is_cached,
     models_for_configs,
+    verify_model_cache,
 )
 
 logger = logging.getLogger("fetch_model")
@@ -86,13 +87,20 @@ def _report_cache(models: tuple[tuple[str, str], ...]) -> int:
 
     This is the check a compute node makes, because a compute node cannot
     ask the Hub anything.
+
+    The check is per file rather than per model. A snapshot directory that
+    is not empty can still be missing the chat template or the tokenizer, and
+    the job would then load the model and fail at the first generated
+    caption, which is a much worse place to find out.
     """
     missing = []
     for model_id, role in models:
-        if model_is_cached(model_id):
+        complete, absent = verify_model_cache(model_id)
+        if complete:
             print(f"  cached    {model_id}  ({role})")
         else:
             print(f"  MISSING   {model_id}  ({role})")
+            print(f"            absent: {', '.join(absent)}", file=sys.stderr)
             missing.append(model_id)
 
     if missing:

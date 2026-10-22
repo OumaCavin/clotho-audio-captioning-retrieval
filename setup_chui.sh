@@ -804,6 +804,10 @@ elif [ "${HUB_STATUS}" -eq 3 ]; then
   print_error "  cd ${REPO_DIR}"
   print_error "  source ${ENV_FILE}"
   print_error "  python scripts/fetch_model.py"
+  print_error ""
+  print_error "The weights can also be uploaded to the cluster and laid out by hand,"
+  print_error "with scripts/install_model_cache.py. The files to upload are listed"
+  print_error "in docs/chui.md under \"Bringing the weights in by hand\"."
   die "The model weights cannot be fetched from this node."
 else
   die "The reachability check failed with exit status ${HUB_STATUS}."
@@ -823,6 +827,10 @@ else
   print_warning "The weights were not fetched, so the job will fail as soon as it"
   print_warning "loads a model. Fetch them by hand and submit the job again:"
   print_warning "  python scripts/fetch_model.py"
+  print_warning ""
+  print_warning "Or upload the downloaded files to the cluster and lay the cache out:"
+  print_warning "  python scripts/install_model_cache.py --model-id <repository> \\"
+  print_warning "      --source <the folder holding the downloaded files>"
 fi
 
 # --------------------------------------------------------------------------

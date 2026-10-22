@@ -1570,6 +1570,9 @@ def test_the_setup_script_stops_when_the_hub_is_unreachable() -> None:
     assert status == 1, f"the step did not stop:\n{out}\n{err}"
     assert "the weights have to be fetched on the login node" in err, err
     assert "fetch_model.py" in err, err
+    # The manual path is named as well, because the login node is not the
+    # only machine that can hold the weights.
+    assert "install_model_cache.py" in err, err
     # Only the probe ran. The transfer was never started.
     assert recorded.count("--check-only") == 1, recorded
 
@@ -1592,6 +1595,10 @@ def test_the_setup_script_can_leave_the_weights_out() -> None:
     assert status == 0, f"the step did not succeed:\n{out}\n{err}"
     assert "will fail as soon as it" in out, out
     assert "fetch_model.py" in out, out
+    # The second way to get the weights is named too. The login node may not
+    # be the only machine with a route out, and the weights can be uploaded
+    # to the cluster from anywhere.
+    assert "install_model_cache.py" in out, out
     # The probe ran, but no transfer was started.
     assert "--check-only" in recorded, recorded
     assert "configs/default.yaml" not in recorded, recorded
@@ -1728,4 +1735,32 @@ def test_the_guide_documents_the_model_weights() -> None:
     # The setup script grew a step, and the table of steps has to agree.
     assert "| 9 | Fetches the model weights" in guide
     assert "| 10 | Runs the test suite" in guide
+
+
+def test_the_guide_documents_the_manual_weight_path() -> None:
+    """Uploading the weights by hand is a documented route, not folklore.
+
+    The Hub is reachable from a browser and the cluster is not, so the
+    weights can be fetched anywhere and uploaded. The guide has to name the
+    files, the destination and the two details that silently break a cache
+    that looks right.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    assert "Bringing the weights in by hand" in guide
+    assert "scripts/install_model_cache.py" in guide
+    # The files of every checkpoint, and the commit each one is at.
+    for model in (
+        "google/gemma-4-E2B-it",
+        "sentence-transformers/all-MiniLM-L6-v2",
+        "laion/clap-htsat-unfused",
+        "microsoft/deberta-xlarge-mnli",
+    ):
+        assert model in guide, f"the guide does not list {model}"
+    assert "3e22461f65e89153144f8adb70e3b8c2cc9845a7" in guide
+    # The two details that decide whether the load works.
+    assert "chat_template.jinja" in guide
+    assert "refs/main" in guide
+    assert "trailing newline" in guide
+    # The size of the whole set, not of one checkpoint.
+    assert "about 14 GB" in guide
 
