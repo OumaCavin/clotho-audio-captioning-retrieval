@@ -29,7 +29,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -e ".[gpu,retrieval,dev]"
 pip install "bert-score>=0.3.13" "nltk>=3.8.1"
 pip install --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
-pip install "pythonwrench>=0.3.0,<0.4.0" "torchmetrics>=0.11.4" \
+pip install "pythonwrench>=0.4.3,<0.5.0" "torchmetrics>=0.11.4" \
             "torchlibrosa>=0.1.0,<0.2.0" "scikit-learn>=1.3.1"
 ```
 
@@ -53,6 +53,40 @@ The pin is a metadata restriction only. `msclap` itself imports just
 present in `transformers` 5, so the code runs; only the declared
 dependency is out of date. `pip check` reports that one conflict
 afterwards, and it is expected.
+
+### The `pythonwrench` range is not the one `aac-metrics` declares
+
+This is the second conflict in the same dependency chain, and unlike the
+`msclap` one it is not silence: it stops the install.
+
+`aac-metrics` 0.6.0 declares `pythonwrench>=0.3.0,<0.4.0`. PyPI has since
+**yanked every release in that range** (0.1.0 through 0.4.2, all with
+the reason "Python max version was not specified"). A yanked release is
+still downloadable by URL, but pip refuses to select it, so the
+declared range now matches nothing and the install fails with:
+
+```
+ERROR: Ignored the following yanked versions: 0.1.0, 0.2.0, 0.3.0, 0.4.0, 0.4.1, 0.4.2
+ERROR: Could not find a version that satisfies the requirement pythonwrench<0.4.0,>=0.3.0
+ERROR: No matching distribution found for pythonwrench<0.4.0,>=0.3.0
+```
+
+So the range is widened by hand to `>=0.4.3,<0.5.0`. `0.4.3` is the
+oldest release that is still installable, and the ceiling stays below
+`0.5.0` because `aac-metrics` was written against the 0.4 line and this
+project needs nothing newer. Every installable release from `0.4.3`
+onwards provides all seven top-level names that `aac-metrics` uses
+(`str_to_bool`, `str_to_optional_str`, `setup_logging_verbose`,
+`flat_list_of_list`, `unflat_list_of_list`, `warn_once`,
+`isinstance_generic`) plus `pythonwrench.semver.Version`, so the floor
+is a yank boundary rather than an API boundary.
+
+When a pin of this kind breaks again, check what the range resolves to
+before changing anything:
+
+```bash
+python -m pip index versions pythonwrench
+```
 
 `setup_chui.sh` does exactly the above, in the same order.
 

@@ -148,26 +148,38 @@ clean_home_caches() {
   fi
 }
 
-# Run a pip install and, when it fails, say what to do about it. The usual
-# failure on this cluster is a full quota, and the raw pip traceback does
-# not say which filesystem filled up or how to get out of it.
+# Run a pip install and, when it fails, say what to do about it. The two
+# failures seen on this cluster are a full quota and an unsatisfiable pin, and
+# the raw pip traceback says neither what to do about a quota nor which of the
+# two it is, so both are named here.
 pip_install() {
   if python -m pip "$@"; then
     return 0
   fi
   print_error "pip $1 failed."
   print_error ""
-  print_error "If the message above says 'Disk quota exceeded', a filesystem is"
-  print_error "full. The free space of each one was printed before the install."
-  print_error "The caches and the conda environment are on scratch, so the full"
-  print_error "one is almost always the home directory."
+  print_error "'Disk quota exceeded' means a filesystem is full. The free space"
+  print_error "of each one was printed before the install. The caches and the"
+  print_error "conda environment are on scratch, so the full one is almost"
+  print_error "always the home directory:"
   print_error ""
   print_error "  df -h ${HOME} ${SCRATCH_ROOT}"
   print_error "  rm -rf ${HOME}/.cache/pip ${HOME}/.conda/pkgs"
   print_error ""
-  print_error "Then run this script again. It is safe to re-run: the conda"
-  print_error "environment is reused and the stages that already have an output"
-  print_error "are skipped."
+  print_error "'Ignored the following yanked versions' or 'No matching"
+  print_error "distribution found' means a version this script pins has been"
+  print_error "withdrawn from PyPI, so the range it names now selects nothing."
+  print_error "pip refuses yanked releases even though their files are still"
+  print_error "downloadable. Check what the range resolves to now:"
+  print_error ""
+  print_error "  python -m pip index versions pythonwrench"
+  print_error ""
+  print_error "A quota failure clears itself by re-running this script. A yanked"
+  print_error "one does not: the pin in setup_chui.sh has to be moved onto a"
+  print_error "version that is still installable first."
+  print_error ""
+  print_error "Re-running this script is safe either way: the conda environment is"
+  print_error "reused and the stages that already have an output are skipped."
   exit 1
 }
 
@@ -447,8 +459,20 @@ print_step "Installing aac-metrics and msclap without their dependency pins"
 # line, and msclap itself only uses AutoModel, AutoTokenizer and
 # GPT2LMHeadModel from transformers, all of which survive in transformers 5.
 pip_install install "${PIP_ARGS[@]}" --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
+
+# pythonwrench is here because aac-metrics imports it, and --no-deps above
+# skipped installing it. The range is not aac-metrics' own: aac-metrics 0.6.0
+# declares pythonwrench>=0.3.0,<0.4.0, and every release in that range has
+# since been yanked from PyPI ("Python max version was not specified"), so the
+# declared range now selects nothing and pip fails with "No matching
+# distribution found". 0.4.3 is the oldest release that is still installable.
+#
+# The ceiling stays below 0.5.0 on purpose. aac-metrics was written against the
+# 0.4 line, and this project does not need anything newer, so staying on that
+# line keeps an upstream rename in 0.5 or 0.6 from breaking the metric stage
+# with a plausible-looking but wrong caption score.
 pip_install install "${PIP_ARGS[@]}" \
-  "pythonwrench>=0.3.0,<0.4.0" \
+  "pythonwrench>=0.4.3,<0.5.0" \
   "torchmetrics>=0.11.4" \
   "torchlibrosa>=0.1.0,<0.2.0" \
   "scikit-learn>=1.3.1"

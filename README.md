@@ -100,7 +100,7 @@ one stage rather than the whole run.
 pip install -e ".[gpu,retrieval,dev]"
 pip install "bert-score>=0.3.13" "nltk>=3.8.1"
 pip install --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
-pip install "pythonwrench>=0.3.0,<0.4.0" "torchmetrics>=0.11.4" \
+pip install "pythonwrench>=0.4.3,<0.5.0" "torchmetrics>=0.11.4" \
             "torchlibrosa>=0.1.0,<0.2.0" "scikit-learn>=1.3.1"
 
 python scripts/download_clotho.py
@@ -120,6 +120,14 @@ and breaks the model, so the two metric packages are installed with
 `msclap` pin is a metadata restriction only: `msclap` itself uses just
 `AutoModel`, `AutoTokenizer` and `GPT2LMHeadModel`, all of which survive
 in `transformers` 5.
+
+The `pythonwrench` range is the one place the version cannot simply be
+copied from `aac-metrics`. `aac-metrics` 0.6.0 declares
+`pythonwrench>=0.3.0,<0.4.0`, and PyPI has since yanked every release in
+that range, so the declared range now selects nothing and pip reports
+`No matching distribution found`. `0.4.3` is the oldest release that is
+still installable, and the ceiling stays below `0.5.0` because
+`aac-metrics` was written against the 0.4 line.
 
 Clotho is open access from Zenodo (record 4783391). No account, no licence
 click-through, about 7 GiB.
@@ -156,6 +164,7 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | Corrupted attention during training | `use_cache=False` with gradient checkpointing | set explicitly in the trainer |
 | LoRA save unusable | DeepSpeed ZeRO-3 scatters the adapter shards | documented; do not use ZeRO-3 here |
 | Gemma 4 will not load after a clean install | `msclap` pins `transformers<5.0.0`, so the `metrics` extra downgrades it below the floor | the metric packages are installed with `--no-deps`; `check_dependency_versions()` raises |
+| `No matching distribution found for pythonwrench` during setup | every release in `aac-metrics`' own `>=0.3.0,<0.4.0` range has been yanked from PyPI, so the range selects nothing | the pin is moved to `>=0.4.3,<0.5.0`, the oldest range that still resolves |
 | fp16 overflow on a T4 | narrow range | `bfloat16` on every GPU |
 | Scores look plausible, gallery is wrong | Protocol A numbers quoted as Protocol B | protocol string recorded in every result file |
 
