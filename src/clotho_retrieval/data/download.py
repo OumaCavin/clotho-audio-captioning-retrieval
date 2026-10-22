@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import shutil
+import socket
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -32,6 +33,39 @@ METADATA_KINDS = ("captions", "metadata")
 
 #: Progress bar granularity for the very large audio archives.
 CHUNK_BYTES = 8 * 1024 * 1024
+
+#: The host that serves the Clotho release.
+ZENODO_HOST = "zenodo.org"
+
+#: What to do when the host cannot reach Zenodo.
+#:
+#: A compute node on a cluster often has no route out to the internet even
+#: when the login node has one, so the dataset has to be fetched on the login
+#: node before the job is submitted. The transfer resumes, so an interrupted
+#: download is not lost and the job skips the download once the audio is in
+#: place.
+DATASET_FETCH_HINT = """\
+Fetch the Clotho audio on the login node, which has the route out, and submit
+the pipeline again:
+
+  cd <repository>
+  source <the scratch environment file>
+  python scripts/download_clotho.py --root <the clotho data directory>
+
+The transfer resumes, so an interrupted download is not lost, and the job
+skips the download once the audio is in place.
+"""
+
+
+class DatasetUnreachable(RuntimeError):
+    """Zenodo could not be reached from this host.
+
+    The raw failure is a ``requests.ConnectionError`` carrying a urllib3
+    traceback that says nothing about which of the two problems it is: a host
+    without a route out to the internet, or a host whose proxy is missing.
+    Both look the same from the outside, and both have the same remedy, so
+    the message names the host and the reason instead.
+    """
 
 
 @dataclass
@@ -63,6 +97,41 @@ def file_url(filename: str, record: str = CLOTHO_ZENODO_RECORD) -> str:
     which silently breaks resumable downloads.
     """
     return f"https://zenodo.org/records/{record}/files/{filename}?download=1"
+
+
+def check_zenodo_reachable(*, timeout: float = 10.0) -> tuple[bool, str]:
+    """Whether Zenodo can be reached from this host, and why not when it cannot.
+
+    The name is resolved separately from the connection, so the answer tells
+    the two failures apart: a host whose name does not resolve has no DNS,
+    while a host that resolves but refuses the connection has no route out.
+    Both are common on a cluster, where the compute nodes are firewalled and
+    the login node is not, and both are worth knowing about before a
+    multi-gigabyte transfer is started rather than after it has failed.
+
+    Returns:
+        A ``(reachable, reason)`` pair. The reason names the host and the
+        cause, so it can be printed as it is.
+    """
+    try:
+        socket.getaddrinfo(ZENODO_HOST, 443, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as error:
+        return False, f"the name {ZENODO_HOST} could not be resolved ({error})"
+
+    try:
+        response = requests.head(
+            f"https://{ZENODO_HOST}/records/{CLOTHO_ZENODO_RECORD}",
+            timeout=timeout,
+            allow_redirects=True,
+        )
+    except requests.RequestException as error:
+        return False, f"{ZENODO_HOST} could not be reached ({error})"
+
+    # Any answer below 500 means the network path works. A method that the
+    # server dislikes is still a server that answered.
+    if response.status_code >= 500:
+        return False, f"{ZENODO_HOST} answered with {response.status_code}"
+    return True, f"{ZENODO_HOST} is reachable"
 
 
 def md5sum(path: Path, chunk_size: int = CHUNK_BYTES) -> str:
@@ -117,25 +186,38 @@ def download_file(
 
     mode = "ab" if existing else "wb"
     logger.info("Downloading %s (%s)", filename, f"resuming at {existing / 1024**2:.1f} MiB" if existing else "from start")
-    with requests.get(url, headers=headers, stream=True, timeout=timeout) as response:
-        response.raise_for_status()
-        # A server that ignored the Range header answers 200 rather than 206,
-        # in which case the existing bytes must be discarded, not appended.
-        if existing and response.status_code != 206:
-            logger.warning("Server ignored the Range request; restarting %s", filename)
-            existing = 0
-            mode = "wb"
-        total = int(response.headers.get("Content-Length", 0)) + existing
-        done = existing
-        with partial.open(mode) as handle:
-            for block in response.iter_content(chunk_size=CHUNK_BYTES):
-                if not block:
-                    continue
-                handle.write(block)
-                done += len(block)
-                if total:
-                    pct = 100.0 * done / total
-                    logger.info("  %s: %5.1f%% (%.2f / %.2f GiB)", filename, pct, done / 1024**3, total / 1024**3)
+    try:
+        with requests.get(url, headers=headers, stream=True, timeout=timeout) as response:
+            response.raise_for_status()
+            # A server that ignored the Range header answers 200 rather than 206,
+            # in which case the existing bytes must be discarded, not appended.
+            if existing and response.status_code != 206:
+                logger.warning("Server ignored the Range request; restarting %s", filename)
+                existing = 0
+                mode = "wb"
+            total = int(response.headers.get("Content-Length", 0)) + existing
+            done = existing
+            with partial.open(mode) as handle:
+                for block in response.iter_content(chunk_size=CHUNK_BYTES):
+                    if not block:
+                        continue
+                    handle.write(block)
+                    done += len(block)
+                    if total:
+                        pct = 100.0 * done / total
+                        logger.info("  %s: %5.1f%% (%.2f / %.2f GiB)", filename, pct, done / 1024**3, total / 1024**3)
+    except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as error:
+        # A DNS failure and a refused connection both arrive here, wrapped in
+        # a urllib3 traceback that names neither the host nor the remedy. The
+        # probe says which of the two it is, and the partial file is kept, so
+        # the next attempt resumes instead of starting again.
+        reachable, reason = check_zenodo_reachable(timeout=timeout)
+        detail = reason if not reachable else f"the transfer failed ({error})"
+        raise DatasetUnreachable(
+            f"the Clotho download failed and {detail}. A node without a route out "
+            f"to the internet cannot fetch the dataset, and a node that reaches it "
+            f"through a proxy needs the same proxy the login node uses."
+        ) from error
 
     partial.replace(target)
     if verify:

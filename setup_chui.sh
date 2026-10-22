@@ -11,14 +11,20 @@
 #   5. install the dependency stack, in the order that avoids resolver fights
 #   6. write an environment file that redirects every cache into scratch
 #   7. verify the install on a compute node, because the login node has no GPU
-#   8. fetch the Clotho metadata and check that it parses
+#   8. fetch the Clotho dataset, here on the login node rather than in the job
 #   9. run the test suite and print the usage banner
 #
 # Usage:
 #   ./setup_chui.sh                  set up, keeping an existing environment
 #   ./setup_chui.sh --recreate       rebuild the conda environment from scratch
-#   ./setup_chui.sh --with-data      also download the full 7 GiB dataset
+#   ./setup_chui.sh --no-audio       set up the environment without the dataset
 #   ./setup_chui.sh --skip-gpu-check skip the compute-node verification
+#
+# The dataset is fetched here rather than by the batch job because the
+# compute nodes of this cluster have no route out to the internet. A job that
+# tried to download it died with "Failed to resolve 'zenodo.org'", and the
+# login node, which does have the route, fetched the same host without
+# trouble. Run this script on the login node.
 #
 # Everything large (dataset, model weights, conda environment, logs, results)
 # is written to the scratch filesystem. The home directory keeps only the git
@@ -61,14 +67,20 @@ VERIFY_MEM="${VERIFY_MEM:-32G}"
 VERIFY_TIME="${VERIFY_TIME:-00:10:00}"
 
 RECREATE_ENV=0
-WITH_DATA=0
 SKIP_GPU_CHECK=0
 RUN_TESTS=1
+
+# The audio is fetched by default, on the node this script runs on. The
+# compute nodes of this cluster have no route out to the internet, so the
+# batch job cannot fetch it and this script has to. --no-audio is for the
+# case where only the environment is wanted.
+WITH_AUDIO="${WITH_AUDIO:-1}"
 
 for arg in "$@"; do
   case "${arg}" in
     --recreate) RECREATE_ENV=1 ;;
-    --with-data) WITH_DATA=1 ;;
+    --with-data) WITH_AUDIO=1 ;;
+    --no-audio) WITH_AUDIO=0 ;;
     --skip-gpu-check) SKIP_GPU_CHECK=1 ;;
     --no-tests) RUN_TESTS=0 ;;
     -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
@@ -542,6 +554,37 @@ print_info "the conda environment now takes $(directory_size "${CONDA_ENV_PATH}"
 print_header "Writing the scratch environment file"
 
 ENV_FILE="${SCRATCH_ROOT}/chui_env.sh"
+
+# The proxy settings of the login node are carried into the batch job.
+#
+# The compute nodes of a cluster are often firewalled in a way the login node
+# is not. A job that downloaded a model on the login node can fail on the
+# compute node with "Failed to resolve" for the very same host, because the
+# compute node has no route out while the login node reached the internet
+# through a proxy. The job then needs the same proxy, and the only place that
+# knows what it is is the shell of the login node, so it is written into the
+# environment file here.
+#
+# An empty variable is skipped rather than exported: requests reads the proxy
+# variables from the environment and treats an empty value as "not set"
+# anyway, and writing the empty ones out would be misleading.
+PROXY_EXPORTS=""
+for proxy_name in http_proxy https_proxy ftp_proxy all_proxy no_proxy \
+                  HTTP_PROXY HTTPS_PROXY FTP_PROXY ALL_PROXY NO_PROXY; do
+  proxy_value="${!proxy_name:-}"
+  if [ -z "${proxy_value}" ]; then
+    continue
+  fi
+  printf -v proxy_quoted '%q' "${proxy_value}"
+  PROXY_EXPORTS="${PROXY_EXPORTS}export ${proxy_name}=${proxy_quoted}
+"
+done
+if [ -n "${PROXY_EXPORTS}" ]; then
+  print_success "Carried the login node's proxy settings into ${ENV_FILE}"
+else
+  print_info "no proxy is set on this node; the job will use a direct route"
+fi
+
 cat > "${ENV_FILE}" <<EOF
 # Written by setup_chui.sh. Source it before running anything by hand:
 #   source ${ENV_FILE}
@@ -597,6 +640,14 @@ export TORCH_LOADER_SHM_DISABLE=1
 export TOKENIZERS_PARALLELISM=false
 export PYTHONUNBUFFERED=1
 export PYTHONPATH="${REPO_DIR}/src\${PYTHONPATH:+:\${PYTHONPATH}}"
+
+# The proxy settings of the login node, if it has any.
+#
+# The compute nodes of this cluster may have no route out to the internet
+# while the login node does, and the job needs the same route to fetch the
+# model weights and the dataset. These lines are written only for the
+# variables that are actually set on the login node.
+${PROXY_EXPORTS}
 EOF
 print_success "Wrote ${ENV_FILE}"
 
@@ -661,22 +712,52 @@ fi
 
 print_header "Checking the Clotho dataset"
 
-# The metadata is a few megabytes and proves the download path, the CSV
-# parsing and the split naming all work. The audio is about 7 GiB and is
-# fetched by the batch job, where a long wall time is affordable.
-if [ "${WITH_DATA}" = "1" ]; then
-  print_step "Downloading the full dataset (about 7 GiB)"
+# The dataset is fetched here, on the node this script is running on, and not
+# by the batch job.
+#
+# The compute nodes of this cluster have no route out to the internet, while
+# the login node does. A job that tried to download the audio died with
+# "Failed to resolve 'zenodo.org'" after four seconds, and the traceback
+# underneath it named neither the host nor the remedy. The transfer resumes,
+# so a partial download is not lost, and the job skips the download once the
+# audio is in place.
+#
+# The probe below says which of the two nodes this script is running on
+# before a multi-gigabyte transfer is started, and the metadata is fetched
+# either way, because it is a few megabytes and it proves that the download
+# path, the CSV parsing and the split naming all work.
+REACH_STATUS=0
+( cd "${REPO_DIR}" && python scripts/download_clotho.py --root "${SCRATCH_ROOT}/data/clotho" --check-only ) || REACH_STATUS=$?
+if [ "${REACH_STATUS}" -eq 0 ]; then
+  print_success "Zenodo is reachable from this node"
+elif [ "${REACH_STATUS}" -eq 3 ]; then
+  print_error "Zenodo cannot be reached from this node."
+  print_error ""
+  print_error "The compute nodes of this cluster have no route out to the internet,"
+  print_error "so the dataset has to be fetched on the login node. Run this script"
+  print_error "there, and check the proxy settings if the login node cannot reach"
+  print_error "Zenodo either:"
+  print_error ""
+  print_error "  cd ${REPO_DIR}"
+  print_error "  source ${ENV_FILE}"
+  print_error "  python scripts/download_clotho.py --root ${SCRATCH_ROOT}/data/clotho"
+  die "The Clotho dataset cannot be fetched from this node."
+else
+  die "The reachability check failed with exit status ${REACH_STATUS}."
+fi
+
+if [ "${WITH_AUDIO}" = "1" ]; then
+  print_step "Downloading the Clotho audio (about 7 GiB, on this node)"
   ( cd "${REPO_DIR}" && python scripts/download_clotho.py --root "${SCRATCH_ROOT}/data/clotho" )
-  print_success "Dataset download finished"
+  print_success "The dataset is in place"
 else
   print_step "Fetching the metadata only"
   ( cd "${REPO_DIR}" && python scripts/download_clotho.py --root "${SCRATCH_ROOT}/data/clotho" --metadata-only )
   print_success "Metadata is in place"
-  print_info "The audio is downloaded by the batch job, or by hand with:"
-  print_info "  python scripts/download_clotho.py --root ${SCRATCH_ROOT}/data/clotho"
+  print_warning "The audio was not fetched, so the pipeline's dataset stage will"
+  print_warning "try to download it and will fail on a compute node. Fetch it by hand:"
+  print_warning "  python scripts/download_clotho.py --root ${SCRATCH_ROOT}/data/clotho"
 fi
-
-( cd "${REPO_DIR}" && python scripts/download_clotho.py --root "${SCRATCH_ROOT}/data/clotho" --metadata-only --quiet ) >/dev/null 2>&1 || true
 
 # --------------------------------------------------------------------------
 # Step 9: verification and banner
@@ -704,6 +785,7 @@ ${C_GREEN}Setup is complete.${C_RESET}
   Scratch root  ${SCRATCH_ROOT}
   Environment   ${CONDA_ENV_NAME}  (${CONDA_ENV_PATH})
   Env file      ${ENV_FILE}
+  Dataset       ${SCRATCH_ROOT}/data/clotho
 
 ${C_BLUE}Next steps${C_RESET}
 
@@ -719,6 +801,10 @@ ${C_BLUE}Next steps${C_RESET}
   # 3. watch it
   squeue -u ${USER}
   tail -f ${SCRATCH_ROOT}/logs/pipeline_<jobid>.out
+
+  # The dataset was fetched here, on the login node, because the compute
+  # nodes have no route out to the internet. The job finds it in place and
+  # skips the download.
 
 ${C_BLUE}Useful variations${C_RESET}
 

@@ -12,12 +12,22 @@ fetched resumably.
 ```bash
 python scripts/download_clotho.py --splits evaluation
 python scripts/download_clotho.py --metadata-only --splits evaluation   # CSVs only, ~1 MB
+python scripts/download_clotho.py --check-only                          # can this host reach Zenodo?
 ```
 
 The downloader verifies MD5 checksums and fails loudly on a truncated transfer.
 It uses the `?download=1` URL form rather than the `/api/records/.../content`
 form, because the API endpoint silently ignores the start offset of a `Range`
 header and always serves from byte 0, which breaks resumption.
+
+`--check-only` downloads nothing. It reports whether Zenodo can be reached
+from the host it runs on, and says why when it cannot: a name that does not
+resolve and a connection that is refused have different causes and different
+remedies. It exits with status 3 when the host cannot reach Zenodo, which is
+distinct from 1 so that a shell script can tell the two apart. The KENET CHUI
+compute nodes have no route out to the internet and the login node does, so
+the check is what tells the two apart before a seven-gigabyte transfer is
+started. See [Running on the KENET CHUI cluster](chui.md#the-dataset-and-the-route-out).
 
 ## Splits
 

@@ -401,7 +401,12 @@ def _env_file_body() -> str:
     return body[1].split("\nEOF", 1)[0]
 
 
-def _rendered_env_file(scratch_root: Path, env_path: Path, repo_dir: Path) -> str:
+def _rendered_env_file(
+    scratch_root: Path,
+    env_path: Path,
+    repo_dir: Path,
+    proxy_exports: str = "",
+) -> str:
     """The environment file with its paths filled in.
 
     The file is written from a here-document, so the paths are expanded when
@@ -413,6 +418,10 @@ def _rendered_env_file(scratch_root: Path, env_path: Path, repo_dir: Path) -> st
     body = body.replace("${CONDA_ENV_NAME}", "clotho_retrieval")
     body = body.replace("${CONDA_ENV_PATH}", str(env_path))
     body = body.replace("${REPO_DIR}", str(repo_dir))
+    # The proxy lines are written by the setup script from whatever the
+    # login node had set. There are none by default, and the here-document
+    # expands them away when there are none.
+    body = body.replace("${PROXY_EXPORTS}", proxy_exports)
     # The here-document is not quoted, so a backslash before a dollar sign
     # is dropped and the variable it names is left for the shell that
     # sources the file. That is what makes PATH expand at source time
@@ -1048,3 +1057,404 @@ def test_the_guide_documents_the_quota_failure() -> None:
     assert "PIP_CACHE_DIR" in guide
     assert "CONDA_PKGS_DIRS" in guide
     assert "gpulong" in guide
+
+
+# ---------------------------------------------------------------------------
+# The dataset stage
+# ---------------------------------------------------------------------------
+#
+# The second batch job died four seconds into the dataset stage, with a
+# urllib3 traceback that named neither the host that failed nor the node
+# that would have worked. The compute nodes of this cluster have no route
+# out to the internet and the login node does, so the dataset has to be
+# fetched on the login node.
+#
+# The tests below run the stage's own shell code against a fake interpreter,
+# so what they check is the text that is in the repository rather than a
+# restatement of it.
+
+
+def _shell_function(path: Path, name: str) -> str:
+    """One shell function, copied out of a script.
+
+    The stage functions cannot be reached by running the batch script on a
+    machine with no GPU, because the preflight stops the run before the
+    first stage. Copying the function out and running it against a fake
+    interpreter exercises the same text.
+    """
+    text = path.read_text(encoding="utf-8")
+    match = re.search(
+        rf"^{re.escape(name)}\(\)\s*\{{.*?^\}}", text, re.MULTILINE | re.DOTALL
+    )
+    assert match, f"{path.name} has no function called {name}"
+    return match.group(0)
+
+
+def _write_split(root: Path, name: str, count: int = 100) -> None:
+    """A split directory holding WAV files."""
+    directory = root / name
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        (directory / f"{name}-{index:05d}.wav").write_bytes(b"")
+
+
+def _fake_interpreter(root: Path, probe_status: int) -> Path:
+    """A ``python`` that records its arguments and answers the probe.
+
+    The probe is the call that carries ``--check-only``; the exit status
+    of that call is what the scripts branch on, so the fake honours it.
+    """
+    fakebin = root / "fakebin"
+    fakebin.mkdir(exist_ok=True)
+    calls = root / "calls.log"
+    python = fakebin / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        'case "$*" in\n'
+        f"  *--check-only*) exit {probe_status} ;;\n"
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    return fakebin
+
+
+def _run_the_dataset_stage(
+    root: Path, *, probe_status: int, splits: tuple[str, ...]
+) -> tuple[int, str, str]:
+    """Run the pipeline's own dataset stage against a fake interpreter.
+
+    Returns the exit status of the stage, its standard output and its
+    standard error.
+    """
+    clotho_root = root / "clotho"
+    clotho_root.mkdir(parents=True, exist_ok=True)
+    for split in splits:
+        _write_split(clotho_root, split)
+
+    fakebin = _fake_interpreter(root, probe_status)
+    harness = root / "dataset_stage.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'CLOTHO_ROOT="{clotho_root}"',
+                f'SCRATCH_ROOT="{root}"',
+                f'REPO_DIR="{ROOT}"',
+                f'ENV_FILE="{root / "chui_env.sh"}"',
+                'SLURM_NODELIST="hpc-icolo-12"',
+                f'cd "{ROOT}"',
+                _shell_function(PIPELINE, "log"),
+                _shell_function(PIPELINE, "fail"),
+                _shell_function(PIPELINE, "clotho_audio_is_present"),
+                _shell_function(PIPELINE, "stage_dataset"),
+                "stage_dataset",
+                'status=$?',
+                'echo "stage_status=${status}"',
+                'exit "${status}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(root)},
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+def test_the_dataset_stage_names_the_login_node_when_zenodo_is_unreachable() -> None:
+    """The traceback is replaced by the instruction that fixes it.
+
+    The job has to say which node it was on, that the login node is the one
+    with the route out, and which command to run there. An operator who
+    only reads the last few lines of a Slurm log has to be able to act on
+    them.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        status, out, err = _run_the_dataset_stage(
+            Path(tmp), probe_status=3, splits=()
+        )
+
+    assert status == 1, f"the stage did not fail:\n{out}\n{err}"
+    assert "hpc-icolo-12" in err, f"the failing node is not named:\n{err}"
+    assert "the login node has the route out" in err, err
+    assert "download_clotho.py" in err, err
+    assert "resumes" in err, err
+
+
+def test_the_dataset_stage_skips_the_download_when_all_three_splits_are_present() -> None:
+    """A dataset that is already on disk must not be fetched again.
+
+    The stage is the first one in every run, and the rest of the pipeline
+    is resumable because the stages skip their own artefacts. A dataset
+    stage that re-downloads seven gigabytes every time defeats that.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_the_dataset_stage(
+            root,
+            probe_status=3,
+            splits=("development", "validation", "evaluation"),
+        )
+        calls = root / "calls.log"
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    assert status == 0, f"the stage did not succeed:\n{out}\n{err}"
+    assert "already present, skipping" in out
+    # The probe was never consulted, so the unreachable host did not matter.
+    assert recorded == "", f"the downloader was called anyway:\n{recorded}"
+
+
+def test_the_dataset_stage_does_not_skip_when_the_validation_audio_is_missing() -> None:
+    """All three splits are needed, and the check has to look at all three.
+
+    The fine-tune trains on the development split and evaluates on the
+    validation split after every epoch, and the captioning stages use the
+    evaluation split. A check that looked at two of the three would pass
+    with the validation audio missing, and the fine-tune would then fail
+    hours into the run.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        status, out, err = _run_the_dataset_stage(
+            Path(tmp),
+            probe_status=3,
+            splits=("development", "evaluation"),
+        )
+
+    assert status == 1, f"the stage skipped a missing split:\n{out}\n{err}"
+    assert "validation" in out, f"the missing split is not named:\n{out}"
+
+
+def test_the_dataset_stage_does_not_skip_an_interrupted_extraction() -> None:
+    """A half-extracted split is not a split.
+
+    The threshold of a hundred files is not a claim about the size of a
+    split, which is 1,045 or 3,839 clips. It tells a finished extraction
+    from an interrupted one, and an interrupted one is the failure that
+    actually happens when a transfer is killed.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        clotho_root = root / "clotho"
+        for split in ("development", "validation", "evaluation"):
+            _write_split(clotho_root, split, count=100)
+        # One split is replaced by a partial extraction.
+        partial = clotho_root / "evaluation"
+        for wav in partial.glob("*.wav"):
+            wav.unlink()
+        _write_split(clotho_root, "evaluation", count=3)
+
+        status, out, err = _run_the_dataset_stage(
+            root, probe_status=3, splits=()
+        )
+
+    assert status == 1, f"the stage accepted a partial extraction:\n{out}\n{err}"
+    assert "evaluation has only 3 wav files" in out, out
+
+
+# ---------------------------------------------------------------------------
+# The dataset on the login node
+# ---------------------------------------------------------------------------
+
+
+def _setup_dataset_block() -> str:
+    """The step of the setup script that fetches the dataset."""
+    text = SETUP.read_text(encoding="utf-8")
+    start = text.find("# Step 8: dataset")
+    end = text.find("# Step 9:")
+    assert start >= 0 and end > start, "the setup script has no dataset step"
+    return text[start:end]
+
+
+def _run_the_setup_dataset_step(
+    root: Path, *, probe_status: int, with_audio: int = 1
+) -> tuple[int, str, str]:
+    """Run the setup script's dataset step against a fake interpreter."""
+    fakebin = _fake_interpreter(root, probe_status)
+    harness = root / "setup_dataset.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'REPO_DIR="{ROOT}"',
+                f'SCRATCH_ROOT="{root}"',
+                f'ENV_FILE="{root / "chui_env.sh"}"',
+                f'WITH_AUDIO="{with_audio}"',
+                'print_header() { printf "%s\\n" "$*"; }',
+                'print_step() { printf "%s\\n" "$*"; }',
+                'print_success() { printf "%s\\n" "$*"; }',
+                'print_warning() { printf "%s\\n" "$*"; }',
+                'print_error() { printf "%s\\n" "$*" >&2; }',
+                'die() { printf "DIE: %s\\n" "$*" >&2; exit 1; }',
+                _setup_dataset_block(),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(root)},
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+def test_the_setup_script_fetches_the_audio_where_it_runs() -> None:
+    """The dataset is fetched on the node the setup script runs on.
+
+    The setup script is run by hand on the login node, and the login node
+    is the one with the route out. The batch job then finds the audio in
+    place and skips the download.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_the_setup_dataset_step(root, probe_status=0)
+        calls = root / "calls.log"
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    assert status == 0, f"the step did not succeed:\n{out}\n{err}"
+    assert "Zenodo is reachable from this node" in out
+    assert "--check-only" in recorded, recorded
+    # The real transfer is asked for, and it is asked for without the
+    # metadata-only flag, because the audio is what the job needs.
+    assert "--metadata-only" not in recorded, recorded
+
+
+def test_the_setup_script_stops_when_zenodo_is_unreachable() -> None:
+    """An unreachable host must stop the script before the transfer.
+
+    The script is the last thing that runs on the login node before the
+    job is submitted, so it is the last chance to tell the operator that
+    the dataset could not be fetched.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_the_setup_dataset_step(root, probe_status=3)
+        calls = root / "calls.log"
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    assert status == 1, f"the step did not stop:\n{out}\n{err}"
+    assert "the dataset has to be fetched on the login node" in err, err
+    assert "download_clotho.py" in err, err
+    # Only the probe ran. The transfer was never started.
+    assert recorded.count("--check-only") == 1, recorded
+    assert "--metadata-only" not in recorded, recorded
+
+
+def test_the_setup_script_can_fetch_the_metadata_without_the_audio() -> None:
+    """A rehearsal that skips the audio has to say what is missing.
+
+    The option exists for a quick check of the environment, and a reader
+    who used it has to be told that the job will try to download the audio
+    and will fail on a compute node.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_the_setup_dataset_step(
+            root, probe_status=0, with_audio=0
+        )
+        calls = root / "calls.log"
+        recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    assert status == 0, f"the step did not succeed:\n{out}\n{err}"
+    assert "--metadata-only" in recorded, recorded
+    assert "will fail on a compute node" in out, out
+
+
+# ---------------------------------------------------------------------------
+# The proxy of the login node
+# ---------------------------------------------------------------------------
+
+
+def _proxy_capture_block() -> str:
+    """The block of the setup script that captures the proxy settings."""
+    text = SETUP.read_text(encoding="utf-8")
+    start = text.find('PROXY_EXPORTS=""')
+    assert start >= 0, "the setup script does not capture the proxy settings"
+    end = text.find("\ndone\n", start)
+    assert end > start, "the proxy capture has no loop"
+    return text[start : end + len("\ndone\n")]
+
+
+def test_the_setup_script_carries_the_proxy_of_the_login_node_into_the_job() -> None:
+    """The job needs the same route the login node had.
+
+    A compute node that cannot resolve a name can still reach the internet
+    through the proxy the login node uses, and the only place that knows
+    what the proxy is set to is the shell of the login node. The settings
+    are therefore written into the environment file that the job sources.
+
+    The lines are quoted on the way in, so the check sources them and reads
+    the values back. A line that was quoted wrongly parses and sets the
+    wrong value, which is worse than a line that was not written at all.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "capture.sh"
+        script.write_text(
+            _proxy_capture_block()
+            + "\n".join(
+                [
+                    'printf "%s\\n" "${PROXY_EXPORTS}" > "$CAPTURED"',
+                    '. "$CAPTURED"',
+                    'printf "https_proxy=%s\\n" "${https_proxy:-}"',
+                    'printf "no_proxy=%s\\n" "${no_proxy:-}"',
+                    'printf "http_proxy=%s\\n" "${http_proxy:-}"',
+                    'printf "HTTP_PROXY=%s\\n" "${HTTP_PROXY:-}"',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            ["bash", str(script)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": tmp,
+                "CAPTURED": str(Path(tmp) / "captured.sh"),
+                "https_proxy": "http://proxy.example.ac.ke:3128",
+                "no_proxy": "localhost,127.0.0.1",
+            },
+        )
+
+    assert result.returncode == 0, result.stderr
+    assert "https_proxy=http://proxy.example.ac.ke:3128" in result.stdout
+    assert "no_proxy=localhost,127.0.0.1" in result.stdout
+    # A variable that is not set is not written out. An empty proxy is
+    # worse than no proxy line, because it reads as a configuration.
+    assert "http_proxy=\n" in result.stdout
+    assert "HTTP_PROXY=\n" in result.stdout
+
+
+def test_the_environment_file_carries_the_proxy_settings() -> None:
+    """The captured lines have to be in the file the job sources.
+
+    The capture and the file are two separate steps, and a change to one
+    that leaves the other alone loses the proxy silently.
+    """
+    body = _env_file_body()
+    assert "${PROXY_EXPORTS}" in body, (
+        "the environment file does not carry the proxy settings"
+    )
+
+
+def test_the_setup_script_offers_to_leave_the_audio_out() -> None:
+    """The option has to be discoverable from the usage text."""
+    text = SETUP.read_text(encoding="utf-8")
+    assert "--no-audio" in text
+    assert "--with-data" in text, "the old flag has to keep working"
+

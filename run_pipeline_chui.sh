@@ -60,6 +60,13 @@ SCRATCH_ROOT="${SCRATCH_ROOT:-${HOME}/scratch/clotho_retrieval}"
 CONDA_ENV_PATH="${CONDA_ENV_PATH:-${SCRATCH_ROOT}/conda_local/envs/clotho_retrieval}"
 ENV_FILE="${ENV_FILE:-${SCRATCH_ROOT}/chui_env.sh}"
 
+# The Clotho data directory. It is relative on purpose: the checkout links
+# data/ to the scratch filesystem, and the configs use the same relative
+# path, so the downloader and the loaders can never disagree about where the
+# dataset is. The absolute scratch path is what the login node is told to
+# write to, and the two are the same directory through the link.
+CLOTHO_ROOT="${CLOTHO_ROOT:-data/clotho}"
+
 ALL_STAGES="dataset caption_zero finetune caption_ft score retrieve failures figures"
 STAGES="${STAGES:-${ALL_STAGES}}"
 LIMIT="${LIMIT:-}"
@@ -114,6 +121,35 @@ should_skip() {
 
 mark_done() { COMPLETED_STAGES="${COMPLETED_STAGES} $1"; }
 mark_failed() { FAILED_STAGES="${FAILED_STAGES} $1"; }
+
+# Whether the Clotho audio is already on disk.
+#
+# All three splits are needed, not two. The fine-tune stage trains on the
+# development split and evaluates on the validation split after every epoch,
+# and the captioning stages use the evaluation split. A check that only
+# looked at the development and evaluation directories would pass with the
+# validation audio missing, and the fine-tune stage would then fail hours
+# into the run.
+#
+# A split counts as present when its directory holds at least a hundred WAV
+# files. The threshold is not a claim about the split size, which is 1,045
+# or 3,839 clips: it is there to tell a finished extraction from an
+# interrupted one, which is the failure that actually happens.
+clotho_audio_is_present() {
+  local split count
+  for split in development validation evaluation; do
+    if [ ! -d "${CLOTHO_ROOT}/${split}" ]; then
+      log "dataset: ${split} has no directory under ${CLOTHO_ROOT}, so its audio is not there"
+      return 1
+    fi
+    count="$(find "${CLOTHO_ROOT}/${split}" -maxdepth 1 -name '*.wav' 2>/dev/null | wc -l)"
+    if [ "${count}" -lt 100 ]; then
+      log "dataset: ${split} has only ${count} wav files, which is not a complete extraction"
+      return 1
+    fi
+  done
+  return 0
+}
 
 # The free space of each filesystem. The job downloads the dataset, the model
 # weights and the captions, so it is worth knowing up front how much room
@@ -284,16 +320,34 @@ preflight
 
 stage_dataset() {
   log "dataset: checking for the Clotho audio"
-  if [ -d "data/clotho/evaluation" ] && [ -d "data/clotho/development" ]; then
+  if clotho_audio_is_present; then
     local n
-    n="$(find data/clotho -name '*.wav' 2>/dev/null | wc -l)"
-    if [ "${n}" -gt 100 ]; then
-      log "dataset: ${n} wav files already present, skipping"
-      return 0
-    fi
+    n="$(find "${CLOTHO_ROOT}" -name '*.wav' 2>/dev/null | wc -l)"
+    log "dataset: ${n} wav files already present, skipping"
+    return 0
   fi
+
+  # The compute nodes of this cluster do not always have a route out to the
+  # internet, and the login node does. The check below costs a second and
+  # says which of the two it is, so the job fails with an instruction
+  # instead of a urllib3 traceback that names neither the host nor the
+  # remedy.
+  log "dataset: checking that Zenodo can be reached from this node"
+  local status=0
+  python scripts/download_clotho.py --root "${CLOTHO_ROOT}" --check-only || status=$?
+  if [ "${status}" -eq 3 ]; then
+    fail "dataset: Zenodo cannot be reached from node ${SLURM_NODELIST:-this node}."
+    fail "dataset: the login node has the route out, so fetch the dataset there:"
+    fail "dataset:   cd ${REPO_DIR}"
+    fail "dataset:   source ${ENV_FILE}"
+    fail "dataset:   python scripts/download_clotho.py --root ${SCRATCH_ROOT}/data/clotho"
+    fail "dataset: and submit the job again. The transfer resumes, and the job"
+    fail "dataset: skips the download once the audio is in place."
+    return 1
+  fi
+
   log "dataset: downloading Clotho v2.1, about 7 GiB"
-  python scripts/download_clotho.py --root data/clotho
+  python scripts/download_clotho.py --root "${CLOTHO_ROOT}"
 }
 
 stage_caption_zero() {

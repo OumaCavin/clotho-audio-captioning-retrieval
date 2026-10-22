@@ -9,6 +9,7 @@ Examples:
     python scripts/download_clotho.py                      # everything
     python scripts/download_clotho.py --splits evaluation   # one split
     python scripts/download_clotho.py --metadata-only      # just the CSVs
+    python scripts/download_clotho.py --check-only         # can this host reach Zenodo?
 """
 
 from __future__ import annotations
@@ -22,9 +23,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from clotho_retrieval.constants import CLOTHO_SPLITS  # noqa: E402
 from clotho_retrieval.data.clotho import dataset_statistics, load_split  # noqa: E402
-from clotho_retrieval.data.download import download_clotho  # noqa: E402
+from clotho_retrieval.data.download import (  # noqa: E402
+    DATASET_FETCH_HINT,
+    DatasetUnreachable,
+    check_zenodo_reachable,
+    download_clotho,
+)
 
 logger = logging.getLogger("download_clotho")
+
+#: Exit status used when the host cannot reach Zenodo. It is distinct from 1
+#: so that a shell script can tell "the network is the problem" from "the
+#: download ran and something else went wrong".
+EXIT_UNREACHABLE = 3
 
 
 def main() -> int:
@@ -40,6 +51,14 @@ def main() -> int:
         "--metadata-only",
         action="store_true",
         help="Fetch only the caption and metadata CSVs (a few megabytes).",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help=(
+            "Only report whether Zenodo can be reached from this host. "
+            "Nothing is downloaded."
+        ),
     )
     parser.add_argument(
         "--no-extract",
@@ -60,14 +79,29 @@ def main() -> int:
         datefmt="%H:%M:%S",
     )
 
-    report = download_clotho(
-        args.root,
-        splits=tuple(args.splits),
-        include_audio=not args.metadata_only,
-        include_metadata=True,
-        extract_audio=not args.no_extract,
-        verify=not args.no_verify,
-    )
+    if args.check_only:
+        reachable, reason = check_zenodo_reachable()
+        print(reason)
+        if not reachable:
+            print(DATASET_FETCH_HINT, file=sys.stderr)
+            return EXIT_UNREACHABLE
+        return 0
+
+    try:
+        report = download_clotho(
+            args.root,
+            splits=tuple(args.splits),
+            include_audio=not args.metadata_only,
+            include_metadata=True,
+            extract_audio=not args.no_extract,
+            verify=not args.no_verify,
+        )
+    except DatasetUnreachable as error:
+        # The traceback underneath this one is a urllib3 DNS failure that
+        # names neither the host nor the remedy. The message says both.
+        print(f"ERROR: {error}", file=sys.stderr)
+        print(DATASET_FETCH_HINT, file=sys.stderr)
+        return EXIT_UNREACHABLE
     print(report.summary())
 
     # A split whose captions do not parse is unusable, and finding that out

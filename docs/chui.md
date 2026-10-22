@@ -53,8 +53,10 @@ tail -f ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.out
 ```
 
 `setup_chui.sh` takes a few minutes. It creates the conda environment, which
-is the slow part, and the batch job then downloads the 7 GiB dataset and runs
-the eight stages.
+is the slow part, and it fetches the 7 GiB dataset **on the login node**, where
+the route out to the internet is. The batch job then runs the eight stages and
+finds the audio already in place. See
+[The dataset and the route out](#the-dataset-and-the-route-out).
 
 ## What the setup script does
 
@@ -66,19 +68,22 @@ the eight stages.
 | 3 | Finds the repository and links `data`, `results`, `runs`, `figures` and `logs` into scratch |
 | 4 | Creates the `clotho_retrieval` conda environment under scratch with Python 3.12 |
 | 5 | Installs the dependency stack, caps pyarrow below the release that refuses numpy 1, classifies the dependency conflicts and proves the metric stack imports |
-| 6 | Writes `chui_env.sh`, which redirects every cache into scratch and puts the environment's `bin` directory on `PATH` |
+| 6 | Writes `chui_env.sh`, which redirects every cache into scratch, puts the environment's `bin` directory on `PATH` and carries the proxy settings of the login node |
 | 7 | Verifies the install on a compute node through `srun` |
-| 8 | Downloads the Clotho metadata and checks that it parses |
+| 8 | Fetches the Clotho v2.1 dataset, about 7 GiB, on the node the script runs on, and checks that the captions parse |
 | 9 | Runs the test suite and the linter, then prints the usage banner |
 
 Useful flags:
 
 ```bash
 ./setup_chui.sh --recreate       # rebuild the conda environment from scratch
-./setup_chui.sh --with-data      # also download the full 7 GiB dataset
+./setup_chui.sh --no-audio       # fetch only the metadata, leave the 7 GiB of audio
 ./setup_chui.sh --skip-gpu-check # skip the compute-node verification
 ./setup_chui.sh --no-tests       # skip the test suite
 ```
+
+`--with-data` is still accepted and means the same as the default, which is to
+fetch the audio. `--no-audio` is the opposite.
 
 Every path is overridable, so the script is not tied to one account layout:
 
@@ -181,6 +186,76 @@ rm -rf ~/.cache/pip ~/.conda/pkgs
 The setup script is safe to re-run. The conda environment is reused, and the
 stages of the pipeline that already have an output are skipped.
 
+## The dataset and the route out
+
+The compute nodes of this cluster have no route out to the internet. The login
+node does. A batch job that tried to download the Clotho audio died four
+seconds into its first stage with
+
+```
+socket.gaierror: [Errno -2] Name or service not known
+urllib3.exceptions.NameResolutionError: HTTPSConnection(host='zenodo.org', port=443):
+    Failed to resolve 'zenodo.org'
+```
+
+which names neither the node that failed nor the node that would have worked.
+The traceback underneath it is forty lines long, so the one part that matters
+is buried.
+
+The dataset is therefore fetched on the login node, by `setup_chui.sh`, and the
+job finds it in place. The transfer resumes, so a partial download is not
+lost, and the job skips the download once the audio is there.
+
+### The probe
+
+`scripts/download_clotho.py --check-only` asks whether Zenodo can be reached
+from the node it runs on, and it answers with the reason rather than with a
+yes or a no:
+
+```bash
+python scripts/download_clotho.py --check-only
+# the name zenodo.org could not be resolved (-2, Name or service not known)
+```
+
+It resolves the name separately from the connection, because the two have
+different causes and different remedies. A name that does not resolve means
+the node has no DNS at all. A name that resolves and a connection that is
+refused means the node resolves but has no route out. Any HTTP status below
+500 counts as reachable, because a server that dislikes the method has still
+answered, and the network path is what the probe is about.
+
+The exit status is **3**, which is distinct from 1 on purpose: a wrapper can
+tell "the network is the problem" from "the download ran and something else
+went wrong".
+
+### What the job does when it cannot reach Zenodo
+
+The `dataset` stage probes first and fails with an instruction rather than a
+traceback:
+
+```
+[pipeline] ERROR: dataset: Zenodo cannot be reached from node hpc-icolo-12.
+[pipeline] ERROR: dataset: the login node has the route out, so fetch the dataset there:
+[pipeline] ERROR: dataset:   cd /home/cavin/Clotho/clotho-audio-captioning-retrieval
+[pipeline] ERROR: dataset:   source /home/cavin/scratch/clotho_retrieval/chui_env.sh
+[pipeline] ERROR: dataset:   python scripts/download_clotho.py --root /home/cavin/scratch/clotho_retrieval/data/clotho
+```
+
+The stage checks all three splits before it decides to download anything. The
+fine-tune trains on the development split and evaluates on the validation
+split after every epoch, and the captioning stages use the evaluation split,
+so a check that looked at two of the three would pass with the validation
+audio missing and fail hours into the run.
+
+### The proxy
+
+If the login node reaches the internet through a proxy, the compute nodes need
+the same proxy. The only place that knows what it is set to is the shell of the
+login node, so `setup_chui.sh` writes the proxy variables of the node it runs
+on into `chui_env.sh`, and the job sources that file. A variable that is not
+set is not written out, because an empty proxy reads like a configuration and
+is not one.
+
 ## The dependency conflict, and why the install is not one pip command
 
 `pip install -e ".[gpu,retrieval,metrics,dev]"` does not work here, and it
@@ -259,6 +334,12 @@ being guessed from the config. The retrieval stage puts **both** conditions
 into one process on purpose: the zero-shot versus fine-tuned contrast is a
 paired bootstrap over clips, and a paired test needs both caption sets in the
 same run.
+
+The `dataset` stage is the odd one out. It is the only stage that needs the
+internet, and the compute nodes do not have a route out to it, so it skips
+itself when the audio is already on disk and otherwise fails with an
+instruction rather than a traceback. It is described in
+[The dataset and the route out](#the-dataset-and-the-route-out).
 
 ### Running a subset
 
@@ -365,6 +446,10 @@ home filesystem.
 | `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4` | pyarrow 26.0.0 refuses numpy 1 from inside its compiled module, and it says so in no metadata, so nothing warns about it at install time | the install caps pyarrow below 26.0.0; re-run `./setup_chui.sh`, and the report names the pair if it is still wrong |
 | The job dies with "Device or resource busy" | the shared-memory allocator on a shared node | `chui_env.sh` sets `TORCH_LOADER_SHM_DISABLE=1`; make sure it is sourced |
 | The download stalls at 0 bytes | the transfer was interrupted | Zenodo honours range requests, so re-running resumes rather than restarting |
+| `Failed to resolve 'zenodo.org'` in the job log | the compute nodes have no route out to the internet, and the login node does | fetch the dataset on the login node: `./setup_chui.sh`, or `python scripts/download_clotho.py --root ~/scratch/clotho_retrieval/data/clotho`, then submit the job again |
+| The job stops with "Zenodo cannot be reached from node" | the same, caught by the probe before the transfer starts | the log names the node and the command to run on the login node; the transfer resumes, so a partial download is not lost |
+| The setup script stops with "Zenodo cannot be reached from this node" | the setup script was run on a compute node, or the login node needs a proxy | run it on the login node; if the login node cannot reach Zenodo either, set the proxy variables in your shell and run it again, so that they are carried into `chui_env.sh` |
+| `FileNotFoundError` for a WAV file in the fine-tune stage | the validation audio is missing, and the dataset stage only checked two splits | fetch the whole dataset on the login node; the stage now checks all three splits |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
 
 ## Working by hand
