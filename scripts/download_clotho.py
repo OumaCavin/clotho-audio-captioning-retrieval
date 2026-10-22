@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from clotho_retrieval.constants import CLOTHO_SPLITS  # noqa: E402
-from clotho_retrieval.data.clotho import dataset_statistics, load_split  # noqa: E402
+from clotho_retrieval.data.clotho import dataset_statistics  # noqa: E402
 from clotho_retrieval.data.download import (  # noqa: E402
     DATASET_FETCH_HINT,
     DatasetUnreachable,
@@ -106,14 +106,23 @@ def main() -> int:
 
     # A split whose captions do not parse is unusable, and finding that out
     # here is far cheaper than finding it out three stages later.
+    #
+    # dataset_statistics takes the data ROOT and the splits to describe, and
+    # returns the per-split detail nested under "splits". It is called once for
+    # every split rather than once per split, so each CSV is read exactly once.
     if not args.metadata_only:
+        stats = dataset_statistics(args.root, tuple(args.splits))
         for split in args.splits:
-            loaded = load_split(args.root, split, require_audio=False)
-            stats = dataset_statistics(loaded)
+            detail = stats["splits"][split]
+            mean = detail["duration_mean_s"]
+            mean_text = f"{mean:.1f} s" if mean is not None else "unknown"
+            clips = f"{detail['n_files']:5d} clips"
+            if not detail["size_matches_release"]:
+                clips += f" (the release has {detail['expected_n_files']})"
             print(
-                f"{split:12s} {stats['n_clips']:5d} clips, "
-                f"{stats['n_captions']:6d} captions, "
-                f"mean {stats['mean_duration_s']:.1f} s"
+                f"{split:12s} {clips}, "
+                f"{detail['n_captions']:6d} captions, "
+                f"mean {mean_text}"
             )
     return 0
 

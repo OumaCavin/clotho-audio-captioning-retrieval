@@ -246,3 +246,112 @@ def test_a_reachable_host_leaves_the_check_only_mode_quiet(
 
     assert status == 0
     assert captured.err == ""
+
+
+# ---------------------------------------------------------------------------
+# The summary printed after a successful download
+# ---------------------------------------------------------------------------
+
+
+def _fake_download(monkeypatch, download_script, root):
+    """Replace the transfer so the summary block runs against real CSVs."""
+
+    class _Report:
+        def summary(self):
+            return f"0 downloaded, 0 already present (0.00 GiB in {root})"
+
+    monkeypatch.setattr(download_script, "download_clotho", lambda *a, **k: _Report())
+
+
+def test_the_summary_reads_the_keys_the_statistics_function_actually_produces(
+    download_script, synthetic_clotho_csv, monkeypatch, capsys
+):
+    """The summary must survive a real run over real CSVs.
+
+    This block was never executed on the cluster until the setup script began
+    fetching the audio, because it sits behind ``not metadata_only``. It then
+    died on the first line that touched it::
+
+        TypeError: argument should be a str or an os.PathLike object where
+        __fspath__ returns a str, not 'ClothoSplit'
+
+    ``dataset_statistics`` takes the data root and a tuple of split names, and
+    nests the per-split detail under ``"splits"``. The block had been written
+    against a flat dictionary with the key names of a different function, so
+    fixing the argument alone would only have moved the failure to the next
+    line. Driving ``main()`` over a synthetic release is what catches the
+    whole shape at once.
+    """
+    _fake_download(monkeypatch, download_script, synthetic_clotho_csv)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "download_clotho.py",
+            "--root",
+            str(synthetic_clotho_csv),
+            "--splits",
+            "evaluation",
+        ],
+    )
+
+    status = download_script.main()
+    captured = capsys.readouterr()
+
+    # The fixture holds three clips of five captions each.
+    assert status == 0
+    assert "3 clips" in captured.out
+    assert "15 captions" in captured.out
+
+
+def test_a_split_shorter_than_the_release_says_so_in_the_summary(
+    download_script, synthetic_clotho_csv, monkeypatch, capsys
+):
+    """A short extraction is easy to miss when the counts are just printed.
+
+    ``dataset_statistics`` logs a warning for a split whose size differs from
+    the release, but a warning scrolls past in the middle of an install log. A
+    split that came out short means every later stage will be scored on fewer
+    clips than the report claims, so the count carries the expected value.
+    """
+    from clotho_retrieval.constants import CLOTHO_SPLIT_SIZES
+
+    _fake_download(monkeypatch, download_script, synthetic_clotho_csv)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "download_clotho.py",
+            "--root",
+            str(synthetic_clotho_csv),
+            "--splits",
+            "evaluation",
+        ],
+    )
+
+    download_script.main()
+    captured = capsys.readouterr()
+
+    assert f"the release has {CLOTHO_SPLIT_SIZES['evaluation']}" in captured.out
+
+
+def test_the_metadata_only_run_does_not_touch_the_statistics(
+    download_script, synthetic_clotho_csv, monkeypatch, capsys
+):
+    """With metadata only there is no audio, and no statistics to print.
+
+    The block is skipped rather than run against a split whose audio is
+    absent, which is what the Colab rehearsal path does.
+    """
+    _fake_download(monkeypatch, download_script, synthetic_clotho_csv)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["download_clotho.py", "--root", str(synthetic_clotho_csv), "--metadata-only"],
+    )
+
+    status = download_script.main()
+    captured = capsys.readouterr()
+
+    assert status == 0
+    assert "clips" not in captured.out
