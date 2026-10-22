@@ -79,9 +79,19 @@ runs.
 `run_pipeline_chui.sh` runs the eight stages as a resumable Slurm job. It
 asks for the `gpulong` partition, which allows four days; `gpu1` allows
 only one, and a job that asks it for two is killed before the fine-tune
-finishes. It checks the environment before it allocates a GPU, so a
+finishes. The log prints the wall clock the job was given next to the one
+the partition allows, so a clamped request is visible rather than a
+surprise. It checks the environment before it allocates a GPU, so a
 half-installed environment fails in a second instead of after a 7 GiB
 download.
+
+The job does not call `conda activate`. That command is a shell function,
+and a batch job has not loaded it, so a job that called it died in its
+first second with `conda: command not found` and then with `python:
+command not found`. The environment's `bin` directory goes on `PATH`
+instead, which is the part of the activation that matters, and it works in
+every shell. `chui_env.sh`, which the setup script writes, does the same
+for a shell you drive by hand.
 
 If an install does fail on the quota, clear the cache and re-run. The
 script is safe to re-run: the conda environment is reused and the stages

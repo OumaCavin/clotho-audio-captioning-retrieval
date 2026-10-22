@@ -66,7 +66,7 @@ the eight stages.
 | 3 | Finds the repository and links `data`, `results`, `runs`, `figures` and `logs` into scratch |
 | 4 | Creates the `clotho_retrieval` conda environment under scratch with Python 3.12 |
 | 5 | Installs the dependency stack, caps pyarrow below the release that refuses numpy 1, classifies the dependency conflicts and proves the metric stack imports |
-| 6 | Writes `chui_env.sh`, which redirects every cache into scratch |
+| 6 | Writes `chui_env.sh`, which redirects every cache into scratch and puts the environment's `bin` directory on `PATH` |
 | 7 | Verifies the install on a compute node through `srun` |
 | 8 | Downloads the Clotho metadata and checks that it parses |
 | 9 | Runs the test suite and the linter, then prints the usage banner |
@@ -300,8 +300,16 @@ fine-tune finishes. The job log states both numbers on its first lines, so
 a clamped request is visible immediately:
 
 ```
-[pipeline] partition gpulong allows 4-00:01:00; this job was given 2880 minutes
+[pipeline] partition gpulong allows 4-00:01:00; this job was given 2-00:00:00
 ```
+
+The limit the job was given is read from `scontrol show job`, because that
+is the limit Slurm will enforce; the directive in the script is the
+fallback for the case where `scontrol` cannot be reached from inside the
+job. A request that is larger than the partition allows is a warning in
+the log, because Slurm either refuses such a request or clamps it, and a
+job that is killed at the limit leaves an incomplete run that has to be
+resubmitted.
 
 One GPU is enough. The node has two L40S cards, but a second one does not
 help: the fine-tuning stage is single-device, and the captioning stage is
@@ -348,8 +356,9 @@ home filesystem.
 | `CUDA available: False` in the job log | the job landed on a node without a GPU | check the partition, `gpulong` and `gpu1` are the GPU ones |
 | `nvidia-smi: command not found` | the login node has no driver | use `srun` or a batch job |
 | `No module named torch` in the job | the environment was not activated | check that `CONDA_ENV_PATH` points at the scratch environment |
+| `conda: command not found` | `conda activate` is a shell function, and a batch job or a non-interactive shell has not loaded it | nothing to do: the job puts the environment on `PATH` itself, and `chui_env.sh` does the same for a shell you drive by hand |
 | The job stops with "the environment is not ready" | the install did not finish | the preflight checks torch, transformers and the package before any stage runs; re-run `./setup_chui.sh` |
-| The job is killed before the fine-tune ends | the wall clock of the partition is shorter than the request | `gpulong` allows four days, `gpu1` only one; the job log prints both numbers |
+| The job is killed before the fine-tune ends | the wall clock of the partition is shorter than the request | `gpulong` allows four days, `gpu1` only one; the job log prints the limit the job was given and the limit the partition allows |
 | `FileNotFoundError: No LoRA adapter` | the fine-tune stage has not finished | check `runs/gemma4-e2b-lora/adapter_config.json` |
 | `transformers` below 5.5.2 in the job | the environment was built by hand | re-run `./setup_chui.sh --recreate` |
 | The setup stops at "the environment did not pass scripts/verify_environment.py" | a dependency conflict that is not one of the three known ones, a name the metric stack needs is missing, or a numpy and pyarrow that cannot be used together | the report names the line, the name or the pair; a new conflict means a new release changed a declaration, so look at it before accepting it |
@@ -362,7 +371,6 @@ home filesystem.
 
 ```bash
 source ~/scratch/clotho_retrieval/chui_env.sh
-conda activate ~/scratch/clotho_retrieval/conda_local/envs/clotho_retrieval
 cd ~/clotho-audio-captioning-retrieval
 
 # an interactive GPU session
@@ -373,6 +381,19 @@ srun --partition=gpulong --gres=gpu:1 --cpus-per-task=16 --mem=64G \
 python scripts/run_captioning.py --config configs/zeroshot.yaml --condition zero_shot --limit 20
 python -m clotho_retrieval.cli check
 ```
+
+Sourcing `chui_env.sh` is all the setup there is. The file puts the
+environment's `bin` directory at the front of `PATH`, which is what
+`conda activate` does, and that is the only part of it a script needs.
+
+The reason it is done that way is that `conda activate` is a shell
+function, not a program. It is defined when conda's `activate` script is
+sourced, and a non-interactive shell never sources it. A batch job that
+called `conda activate` died in its first second with `conda: command not
+found`, and then with `python: command not found`, because the
+environment's `bin` directory was never on `PATH` at all. A `PATH` entry
+works in every shell: an interactive one, a batch one, and the `srun` of
+the compute node check.
 
 `clotho_retrieval.cli check` prints the environment fingerprint, the installed
 modelling versions and which Clotho files are present. It needs no GPU and
