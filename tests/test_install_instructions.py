@@ -17,6 +17,15 @@ These checks are about the instructions, not about the resolver. They cannot
 prove that a pip invocation succeeds on a machine that does not exist yet,
 but they do catch the one mistake that is invisible: a document that names
 the ``metrics`` extra and therefore asks for the downgrade.
+
+There is a second, louder conflict in the same chain. ``aac-metrics`` 0.6.0
+declares ``pythonwrench>=0.3.0,<0.4.0``, and PyPI has since withdrawn every
+release in that range, so the declared range selects nothing and the install
+dies with ``No matching distribution found``. That one raises an error, but
+the error names a version range rather than the cause, and the recovery
+advice printed on failure is about the disk quota. The checks at the end of
+this file therefore encode the invariant that the ``pythonwrench`` range
+still contains a release pip is willing to install.
 """
 
 from __future__ import annotations
@@ -31,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
 SETUP_DOC = ROOT / "docs" / "setup.md"
 NOTEBOOK = ROOT / "notebooks" / "clotho_audio_captioning_retrieval.ipynb"
+SETUP_SCRIPT = ROOT / "setup_chui.sh"
 METRICS_MODULE = ROOT / "src" / "clotho_retrieval" / "metrics" / "caption_metrics.py"
 
 # The extra that must never appear in an install command.
@@ -96,12 +106,22 @@ def _install_commands(text: str) -> list[str]:
     Backslash continuations are joined first, because a command written over
     four lines is still one command, and it is the whole command that has to
     be free of the forbidden extra.
+
+    The cluster script wraps pip in a function so that a failure can be
+    reported, so ``pip_install install`` is a command here too. Only
+    commands are collected: prose that quotes a version range explains the
+    pin rather than setting it, and reading the two the same way would make
+    a document fail for describing the range it is trying to move away from.
     """
     joined = re.sub(r"\\\s*\n\s*", " ", text)
     commands: list[str] = []
     for line in joined.splitlines():
         stripped = line.strip()
-        if stripped.startswith("pip install") or stripped.startswith("!pip install"):
+        if (
+            stripped.startswith("pip install")
+            or stripped.startswith("!pip install")
+            or stripped.startswith("pip_install install")
+        ):
             commands.append(stripped)
     return commands
 
@@ -248,4 +268,212 @@ def test_the_error_messages_name_a_working_install() -> None:
     )
     assert "clotho-retrieval[metrics]" not in source, (
         "an error message still points at the metrics extra"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The pythonwrench range
+# ---------------------------------------------------------------------------
+
+# pythonwrench releases that PyPI has withdrawn. Read from
+# https://pypi.org/pypi/pythonwrench/json on 2026-10-22; each carries the
+# yank reason "Python max version was not specified". This list is the
+# recorded fact that a version range can become unsatisfiable without anyone
+# editing this repository, so it is kept here rather than fetched, because the
+# suite has to run with no network.
+YANKED_PYTHONWRENCH = ("0.1.0", "0.2.0", "0.3.0", "0.4.0", "0.4.1", "0.4.2")
+
+# pythonwrench releases PyPI still offers. Also recorded rather than fetched.
+INSTALLABLE_PYTHONWRENCH = (
+    "0.4.3",
+    "0.4.4",
+    "0.4.5",
+    "0.4.6",
+    "0.4.7",
+    "0.4.8",
+    "0.4.9",
+    "0.4.10",
+    "0.5.0",
+    "0.5.2",
+    "0.6.0",
+    "0.6.7",
+)
+
+# The specifier as it appears in an install command, e.g. >=0.4.3,<0.5.0. The
+# character class stops at a quote, a space or a backslash, but deliberately
+# not at a comma, because a two-part specifier is one token.
+_PYTHONWRENCH_PATTERN = re.compile(r"pythonwrench(?P<spec>[<>=!~][^'\"\s\\]+)")
+
+# Every place the reader can be told to install pythonwrench.
+_PINNED_SURFACES = {
+    "README.md": README,
+    "docs/setup.md": SETUP_DOC,
+    "setup_chui.sh": SETUP_SCRIPT,
+}
+
+
+def _release_tuple(release: str) -> tuple[int, ...]:
+    """A release as a comparable tuple, so 0.4.10 sorts above 0.4.9.
+
+    A plain string compare gets this wrong, which matters here because the
+    floor has to be compared against a list that skips 0.4.10.
+    """
+    return tuple(int(part) for part in release.split("."))
+
+
+def _satisfies(release: str, spec: str) -> bool:
+    """Whether a release matches a comma-separated specifier.
+
+    Only the operators this project actually pins are handled: ``>=``, ``>``,
+    ``<=``, ``<`` and ``==``. Anything else raises, so an unpinned package
+    cannot quietly pass as "matches everything".
+    """
+    parts = [part for part in spec.split(",") if part]
+    if not parts:
+        raise AssertionError(f"empty specifier: {spec!r}")
+    candidate = _release_tuple(release)
+    for part in parts:
+        for operator in (">=", "<=", "==", ">", "<"):
+            if part.startswith(operator):
+                break
+        else:
+            raise AssertionError(f"unsupported operator in {part!r}")
+        bound = _release_tuple(part[len(operator):])
+        if operator == ">=" and not candidate >= bound:
+            return False
+        if operator == ">" and not candidate > bound:
+            return False
+        if operator == "<=" and not candidate <= bound:
+            return False
+        if operator == "<" and not candidate < bound:
+            return False
+        if operator == "==" and not candidate == bound:
+            return False
+    return True
+
+
+def _pythonwrench_specs(commands: list[str]) -> list[str]:
+    """Every pythonwrench specifier in a list of install commands."""
+    return [
+        match.group("spec")
+        for command in commands
+        for match in _PYTHONWRENCH_PATTERN.finditer(command)
+    ]
+
+
+def _pin_surfaces() -> list[tuple[str, list[str]]]:
+    """The name and install commands of every surface that pins pythonwrench."""
+    surfaces = [
+        (name, _install_commands(path.read_text(encoding="utf-8")))
+        for name, path in _PINNED_SURFACES.items()
+    ]
+    notebook = _notebook_install_cells()
+    surfaces.append((NOTEBOOK.name, _install_commands("\n".join(notebook))))
+    return surfaces
+
+
+def test_every_install_surface_pins_pythonwrench() -> None:
+    """Each place that installs the metric dependencies names pythonwrench.
+
+    A surface that installs aac-metrics with --no-deps and then forgets
+    pythonwrench produces an environment where the metric stage is skipped
+    for a reason that has nothing to do with the metric.
+    """
+    for name, commands in _pin_surfaces():
+        assert _pythonwrench_specs(commands), f"{name} does not pin pythonwrench"
+
+
+def test_all_surfaces_agree_on_the_pythonwrench_pin() -> None:
+    """Every surface names the same range, so no reader gets a broken one."""
+    seen: dict[str, set[str]] = {}
+    for name, commands in _pin_surfaces():
+        specs = set(_pythonwrench_specs(commands))
+        assert len(specs) == 1, f"{name} pins pythonwrench more than once: {sorted(specs)}"
+        seen[name] = specs
+    distinct = {next(iter(specs)) for specs in seen.values()}
+    assert len(distinct) == 1, (
+        "the surfaces disagree on the pythonwrench range, so a reader who "
+        f"follows one of them gets a different environment: {seen}"
+    )
+
+
+def test_the_pythonwrench_range_still_contains_an_installable_release() -> None:
+    """The range selects a release pip is willing to install.
+
+    This is the check that the yank would have failed. A range whose every
+    member has been withdrawn resolves to nothing, and pip reports
+    ``No matching distribution found`` without saying that a yank is why.
+    """
+    for name, commands in _pin_surfaces():
+        for spec in _pythonwrench_specs(commands):
+            usable = [
+                release
+                for release in INSTALLABLE_PYTHONWRENCH
+                if _satisfies(release, spec)
+            ]
+            assert usable, (
+                f"{name} pins pythonwrench{spec}, and every release it selects "
+                f"has been yanked from PyPI: {YANKED_PYTHONWRENCH}. Move the "
+                f"floor above {max(YANKED_PYTHONWRENCH, key=_release_tuple)}"
+            )
+
+
+def test_the_pythonwrench_range_is_not_the_range_aac_metrics_declares() -> None:
+    """The pinned range is not a verbatim copy of the unsatisfiable one.
+
+    Copying aac-metrics' own requirement is what put the yanked range into
+    four documents at once. This asserts the copy was undone rather than
+    trusting the range to look plausible.
+    """
+    aac_metrics_range = ">=0.3.0,<0.4.0"
+    for name, commands in _pin_surfaces():
+        for spec in _pythonwrench_specs(commands):
+            assert spec != aac_metrics_range, (
+                f"{name} pins pythonwrench{spec}, which is the range aac-metrics "
+                f"declares. Every release in it has been yanked."
+            )
+
+
+def test_the_yanked_record_and_the_installable_record_do_not_overlap() -> None:
+    """The two recorded lists are disjoint, so the checks above mean something."""
+    overlap = set(YANKED_PYTHONWRENCH) & set(INSTALLABLE_PYTHONWRENCH)
+    assert not overlap, f"a release cannot be both yanked and installable: {overlap}"
+
+
+def test_the_yanked_record_covers_the_range_aac_metrics_declared() -> None:
+    """The yank record explains the failure it was taken from.
+
+    Every release that aac-metrics' declared range selects has to be in the
+    yanked record, otherwise the record does not account for the failure and
+    the check above is testing the wrong thing.
+    """
+    aac_metrics_range = ">=0.3.0,<0.4.0"
+    selected = [
+        release
+        for release in YANKED_PYTHONWRENCH + INSTALLABLE_PYTHONWRENCH
+        if _satisfies(release, aac_metrics_range)
+    ]
+    assert selected, f"no known release satisfies {aac_metrics_range}"
+    assert all(release in YANKED_PYTHONWRENCH for release in selected), (
+        f"{aac_metrics_range} selects releases that are still installable "
+        f"({selected}), so the recorded yank does not explain the failure"
+    )
+
+
+def test_the_setup_script_explains_the_yanked_failure() -> None:
+    """setup_chui.sh tells the reader what a yank looks like and how to check.
+
+    The failure handler used to describe only the disk quota, so a reader
+    whose install died on a yanked version was sent to df -h.
+    """
+    source = SETUP_SCRIPT.read_text(encoding="utf-8")
+    assert "yanked versions" in source, (
+        "setup_chui.sh does not mention a yanked version, so the message it "
+        "prints on failure cannot identify the failure it is most likely to hit"
+    )
+    assert "No matching" in source, (
+        "setup_chui.sh does not quote the pip message that a yanked range produces"
+    )
+    assert "Disk quota exceeded" in source, (
+        "setup_chui.sh stopped describing the quota failure it is most likely to hit"
     )
