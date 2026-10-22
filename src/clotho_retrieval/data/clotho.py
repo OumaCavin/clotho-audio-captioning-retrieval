@@ -103,7 +103,7 @@ class ClothoSplit:
     def file_names(self) -> list[str]:
         return [item.file_name for item in self.items]
 
-    def subset(self, file_names: list[str]) -> "ClothoSplit":
+    def subset(self, file_names: list[str]) -> ClothoSplit:
         """Return a new split restricted to ``file_names``."""
         items = [self._by_name[name] for name in file_names if name in self._by_name]
         return ClothoSplit(name=self.name, items=items, audio_dir=self.audio_dir)
@@ -209,8 +209,10 @@ def load_split(
             if column not in meta.columns:
                 continue
             # Parse durations through the shared helper so the empty-cell
-            # convention is applied uniformly across splits.
-            for file_name, raw in zip(meta["file_name"], meta[column]):
+            # convention is applied uniformly across splits. Both series come
+            # from the same table, so they are the same length; strict=True
+            # says so out loud rather than truncating if that ever changes.
+            for file_name, raw in zip(meta["file_name"], meta[column], strict=True):
                 if column == "start_end_samples":
                     target[file_name] = parse_start_end_samples(raw)
                 else:
