@@ -393,6 +393,11 @@ def test_the_setup_script_redirects_every_cache_into_scratch() -> None:
     Left in the default location they land in the home directory, which is
     exactly what the cluster asks to keep free. The environment file is
     what the batch job sources, so the redirections have to be there.
+
+    The pip and the conda caches are in the list as well, and they are the
+    two that actually fill the home directory during an install: the CUDA
+    stack is about three gigabytes of wheels, and both tools keep a copy
+    of what they download.
     """
     text = SETUP.read_text(encoding="utf-8")
     for variable in (
@@ -402,6 +407,8 @@ def test_the_setup_script_redirects_every_cache_into_scratch() -> None:
         "MPLCONFIGDIR",
         "AAC_METRICS_CACHE_PATH",
         "NLTK_DATA",
+        "PIP_CACHE_DIR",
+        "CONDA_PKGS_DIRS",
         "TMPDIR",
     ):
         assert f"export {variable}=" in text, f"{variable} is not redirected"
@@ -409,6 +416,114 @@ def test_the_setup_script_redirects_every_cache_into_scratch() -> None:
             line for line in text.splitlines() if f"export {variable}=" in line
         )
         assert "${SCRATCH_ROOT}" in line, f"{variable} does not point into scratch"
+
+
+def test_the_caches_are_redirected_before_the_first_download() -> None:
+    """The ordering is the fix, not the redirections themselves.
+
+    pip writes the wheels it downloads into its cache, and the cache is at
+    home unless ``XDG_CACHE_HOME`` says otherwise. The home directory of a
+    CHUI account has a quota of a few hundred megabytes and the CUDA stack
+    is three gigabytes, so an install whose redirections come *after* the
+    download dies part way through the last CUDA wheel with ``Errno 122
+    Disk quota exceeded``, leaving the wheels it already fetched at home
+    taking up the space that was left.
+
+    The redirections therefore have to appear in the file before the first
+    pip call, not merely somewhere in it. The exports in the here-document
+    that writes ``chui_env.sh`` do not count: they are written to a file
+    for the batch job to source, and the setup script never runs them.
+    """
+    lines = SETUP.read_text(encoding="utf-8").splitlines()
+
+    installs = [
+        index
+        for index, line in enumerate(lines)
+        if line.startswith("pip_install ")
+    ]
+    assert installs, "the setup script installs nothing"
+
+    before = lines[: min(installs)]
+    for variable in ("XDG_CACHE_HOME", "PIP_CACHE_DIR", "CONDA_PKGS_DIRS"):
+        assert any(
+            line.startswith(f"export {variable}=") for line in before
+        ), f"{variable} is redirected after the first pip call, so the wheels go home"
+
+
+def test_no_pip_call_keeps_a_second_copy_of_the_wheels() -> None:
+    """The CUDA stack is about three gigabytes, and a cached copy of it is
+    three gigabytes of scratch that buys nothing.
+
+    The environment holds the packages once they are unpacked, so pip is
+    told not to keep the wheels as well. The cost is that a repeated
+    install downloads them again.
+    """
+    lines = SETUP.read_text(encoding="utf-8").splitlines()
+
+    args_line = next(line for line in lines if line.startswith("PIP_ARGS="))
+    assert "--no-cache-dir" in args_line, "the shared pip arguments keep the cache"
+
+    for line in lines:
+        if not line.startswith("pip_install "):
+            continue
+        if "${PIP_ARGS[@]}" in line:
+            continue
+        assert "--no-cache-dir" in line, f"a pip call keeps the cache: {line}"
+
+
+def test_the_setup_script_clears_a_stale_cache_from_the_home_directory() -> None:
+    """A failed install leaves the wheels it fetched at home.
+
+    The next attempt then has less room than the first one, so it fails
+    sooner. The cache is worth nothing, because the scratch filesystem
+    holds the real one, and it can always be rebuilt.
+    """
+    text = SETUP.read_text(encoding="utf-8")
+    assert "clean_home_caches" in text, "the home cache is never cleaned"
+    for cache in ('"${HOME}/.cache/pip"', '"${HOME}/.conda/pkgs"'):
+        assert cache in text, f"the stale cache {cache} is not removed"
+
+
+def test_the_setup_script_reports_the_free_space_of_each_filesystem() -> None:
+    """A quota failure is only diagnosable if the numbers were printed first.
+
+    The script reports the free space of the home filesystem and of scratch
+    before the install and again after it, so the log says which one ran
+    out instead of leaving it to be guessed at.
+    """
+    text = SETUP.read_text(encoding="utf-8")
+    assert "report_space" in text
+    assert text.count("report_space ") >= 2, "the space is only reported once"
+    assert "df -h" in text
+
+
+def test_the_setup_script_and_the_environment_file_agree_on_the_caches() -> None:
+    """The batch job sources ``chui_env.sh``; the setup script exports the
+    same paths.
+
+    If the two disagree, the install puts a cache on scratch and the job
+    that follows the install puts it back at home.
+    """
+    text = SETUP.read_text(encoding="utf-8")
+    env_block = text.split('cat > "${ENV_FILE}" <<EOF', 1)[1].split("\nEOF", 1)[0]
+
+    for variable in (
+        "XDG_CACHE_HOME",
+        "PIP_CACHE_DIR",
+        "CONDA_PKGS_DIRS",
+        "TMPDIR",
+        "HF_HOME",
+        "TORCH_HOME",
+    ):
+        setup_line = next(
+            line for line in text.splitlines() if line.startswith(f"export {variable}=")
+        )
+        match = re.search(r"\$\{SCRATCH_ROOT\}(/[^\"}$]*)", setup_line)
+        assert match, f"{variable} does not point into scratch"
+        suffix = match.group(1)
+        assert f'export {variable}="${{SCRATCH_ROOT}}{suffix}"' in env_block, (
+            f"the environment file puts {variable} somewhere else than the setup script"
+        )
 
 
 def test_the_setup_script_does_not_install_the_metrics_extra_normally() -> None:
@@ -474,3 +589,104 @@ def test_the_scripts_leave_no_credential_in_the_source(script: Path) -> None:
     text = script.read_text(encoding="utf-8")
     assert not re.search(r"gh[pousr]_[A-Za-z0-9]{16,}", text)
     assert "GITHUB_TOKEN=" not in text
+
+
+# ---------------------------------------------------------------------------
+# The partition and the wall clock
+# ---------------------------------------------------------------------------
+
+# The wall clock each CHUI partition allows, in days, as reported by sinfo.
+PARTITION_DAYS = {
+    "test": 1 / 24,
+    "debug": 0.5 / 24,
+    "gpu1": 1.0,
+    "normal": 1.0,
+    "gpulong": 4.0,
+    "cpulong": 8.0,
+}
+
+
+def _wall_clock_days(value: str) -> float:
+    """The length of a Slurm wall clock, in days.
+
+    Slurm writes it as ``D-HH:MM:SS`` when the length is a day or more and
+    as ``HH:MM:SS`` when it is not.
+    """
+    if "-" in value:
+        days, _, clock = value.partition("-")
+        return float(days) + _wall_clock_days(clock)
+    parts = [float(part) for part in value.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0.0)
+    return (parts[0] * 3600 + parts[1] * 60 + parts[2]) / 86400
+
+
+def test_the_batch_script_asks_for_a_partition_that_allows_the_wall_clock() -> None:
+    """A job that asks for more time than its partition allows is not admitted.
+
+    The fine-tune is the long stage, so the request is two days. ``gpu1``
+    allows one and ``gpulong`` allows four, and the pipeline has to be on
+    the second one. Asking ``gpu1`` for two days is either refused or
+    admitted with a clamped limit, and a job that is killed at the limit
+    leaves an incomplete run behind.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+
+    partition = re.search(r"^#SBATCH --partition=(\S+)", text, re.MULTILINE)
+    assert partition, "the batch script does not request a partition"
+    time_limit = re.search(r"^#SBATCH --time=(\S+)", text, re.MULTILINE)
+    assert time_limit, "the batch script does not request a wall clock"
+
+    name = partition.group(1)
+    assert name in PARTITION_DAYS, f"the partition {name} is not a known one"
+    requested = _wall_clock_days(time_limit.group(1))
+    allowed = PARTITION_DAYS[name]
+    assert requested <= allowed, (
+        f"the job asks for {requested:.2f} days on {name}, which allows {allowed:.2f}"
+    )
+
+
+def test_the_batch_script_states_the_wall_clock_it_was_given() -> None:
+    """A clamped request has to be visible in the log.
+
+    The job prints the limit of its partition next to the limit it was
+    given, so an operator can see straight away that the two differ.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    assert "MaxTime" in text
+    assert "SLURM_JOB_TIME_LIMIT" in text
+
+
+def test_the_batch_script_checks_the_environment_before_it_starts() -> None:
+    """A half-finished install must fail in the first minute of the job.
+
+    Without the check the job starts, allocates a GPU, downloads the
+    dataset and the model weights, and only then discovers that torch is
+    not there. The check has to run before the first stage, not after it.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+
+    body = text.split("preflight() {", 1)
+    assert len(body) == 2, "the batch script has no preflight"
+    preflight_body = body[1].split("\n}", 1)[0]
+    assert "import torch" in preflight_body
+    assert "import transformers" in preflight_body
+
+    call = re.search(r"^preflight\s*$", text, re.MULTILINE)
+    assert call, "the preflight is never called"
+    loop = re.search(r"^for stage in", text, re.MULTILINE)
+    assert loop, "the stage loop was not found"
+    assert call.start() < loop.start(), "the preflight runs after the stages"
+
+
+def test_the_guide_documents_the_quota_failure() -> None:
+    """The failure that cost the first run is the one that has to be written down.
+
+    It reads like a broken mirror and is not one, so a reader who meets it
+    has to find the explanation and the recovery in the guide.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    assert "Disk quota exceeded" in guide
+    assert "PIP_CACHE_DIR" in guide
+    assert "CONDA_PKGS_DIRS" in guide
+    assert "gpulong" in guide
