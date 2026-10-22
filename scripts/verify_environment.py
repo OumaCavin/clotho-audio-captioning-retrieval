@@ -24,6 +24,15 @@ fails on any conflict that is not on the list above, and then it imports the
 metric stack and the project package and checks the exact names each of them
 uses at run time.
 
+The pair of numpy and pyarrow is a fourth thing, and it is not a conflict
+between declarations at all. pyarrow 26.0.0 refuses to import under numpy
+1.x, and the refusal is written into the compiled module rather than into
+the package metadata, so pip installs the pair without complaint, pip check
+reports nothing about it, and the failure appears only when something
+imports pyarrow. This script names the pair, so the reader is told which
+constraint has to move instead of being handed an ImportError from the
+middle of a metric run.
+
 That is the answer to the question of whether the awkward libraries can be
 left unpinned and left to pip. The ranges that matter are already verified
 here, and the ones that are deliberately broken are checked by name rather
@@ -48,6 +57,8 @@ from dataclasses import dataclass
 
 #: The distributions whose installed versions are worth reporting.
 REPORTED_DISTRIBUTIONS = (
+    "numpy",
+    "pyarrow",
     "aac-metrics",
     "msclap",
     "pythonwrench",
@@ -92,6 +103,16 @@ TRANSFORMERS_NAMES = ("AutoModel", "AutoTokenizer", "GPT2LMHeadModel")
 
 #: The name msclap exposes and aac-metrics imports.
 MSCLAP_NAMES = ("CLAP",)
+
+#: The first numpy release that pyarrow 26.0.0 accepts.
+NUMPY_2_LINE = (2, 0, 0)
+
+#: The first pyarrow release that refuses to import under numpy 1.x.
+#:
+#: The check lives in pyarrow/lib.pyx and is not in the package metadata, so
+#: neither pip nor pip check reports it. pyarrow 25.0.1 is the newest release
+#: that imports under numpy 1.x, and it is the newest one the install allows.
+PYARROW_NUMPY_2_FLOOR = (26, 0, 0)
 
 
 @dataclass(frozen=True)
@@ -246,6 +267,65 @@ def installed_versions(names: Iterable[str]) -> list[tuple[str, str]]:
     return found
 
 
+def version_tuple(text: str) -> tuple[int, ...]:
+    """The numeric leading components of a version string.
+
+    A version can carry a suffix, "2.0.0rc1" or "1.26.4.post1", and only the
+    numbers in front of it are compared here.
+    """
+    parts: list[int] = []
+    for piece in text.split("."):
+        if not piece.isdigit():
+            break
+        parts.append(int(piece))
+    return tuple(parts)
+
+
+def installed_version(name: str) -> tuple[int, ...] | None:
+    """The installed version of a distribution as numbers, or None if absent."""
+    try:
+        text = importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    return version_tuple(text)
+
+
+def version_text(parts: tuple[int, ...]) -> str:
+    """A version written the way it is written everywhere else, "1.26.4"."""
+    return ".".join(str(part) for part in parts)
+
+
+def check_numpy_pyarrow_pairing() -> tuple[list[str], str]:
+    """Whether numpy and pyarrow can be used together as they are installed.
+
+    pyarrow 26.0.0 refuses to import under numpy 1.x. The refusal is written
+    into the compiled module rather than into the package metadata, so pip
+    installs the pair without complaint, pip check reports nothing about it,
+    and the failure appears only when something imports pyarrow. Naming the
+    pair here turns a late ImportError into a message that says what has to
+    change.
+
+    The list of problems is empty when the pair is usable.
+    """
+    numpy_version = installed_version("numpy")
+    pyarrow_version = installed_version("pyarrow")
+    if numpy_version is None or pyarrow_version is None:
+        missing = "numpy" if numpy_version is None else "pyarrow"
+        return [], f"{missing} is not installed, so the pair was not checked"
+    if numpy_version < NUMPY_2_LINE and pyarrow_version >= PYARROW_NUMPY_2_FLOOR:
+        return (
+            [
+                f"pyarrow {version_text(pyarrow_version)} requires NumPy 2.0 or newer, "
+                f"and numpy {version_text(numpy_version)} is installed. pyarrow 26.0.0 "
+                "added this check in pyarrow/lib.pyx, so it is not in the package "
+                "metadata and pip check does not report it. The install has to cap "
+                "pyarrow below 26.0.0 while numpy stays on the 1.x line."
+            ],
+            "the installed pair cannot be used together",
+        )
+    return [], "the installed pair imports together"
+
+
 def _import(module_name: str) -> tuple[object | None, str | None]:
     """Import a module, returning it or a description of the failure.
 
@@ -354,6 +434,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     for name, version in installed_versions(REPORTED_DISTRIBUTIONS):
         print(f"   {name} {version}")
 
+    pairing, pairing_note = check_numpy_pyarrow_pairing()
+    print("-- numpy and pyarrow")
+    for problem in pairing:
+        print(f"   XX {problem}")
+    if not pairing:
+        print(f"   {pairing_note}")
+
     problems: list[str] = []
     if args.skip_imports:
         print("-- import checks skipped")
@@ -366,7 +453,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print("   every module and every name the metric stage uses is present")
 
-    failures += len(problems)
+    failures += len(pairing) + len(problems)
     if failures:
         print("")
         print(f"XX {failures} problem(s) found, see above")

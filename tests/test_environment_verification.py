@@ -249,6 +249,99 @@ def test_the_script_reports_the_versions_it_resolved(verifier) -> None:
         assert reported[name]
 
 
+# -- the numpy and pyarrow pair ---------------------------------------------
+
+
+def test_the_version_parser_ignores_a_suffix(verifier) -> None:
+    """A version is read as the numbers in front of it.
+
+    "2.0.0rc1" and "1.26.4.post1" are versions pip installs, and a parser
+    that refused them would report the pair as unchecked.
+    """
+    assert verifier.version_tuple("1.26.4") == (1, 26, 4)
+    assert verifier.version_tuple("2.0.0rc1") == (2, 0)
+    assert verifier.version_tuple("1.26.4.post1") == (1, 26, 4)
+
+
+def test_a_version_is_written_the_way_a_reader_expects(verifier) -> None:
+    """A version in the report is dotted, not a tuple.
+
+    The message has to be readable on its own: "pyarrow 26.0.0 requires NumPy
+    2.0 or newer" says what to do, and "pyarrow (26, 0, 0)" does not.
+    """
+    assert verifier.version_text((1, 26, 4)) == "1.26.4"
+    assert verifier.version_text((26, 0, 0)) == "26.0.0"
+
+
+def test_a_pyarrow_that_refuses_numpy_1_is_named(verifier, monkeypatch) -> None:
+    """The pair that cannot be imported together is reported as such.
+
+    The failure this catches announces itself in the wrong place. pyarrow
+    26.0.0 raises "pyarrow requires NumPy 2.0 or newer" from inside an
+    import, long after the install that caused it, and the message names
+    neither the constraint that has to move nor the version that has to.
+    """
+    versions = {"numpy": (1, 26, 4), "pyarrow": (26, 0, 0)}
+    monkeypatch.setattr(verifier, "installed_version", lambda name: versions[name])
+    problems, note = verifier.check_numpy_pyarrow_pairing()
+    assert len(problems) == 1
+    assert "26.0.0" in problems[0]
+    assert "1.26.4" in problems[0]
+    assert "cannot be used together" in note
+
+
+def test_a_pair_that_imports_together_is_not_reported(verifier, monkeypatch) -> None:
+    """The pair the install resolves to is accepted.
+
+    This is the pair the constraints file asks for: numpy on the 1.x line
+    and pyarrow below the release that refuses it.
+    """
+    versions = {"numpy": (1, 26, 4), "pyarrow": (25, 0, 1)}
+    monkeypatch.setattr(verifier, "installed_version", lambda name: versions[name])
+    problems, note = verifier.check_numpy_pyarrow_pairing()
+    assert problems == []
+    assert "imports together" in note
+
+
+def test_numpy_2_with_the_newest_pyarrow_is_not_reported(verifier, monkeypatch) -> None:
+    """numpy 2 with pyarrow 26 is a pair that works.
+
+    The check is about the combination, not about either version on its own.
+    """
+    versions = {"numpy": (2, 4, 6), "pyarrow": (26, 0, 0)}
+    monkeypatch.setattr(verifier, "installed_version", lambda name: versions[name])
+    problems, _ = verifier.check_numpy_pyarrow_pairing()
+    assert problems == []
+
+
+def test_a_pair_that_is_not_fully_installed_is_not_reported(verifier, monkeypatch) -> None:
+    """A package that is not installed is not reported as a bad pair.
+
+    The import check is what reports a package that is missing, and a
+    version check that invented a second complaint about it would send the
+    reader to the wrong place.
+    """
+    monkeypatch.setattr(
+        verifier,
+        "installed_version",
+        lambda name: None if name == "pyarrow" else (1, 26, 4),
+    )
+    problems, note = verifier.check_numpy_pyarrow_pairing()
+    assert problems == []
+    assert "not checked" in note
+
+
+def test_the_script_reports_the_numpy_and_pyarrow_versions(verifier) -> None:
+    """The pair that has to agree is in the list of reported versions.
+
+    A reader who is told the pair is wrong needs to see both numbers, and
+    the report is where they are printed.
+    """
+    reported = dict(verifier.installed_versions(verifier.REPORTED_DISTRIBUTIONS))
+    assert "numpy" in reported
+    assert "pyarrow" in reported
+
+
 # -- the setup script ------------------------------------------------------
 
 
@@ -302,3 +395,29 @@ def test_the_verifier_the_setup_script_names_exists() -> None:
     source = SETUP_SCRIPT.read_text(encoding="utf-8")
     assert "scripts/verify_environment.py" in source
     assert (SCRIPTS / "verify_environment.py").is_file()
+
+
+def test_the_setup_script_caps_pyarrow_below_the_release_that_refuses_numpy_1() -> None:
+    """pyarrow is capped in the constraints the install writes.
+
+    pyarrow 26.0.0 cannot be imported under numpy 1.x, and the requirement
+    is not in its metadata, so nothing but an explicit cap stops it from
+    being installed.
+    """
+    source = SETUP_SCRIPT.read_text(encoding="utf-8")
+    assert "pyarrow>=21.0.0,<26.0.0" in source, (
+        "setup_chui.sh does not cap pyarrow below 26.0.0, and pyarrow 26 refuses "
+        "to import under the numpy this project pins"
+    )
+
+
+def test_the_setup_script_keeps_numpy_on_the_1_line() -> None:
+    """numpy stays on the 1.x line.
+
+    Every package in the stack declares support for it, msclap declares
+    numpy<2.0.0 outright, and the whole scientific stack the scores come
+    from was measured on it. Moving to numpy 2 would be a far larger change
+    than the one pyarrow needs.
+    """
+    source = SETUP_SCRIPT.read_text(encoding="utf-8")
+    assert "numpy>=1.26.4,<2.0.0" in source, "setup_chui.sh no longer keeps numpy on the 1.x line"

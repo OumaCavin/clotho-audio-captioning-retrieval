@@ -414,12 +414,22 @@ print_header "Installing the dependency stack"
 # A constraints file keeps every later pip call from replacing the CUDA
 # build of torch with the default PyPI one, and keeps numpy on the 1.x line
 # that the older audio stack expects.
+#
+# The pyarrow ceiling belongs here for the same reason, and it is not
+# obvious. pyarrow 26.0.0 refuses to import under numpy 1.x: the check sits
+# in pyarrow/lib.pyx and raises "pyarrow requires NumPy 2.0 or newer". It is
+# not in the package metadata, so pip installs the pair without a word, pip
+# check reports nothing about it, and the failure only appears later, when
+# something imports pyarrow. pyarrow 25.0.1 is the newest release that
+# imports under numpy 1.x, and it satisfies the pyarrow>=24.0.0 that
+# datasets 5.1.0 asks for.
 CONSTRAINTS="${SCRATCH_ROOT}/constraints.txt"
 cat > "${CONSTRAINTS}" <<EOF
 # Written by setup_chui.sh. Every pip call in this project uses this file.
 torch>=${TORCH_VERSION},<${TORCH_VERSION%.*}.99
 torchaudio>=${TORCHAUDIO_VERSION},<${TORCHAUDIO_VERSION%.*}.99
 numpy>=1.26.4,<2.0.0
+pyarrow>=21.0.0,<26.0.0
 pandas>=2.2.3,<3.0.0
 transformers>=5.5.2
 peft>=0.19.0
@@ -448,6 +458,16 @@ print_step "Installing the project, the modelling stack and the tooling"
 # downgrade transformers and break the model. The metric packages are put in
 # by hand in the next step, with their real dependencies.
 pip_install install "${PIP_ARGS[@]}" -e ".[gpu,retrieval,dev]"
+
+print_step "Capping pyarrow below the release that refuses numpy 1"
+# pyarrow 26.0.0 cannot be imported under numpy 1.x, and nothing about the
+# install says so. The requirement is compiled into the module rather than
+# written in the metadata, so pip check stays quiet and the failure turns
+# up later, inside the metric stage, as an ImportError that names neither
+# pyarrow nor numpy. The constraints file caps it, and this call makes sure
+# the cap is applied even when the environment is reused and a newer
+# pyarrow is already installed in it.
+pip_install install "${PIP_ARGS[@]}" "pyarrow>=21.0.0,<26.0.0"
 
 print_step "Installing the reference metric suite"
 # bert-score and nltk are the parts of the metrics extra that resolve cleanly.
