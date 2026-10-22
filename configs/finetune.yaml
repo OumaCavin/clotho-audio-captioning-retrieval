@@ -20,7 +20,9 @@ model:
   dtype: bfloat16
   device: cuda
   # Point this at the adapter directory produced by the training run.
-  adapter_path: runs/gemma4-e2b-lora/adapter
+  # The trainer writes the adapter files into train.output_dir itself, so this
+  # is the run directory and not a subdirectory of it.
+  adapter_path: runs/gemma4-e2b-lora
 
 caption:
   prompt_id: finetune
