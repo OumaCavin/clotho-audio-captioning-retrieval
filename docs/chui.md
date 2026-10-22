@@ -1,0 +1,255 @@
+# Running on the KENET CHUI cluster
+
+CHUI is the Slurm cluster at `https://hpc.kenet.or.ke`, reached as
+`controller-icolo.kenet.or.ke`. This page is the operating manual for running
+this project there. `setup_chui.sh` builds the environment and
+`run_pipeline_chui.sh` runs the pipeline.
+
+## The cluster in one paragraph
+
+Each node has 96 cores, 355 GB of RAM and two NVIDIA L40S cards with 48 GB
+each. The partitions are `normal`, `gpu1`, `gpulong` and `gpupmi`. The
+cluster asks that **nothing large is stored in the home directory**: the home
+directory holds the git checkout, and the scratch filesystem holds the
+dataset, the model weights, the conda environment, the logs and the results.
+`setup_chui.sh` enforces that by putting symlinks in the checkout and
+pointing every cache into scratch.
+
+The login node has no GPU driver. Anything that needs a GPU has to go
+through `srun` or a batch job, and that includes checking the install.
+
+## Quick start
+
+```bash
+# on the login node
+git clone https://github.com/OumaCavin/clotho-audio-captioning-retrieval.git
+cd clotho-audio-captioning-retrieval
+chmod +x setup_chui.sh run_pipeline_chui.sh
+./setup_chui.sh
+
+# submit the pipeline
+sbatch run_pipeline_chui.sh
+
+# watch it
+squeue -u $USER
+tail -f ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.out
+```
+
+`setup_chui.sh` takes a few minutes. It creates the conda environment, which
+is the slow part, and the batch job then downloads the 7 GiB dataset and runs
+the eight stages.
+
+## What the setup script does
+
+| Step | What it does |
+|---|---|
+| 1 | Checks that Slurm is present and lists the partitions |
+| 2 | Creates the scratch directory tree |
+| 3 | Finds the repository and links `data`, `results`, `runs`, `figures` and `logs` into scratch |
+| 4 | Creates the `clotho_retrieval` conda environment under scratch with Python 3.12 |
+| 5 | Installs the dependency stack and checks it |
+| 6 | Writes `chui_env.sh`, which redirects every cache into scratch |
+| 7 | Verifies the install on a compute node through `srun` |
+| 8 | Downloads the Clotho metadata and checks that it parses |
+| 9 | Runs the test suite and the linter, then prints the usage banner |
+
+Useful flags:
+
+```bash
+./setup_chui.sh --recreate       # rebuild the conda environment from scratch
+./setup_chui.sh --with-data      # also download the full 7 GiB dataset
+./setup_chui.sh --skip-gpu-check # skip the compute-node verification
+./setup_chui.sh --no-tests       # skip the test suite
+```
+
+Every path is overridable, so the script is not tied to one account layout:
+
+```bash
+SCRATCH_ROOT=/scratch/lustre/users/$USER/clotho \
+CONDA_ENV_NAME=my_env \
+VERIFY_PARTITION=gpulong \
+./setup_chui.sh
+```
+
+## The layout on disk
+
+```
+~/clotho-audio-captioning-retrieval/     the checkout, a few hundred kB
+  data ->   ~/scratch/clotho_retrieval/data
+  results -> ~/scratch/clotho_retrieval/results
+  runs ->    ~/scratch/clotho_retrieval/runs
+  figures -> ~/scratch/clotho_retrieval/figures
+  logs ->    ~/scratch/clotho_retrieval/logs
+
+~/scratch/clotho_retrieval/
+  conda_local/envs/clotho_retrieval/    the conda environment
+  data/clotho/                          Clotho v2.1, about 7 GiB
+  results/zeroshot/                     the zero-shot captions and metrics
+  results/finetuned/                    the fine-tuned captions and metrics
+  results/retrieval_summary.json        the numbers the report quotes
+  runs/gemma4-e2b-lora/                 the LoRA adapter and the training outcome
+  figures/                              the report figures
+  logs/                                 the Slurm logs
+  cache/                                Hugging Face, torch, matplotlib, CoreNLP
+  tmp/                                  TMPDIR
+  chui_env.sh                           the environment file
+```
+
+The configs use relative paths on purpose, so the same checkout runs on
+Colab, on a laptop and on the cluster. The symlinks are what move those
+relative paths onto scratch. Every one of them is already listed in
+`.gitignore`, so the working tree stays clean.
+
+## The dependency conflict, and why the install is not one pip command
+
+`pip install -e ".[gpu,retrieval,metrics,dev]"` does not work here, and it
+fails in a way that is worth understanding rather than working around
+blindly.
+
+`aac-metrics` is the reference implementation of the Clotho captioning
+metrics, and it depends on `msclap`. `msclap` declares
+`transformers<5.0.0,>=4.34.0`. This project needs `transformers>=5.5.2`,
+because that is the release that added Gemma 4 support and fixed the
+`use_cache=False` KV-cache corruption bug. The two requirements are
+incompatible, and a plain install silently resolves the conflict in favour of
+the older pin, which produces an environment where the model cannot be
+loaded at all.
+
+`setup_chui.sh` therefore installs `aac-metrics` and `msclap` with
+`--no-deps` and then installs their genuine runtime requirements by hand.
+The restriction is only a metadata pin: `msclap` itself uses just
+`AutoModel`, `AutoTokenizer` and `GPT2LMHeadModel` from transformers, and
+all three are still there in transformers 5.
+
+A constraints file, written to `~/scratch/clotho_retrieval/constraints.txt`,
+keeps every pip call from replacing the CUDA build of torch with the default
+PyPI one, and keeps numpy on the 1.x line that the older audio stack expects.
+
+`pip check` reports one conflict afterwards, the `msclap` pin. That one is
+deliberate, and the setup script says so rather than hiding it.
+
+## The stages
+
+`run_pipeline_chui.sh` runs these in order. Each one is skipped when its
+output is already on disk, so the job can be resubmitted after a wall-clock
+kill and it will carry on from where it stopped.
+
+| Stage | Command | Output |
+|---|---|---|
+| `dataset` | `scripts/download_clotho.py` | `data/clotho/` |
+| `caption_zero` | `scripts/run_captioning.py --config configs/zeroshot.yaml --condition zero_shot` | `results/zeroshot/captions_zero_shot_evaluation.json` |
+| `finetune` | `scripts/run_finetune.py --config configs/finetune.yaml` | `runs/gemma4-e2b-lora/` |
+| `caption_ft` | `scripts/run_captioning.py --config configs/finetune.yaml --condition fine_tuned` | `results/finetuned/captions_fine_tuned_evaluation.json` |
+| `score` | `clotho-retrieval score` | `results/caption_metrics_*.json` |
+| `retrieve` | `scripts/run_retrieval_eval.py` | `results/retrieval_summary.json` |
+| `failures` | `scripts/run_failure_analysis.py` | `results/failures_*.json` |
+| `figures` | `scripts/make_figures.py` | `figures/*.png` |
+
+The two captioning stages write into different directories, one per config,
+so the caption files are passed explicitly to the later stages rather than
+being guessed from the config. The retrieval stage puts **both** conditions
+into one process on purpose: the zero-shot versus fine-tuned contrast is a
+paired bootstrap over clips, and a paired test needs both caption sets in the
+same run.
+
+### Running a subset
+
+```bash
+STAGES="caption_zero score" sbatch run_pipeline_chui.sh
+```
+
+### A short rehearsal
+
+```bash
+LIMIT=50 sbatch run_pipeline_chui.sh
+```
+
+This captions and trains on 50 clips. It exercises every code path in a few
+minutes and is the right way to check that the environment works before
+committing a 48-hour job. The retrieval numbers from a limited run are not
+meaningful, because the gallery is the full split.
+
+### Resubmitting after a timeout
+
+```bash
+AUTO_RESUBMIT=1 sbatch run_pipeline_chui.sh
+```
+
+The job resubmits itself while the run is incomplete, up to `MAX_RESUBMITS`
+times, and every completed stage is skipped on the next attempt.
+
+## Resources
+
+The default request is one L40S, 16 CPUs and 64 GB of memory for 48 hours.
+
+One GPU is enough. The node has two L40S cards, but a second one does not
+help: the fine-tuning stage is single-device, and the captioning stage is
+bounded by the model, not by the data loader. A second card is useful for
+running a second job on the same node.
+
+The memory request is for the host, not for the card. `jobmem` reports what a
+running job actually needed, which is the number to trust when the request
+is too small.
+
+The wall clock is the real constraint. The fine-tuning stage is the long one:
+three epochs over the 3,839 development clips, each with five reference
+captions.
+
+```bash
+sbatch --time=4-00:00:00 run_pipeline_chui.sh
+```
+
+## SPICE and Java
+
+SPICE shells out to the Stanford Scene Graph parser and needs a Java 8 to 13
+runtime. The metric is skipped and recorded as skipped when there is no JVM,
+which is the right behaviour: a missing SPICE score is visible in the
+results file, whereas a silently substituted SPIDEr-FL score is a different
+quantity on a different scale.
+
+To enable it, load a Java module and point `AAC_METRICS_JAVA_PATH` at the
+executable:
+
+```bash
+module load applications/eng/java/...
+which java
+export AAC_METRICS_JAVA_PATH=$(which java)
+```
+
+The CoreNLP jar is downloaded into `AAC_METRICS_CACHE_PATH`, which
+`chui_env.sh` points at scratch, so a few hundred megabytes stay off the
+home filesystem.
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| `sbatch` fails with "Unable to open file .../logs/pipeline_1.out" | the log directory does not exist yet | run `./setup_chui.sh`, or `mkdir -p ~/scratch/clotho_retrieval/logs` |
+| `CUDA available: False` in the job log | the job landed on a node without a GPU | check the partition, `gpulong` and `gpu1` are the GPU ones |
+| `nvidia-smi: command not found` | the login node has no driver | use `srun` or a batch job |
+| `No module named torch` in the job | the environment was not activated | check that `CONDA_ENV_PATH` points at the scratch environment |
+| `FileNotFoundError: No LoRA adapter` | the fine-tune stage has not finished | check `runs/gemma4-e2b-lora/adapter_config.json` |
+| `transformers` below 5.5.2 in the job | the environment was built by hand | re-run `./setup_chui.sh --recreate` |
+| The job dies with "Device or resource busy" | the shared-memory allocator on a shared node | `chui_env.sh` sets `TORCH_LOADER_SHM_DISABLE=1`; make sure it is sourced |
+| The download stalls at 0 bytes | the transfer was interrupted | Zenodo honours range requests, so re-running resumes rather than restarting |
+| Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
+
+## Working by hand
+
+```bash
+source ~/scratch/clotho_retrieval/chui_env.sh
+conda activate ~/scratch/clotho_retrieval/conda_local/envs/clotho_retrieval
+cd ~/clotho-audio-captioning-retrieval
+
+# an interactive GPU session
+srun --partition=gpu1 --gres=gpu:1 --cpus-per-task=16 --mem=64G \
+     --time=02:00:00 --pty bash -i
+
+# inside it
+python scripts/run_captioning.py --config configs/zeroshot.yaml --condition zero_shot --limit 20
+python -m clotho_retrieval.cli check
+```
+
+`clotho_retrieval.cli check` prints the environment fingerprint, the installed
+modelling versions and which Clotho files are present. It needs no GPU and
+no dataset, so it is the fastest way to confirm an environment is sane.

@@ -1,0 +1,342 @@
+#!/usr/bin/env bash
+#
+# Run the whole Clotho retrieval pipeline on the KENET CHUI cluster.
+#
+# The stages run in order, and every stage is skipped when its output is
+# already there. That makes the script safe to resubmit: a job that hit the
+# wall clock can be started again and it will pick up where it stopped.
+#
+# Stages:
+#   dataset        download Clotho v2.1 if the audio is not there yet
+#   caption_zero   caption the evaluation split with the base model
+#   finetune       LoRA fine-tune Gemma 4 E2B
+#   caption_ft     caption the evaluation split with the adapter attached
+#   score          captioning metrics for both conditions
+#   retrieve       retrieval evaluation and the paired comparison
+#   failures       failure analysis for both conditions
+#   figures        render the report figures
+#
+# Usage:
+#   sbatch run_pipeline_chui.sh
+#   STAGES="caption_zero score" sbatch run_pipeline_chui.sh
+#   LIMIT=50 sbatch run_pipeline_chui.sh
+#
+# Environment variables:
+#   STAGES         space separated list of stages to run (default: all)
+#   LIMIT          caption and train on this many clips only (smoke test)
+#   FORCE          set to 1 to redo stages whose output already exists
+#   AUTO_RESUBMIT  set to 1 to resubmit the job if the run is incomplete
+#   MAX_RESUBMITS  how many times to resubmit (default 3)
+#
+#SBATCH --job-name=clotho-pipeline
+#SBATCH --partition=gpu1
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=16
+#SBATCH --mem=64G
+#SBATCH --time=2-00:00:00
+#SBATCH --output=/home/couma/scratch/clotho_retrieval/logs/pipeline_%j.out
+#SBATCH --error=/home/couma/scratch/clotho_retrieval/logs/pipeline_%j.err
+#SBATCH --open-mode=append
+#SBATCH --mail-type=END,FAIL,TIME_LIMIT
+#SBATCH --mail-user=cavin.otieno@students.uonbi.ac.ke
+
+set -uo pipefail
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+SCRATCH_ROOT="${SCRATCH_ROOT:-${HOME}/scratch/clotho_retrieval}"
+CONDA_ENV_PATH="${CONDA_ENV_PATH:-${SCRATCH_ROOT}/conda_local/envs/clotho_retrieval}"
+ENV_FILE="${ENV_FILE:-${SCRATCH_ROOT}/chui_env.sh}"
+
+ALL_STAGES="dataset caption_zero finetune caption_ft score retrieve failures figures"
+STAGES="${STAGES:-${ALL_STAGES}}"
+LIMIT="${LIMIT:-}"
+FORCE="${FORCE:-0}"
+AUTO_RESUBMIT="${AUTO_RESUBMIT:-0}"
+MAX_RESUBMITS="${MAX_RESUBMITS:-3}"
+
+if [ -f "${ENV_FILE}" ]; then
+  # shellcheck disable=SC1090
+  . "${ENV_FILE}"
+fi
+export SCRATCH_ROOT
+export PYTHONPATH="${SCRIPT_PATH%/run_pipeline_chui.sh}/src${PYTHONPATH:+:${PYTHONPATH}}"
+
+REPO_DIR="${CLOTHO_REPO_DIR:-${SCRIPT_PATH%/run_pipeline_chui.sh}}"
+cd "${REPO_DIR}" || exit 1
+
+# Artefact paths. These match what the configs and the scripts write.
+CAPTIONS_ZERO="results/zeroshot/captions_zero_shot_evaluation.json"
+CAPTIONS_FT="results/finetuned/captions_fine_tuned_evaluation.json"
+ADAPTER_MARKER="runs/gemma4-e2b-lora/adapter_config.json"
+SUMMARY="results/retrieval_summary.json"
+FAILURES_ZERO="results/failures_gemma4_e2b_zero_shot_dense.json"
+FAILURES_FT="results/failures_gemma4_e2b_fine_tuned_dense.json"
+FIGURES_DIR="figures"
+
+FAILED_STAGES=""
+COMPLETED_STAGES=""
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+log()  { printf '%s [pipeline] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*"; }
+fail() { printf '%s [pipeline] ERROR: %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
+
+stage_requested() {
+  case " ${STAGES} " in
+    *" $1 "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# A stage is skipped when its output exists, unless FORCE is set.
+should_skip() {
+  local artefact="$1"
+  if [ "${FORCE}" = "1" ]; then
+    return 1
+  fi
+  [ -e "${artefact}" ]
+}
+
+mark_done() { COMPLETED_STAGES="${COMPLETED_STAGES} $1"; }
+mark_failed() { FAILED_STAGES="${FAILED_STAGES} $1"; }
+
+# --------------------------------------------------------------------------
+# Environment
+# --------------------------------------------------------------------------
+
+log "job ${SLURM_JOB_ID:-none} on node ${SLURM_NODELIST:-none}, partition ${SLURM_JOB_PARTITION:-none}"
+log "stages requested: ${STAGES}"
+log "repository: ${REPO_DIR}"
+log "scratch root: ${SCRATCH_ROOT}"
+
+if [ -f "${ENV_FILE}" ]; then
+  log "sourced ${ENV_FILE}"
+else
+  log "WARNING: ${ENV_FILE} not found, run ./setup_chui.sh first"
+fi
+
+if [ -f "${CONDA_ACTIVATE_PATH:-}" ]; then
+  # shellcheck disable=SC1090
+  . "${CONDA_ACTIVATE_PATH}"
+fi
+if [ -d "${CONDA_ENV_PATH}" ]; then
+  conda activate "${CONDA_ENV_PATH}" || fail "could not activate ${CONDA_ENV_PATH}"
+else
+  fail "no conda environment at ${CONDA_ENV_PATH}; run ./setup_chui.sh first"
+  exit 1
+fi
+
+log "python: $(python --version 2>&1)"
+
+if command -v nvidia-smi >/dev/null 2>&1; then
+  log "GPU: $(nvidia-smi --query-gpu=name,memory.total --format=csv,noheader | tr '\n' ' ')"
+else
+  log "WARNING: nvidia-smi is not available on this node"
+fi
+
+mkdir -p "${SCRATCH_ROOT}/logs" "${TMPDIR:-${SCRATCH_ROOT}/tmp}"
+
+# --------------------------------------------------------------------------
+# Stage functions
+# --------------------------------------------------------------------------
+
+stage_dataset() {
+  log "dataset: checking for the Clotho audio"
+  if [ -d "data/clotho/evaluation" ] && [ -d "data/clotho/development" ]; then
+    local n
+    n="$(find data/clotho -name '*.wav' 2>/dev/null | wc -l)"
+    if [ "${n}" -gt 100 ]; then
+      log "dataset: ${n} wav files already present, skipping"
+      return 0
+    fi
+  fi
+  log "dataset: downloading Clotho v2.1, about 7 GiB"
+  python scripts/download_clotho.py --root data/clotho
+}
+
+stage_caption_zero() {
+  if should_skip "${CAPTIONS_ZERO}"; then
+    log "caption_zero: ${CAPTIONS_ZERO} exists, skipping"
+    return 0
+  fi
+  log "caption_zero: captioning the evaluation split with the base model"
+  if [ -n "${LIMIT}" ]; then
+    python scripts/run_captioning.py --config configs/zeroshot.yaml --condition zero_shot --limit "${LIMIT}"
+  else
+    python scripts/run_captioning.py --config configs/zeroshot.yaml --condition zero_shot
+  fi
+}
+
+stage_finetune() {
+  if should_skip "${ADAPTER_MARKER}"; then
+    log "finetune: ${ADAPTER_MARKER} exists, skipping"
+    return 0
+  fi
+  log "finetune: LoRA fine-tuning Gemma 4 E2B"
+  if [ -n "${LIMIT}" ]; then
+    python scripts/run_finetune.py --config configs/finetune.yaml --limit "${LIMIT}"
+  else
+    python scripts/run_finetune.py --config configs/finetune.yaml
+  fi
+}
+
+stage_caption_ft() {
+  if should_skip "${CAPTIONS_FT}"; then
+    log "caption_ft: ${CAPTIONS_FT} exists, skipping"
+    return 0
+  fi
+  if [ ! -e "${ADAPTER_MARKER}" ]; then
+    fail "caption_ft: no adapter at ${ADAPTER_MARKER}, the fine-tune stage did not finish"
+    return 1
+  fi
+  log "caption_ft: captioning the evaluation split with the adapter attached"
+  if [ -n "${LIMIT}" ]; then
+    python scripts/run_captioning.py --config configs/finetune.yaml --condition fine_tuned --limit "${LIMIT}"
+  else
+    python scripts/run_captioning.py --config configs/finetune.yaml --condition fine_tuned
+  fi
+}
+
+stage_score() {
+  log "score: captioning metrics for both conditions"
+  # The caption file is passed explicitly because the two conditions live in
+  # different output directories, one per config.
+  if [ -e "${CAPTIONS_ZERO}" ]; then
+    python -m clotho_retrieval.cli --config configs/default.yaml score \
+      --condition zero_shot --captions "${CAPTIONS_ZERO}" || fail "score: zero_shot failed"
+  fi
+  if [ -e "${CAPTIONS_FT}" ]; then
+    python -m clotho_retrieval.cli --config configs/default.yaml score \
+      --condition fine_tuned --captions "${CAPTIONS_FT}" || fail "score: fine_tuned failed"
+  fi
+  return 0
+}
+
+stage_retrieve() {
+  if should_skip "${SUMMARY}"; then
+    log "retrieve: ${SUMMARY} exists, skipping"
+    return 0
+  fi
+  log "retrieve: evaluating both conditions and the paired comparison"
+  # Both conditions go into one run, because the zero-shot versus fine-tuned
+  # contrast is a paired bootstrap over clips and needs both caption sets in
+  # the same process.
+  if [ -e "${CAPTIONS_ZERO}" ] && [ -e "${CAPTIONS_FT}" ]; then
+    python scripts/run_retrieval_eval.py --config configs/default.yaml \
+      --conditions zero_shot fine_tuned \
+      --captions "${CAPTIONS_ZERO}" "${CAPTIONS_FT}"
+  elif [ -e "${CAPTIONS_ZERO}" ]; then
+    python scripts/run_retrieval_eval.py --config configs/default.yaml \
+      --conditions zero_shot --captions "${CAPTIONS_ZERO}"
+  else
+    fail "retrieve: no caption files to evaluate"
+    return 1
+  fi
+}
+
+stage_failures() {
+  log "failures: categorising the retrieval failures"
+  if [ -e "${CAPTIONS_ZERO}" ]; then
+    python scripts/run_failure_analysis.py --config configs/default.yaml \
+      --condition zero_shot --captions "${CAPTIONS_ZERO}" || fail "failures: zero_shot failed"
+  fi
+  if [ -e "${CAPTIONS_FT}" ]; then
+    python scripts/run_failure_analysis.py --config configs/default.yaml \
+      --condition fine_tuned --captions "${CAPTIONS_FT}" || fail "failures: fine_tuned failed"
+  fi
+  return 0
+}
+
+stage_figures() {
+  log "figures: rendering the report figures"
+  # The figures come from the JSON on disk, so this stage never needs a GPU
+  # and a missing panel is skipped rather than fatal.
+  python scripts/make_figures.py \
+    --results results results/zeroshot results/finetuned \
+    --out "${FIGURES_DIR}" || fail "figures: nothing could be rendered"
+  return 0
+}
+
+# --------------------------------------------------------------------------
+# Run the stages
+# --------------------------------------------------------------------------
+
+for stage in ${ALL_STAGES}; do
+  if ! stage_requested "${stage}"; then
+    log "stage ${stage}: not requested, skipping"
+    continue
+  fi
+  log "stage ${stage}: starting"
+  if "stage_${stage}"; then
+    mark_done "${stage}"
+    log "stage ${stage}: done"
+  else
+    mark_failed "${stage}"
+    log "stage ${stage}: FAILED"
+  fi
+  if [ -n "${FAILED_STAGES}" ]; then
+    fail "stopping after the failure of:${FAILED_STAGES}"
+    break
+  fi
+done
+
+# --------------------------------------------------------------------------
+# Summary
+# --------------------------------------------------------------------------
+
+log "completed:${COMPLETED_STAGES}"
+if [ -n "${FAILED_STAGES}" ]; then
+  fail "failed:${FAILED_STAGES}"
+fi
+
+log "artefacts:"
+for artefact in "${CAPTIONS_ZERO}" "${CAPTIONS_FT}" "${ADAPTER_MARKER}" "${SUMMARY}" \
+                 "${FAILURES_ZERO}" "${FAILURES_FT}"; do
+  if [ -e "${artefact}" ]; then
+    log "  present  ${artefact}"
+  else
+    log "  missing  ${artefact}"
+  fi
+done
+
+# The report is the point of the run, so say plainly whether it can be
+# written from what is on disk.
+if [ -e "${SUMMARY}" ] && [ -e "${CAPTIONS_ZERO}" ] && [ -e "${CAPTIONS_FT}" ]; then
+  log "both conditions are evaluated, the report tables can be written from results/retrieval_summary.json"
+else
+  log "the report is not complete yet, one of the two conditions is still missing"
+fi
+
+# --------------------------------------------------------------------------
+# Optional resubmission
+# --------------------------------------------------------------------------
+
+if [ "${AUTO_RESUBMIT}" = "1" ] && [ -z "${FAILED_STAGES}" ]; then
+  RESUBMIT_COUNT_FILE="${SCRATCH_ROOT}/logs/resubmit_count"
+  COUNT=0
+  if [ -f "${RESUBMIT_COUNT_FILE}" ]; then
+    COUNT="$(cat "${RESUBMIT_COUNT_FILE}")"
+  fi
+  if [ "${COUNT}" -lt "${MAX_RESUBMITS}" ] && [ -n "${COMPLETED_STAGES}" ]; then
+    if [ ! -e "${SUMMARY}" ] || [ ! -e "${CAPTIONS_FT}" ]; then
+      COUNT=$((COUNT + 1))
+      echo "${COUNT}" > "${RESUBMIT_COUNT_FILE}"
+      log "the run is incomplete, resubmitting (attempt ${COUNT} of ${MAX_RESUBMITS})"
+      sleep 30
+      sbatch --export=ALL,STAGES="${STAGES}",LIMIT="${LIMIT}",FORCE="${FORCE}",\
+AUTO_RESUBMIT=1,MAX_RESUBMITS="${MAX_RESUBMITS}",SCRATCH_ROOT="${SCRATCH_ROOT}",\
+CONDA_ENV_PATH="${CONDA_ENV_PATH}" "${SCRIPT_PATH}"
+    else
+      log "everything is present, no resubmission needed"
+    fi
+  fi
+fi
+
+log "job finished"
+exit 0

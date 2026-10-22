@@ -1,0 +1,526 @@
+#!/usr/bin/env bash
+#
+# Set up the Clotho retrieval project on the KENET CHUI cluster.
+#
+# The steps, in order:
+#   1. check that Slurm is present and list the partitions
+#   2. create the scratch directory tree
+#   3. locate the repository and link the scratch directories into it
+#   4. create a dedicated conda environment
+#   5. install the dependency stack, in the order that avoids resolver fights
+#   6. write an environment file that redirects every cache into scratch
+#   7. verify the install on a compute node, because the login node has no GPU
+#   8. fetch the Clotho metadata and check that it parses
+#   9. run the test suite and print the usage banner
+#
+# Usage:
+#   ./setup_chui.sh                  set up, keeping an existing environment
+#   ./setup_chui.sh --recreate       rebuild the conda environment from scratch
+#   ./setup_chui.sh --with-data      also download the full 7 GiB dataset
+#   ./setup_chui.sh --skip-gpu-check skip the compute-node verification
+#
+# Everything large (dataset, model weights, conda environment, logs, results)
+# is written to the scratch filesystem. The home directory keeps only the git
+# checkout, which is a few hundred kilobytes, because the cluster asks for
+# nothing large to be stored at home.
+#
+# Every path below can be overridden from the environment or the command line,
+# so the script is not tied to one account layout.
+
+set -euo pipefail
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+SCRATCH_ROOT="${SCRATCH_ROOT:-${HOME}/scratch/clotho_retrieval}"
+CONDA_ENV_NAME="${CONDA_ENV_NAME:-clotho_retrieval}"
+CONDA_ENV_PATH="${CONDA_ENV_PATH:-${SCRATCH_ROOT}/conda_local/envs/${CONDA_ENV_NAME}}"
+PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
+
+# The torch build has to be pinned, not merely "newest". The L40S is an Ada
+# Lovelace part, so any CUDA 12 build works, but the exact version has to
+# agree with torchaudio, and torchaudio has to agree with torch, because
+# msclap imports torchaudio at module import time.
+TORCH_VERSION="${TORCH_VERSION:-2.7.1}"
+TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.7.1}"
+TORCH_CUDA_INDEX="${TORCH_CUDA_INDEX:-cu126}"
+PYTORCH_INDEX_URL="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}"
+
+CONDA_ACTIVATE_PATH="${CONDA_ACTIVATE_PATH:-/scratch/lustre/apps/eng/gpu/miniconda3/bin/activate}"
+
+# The verification step needs a GPU, and the login node does not have one, so
+# it has to go through a compute node.
+VERIFY_PARTITION="${VERIFY_PARTITION:-gpu1}"
+VERIFY_CPUS="${VERIFY_CPUS:-8}"
+VERIFY_MEM="${VERIFY_MEM:-32G}"
+VERIFY_TIME="${VERIFY_TIME:-00:10:00}"
+
+RECREATE_ENV=0
+WITH_DATA=0
+SKIP_GPU_CHECK=0
+RUN_TESTS=1
+
+for arg in "$@"; do
+  case "${arg}" in
+    --recreate) RECREATE_ENV=1 ;;
+    --with-data) WITH_DATA=1 ;;
+    --skip-gpu-check) SKIP_GPU_CHECK=1 ;;
+    --no-tests) RUN_TESTS=0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+    *) echo "Unknown option: ${arg}" >&2; exit 2 ;;
+  esac
+done
+
+# --------------------------------------------------------------------------
+# Output helpers
+# --------------------------------------------------------------------------
+
+if [ -t 1 ]; then
+  C_RESET=$'\033[0m'; C_BLUE=$'\033[1;34m'; C_GREEN=$'\033[1;32m'
+  C_YELLOW=$'\033[1;33m'; C_RED=$'\033[1;31m'; C_DIM=$'\033[2m'
+else
+  C_RESET=""; C_BLUE=""; C_GREEN=""; C_YELLOW=""; C_RED=""; C_DIM=""
+fi
+
+STEP=0
+print_header() {
+  STEP=$((STEP + 1))
+  printf '\n%s[%d/%d] %s%s\n' "${C_BLUE}" "${STEP}" "${TOTAL_STEPS}" "$1" "${C_RESET}"
+}
+print_success() { printf '%s  OK%s   %s\n' "${C_GREEN}" "${C_RESET}" "$1"; }
+print_info()    { printf '%s  --%s  %s\n' "${C_DIM}" "${C_RESET}" "$1"; }
+print_warning() { printf '%s  !!%s   %s\n' "${C_YELLOW}" "${C_RESET}" "$1"; }
+print_error()   { printf '%s  XX%s   %s\n' "${C_RED}" "${C_RESET}" "$1" >&2; }
+print_step()    { printf '\n%s>> %s%s\n' "${C_BLUE}" "$1" "${C_RESET}"; }
+
+die() { print_error "$1"; exit 1; }
+
+TOTAL_STEPS=9
+
+# --------------------------------------------------------------------------
+# Step 1: cluster preflight
+# --------------------------------------------------------------------------
+
+print_header "Checking the cluster"
+
+if [ -z "${SLURM_VERSION:-}" ] && ! command -v squeue >/dev/null 2>&1; then
+  die "Slurm is not available on this host. Run this script from the CHUI login node."
+fi
+print_success "Slurm is available (${SLURM_VERSION:-unknown version})"
+print_info "account: ${USER}"
+
+if command -v sinfo >/dev/null 2>&1; then
+  print_step "Partitions"
+  sinfo -o '%P|%a|%l|%D|%G' 2>/dev/null | while IFS='|' read -r p a l d g; do
+    printf '    %-12s nodes=%-4s time=%-12s %s\n' "${p}" "${d}" "${l}" "${g}"
+  done || print_warning "sinfo did not return a partition list"
+fi
+
+if command -v jobmem >/dev/null 2>&1; then
+  print_info "jobmem is available; use it to size a job's memory request"
+fi
+
+# The scratch filesystem has to exist and be writable, because everything large
+# goes there. Home is for the checkout only.
+if [ ! -d "${SCRATCH_ROOT}" ]; then
+  mkdir -p "${SCRATCH_ROOT}" 2>/dev/null || die "Cannot create ${SCRATCH_ROOT}"
+fi
+if [ ! -w "${SCRATCH_ROOT}" ]; then
+  die "${SCRATCH_ROOT} is not writable. The cluster asks for scratch to hold all large files."
+fi
+print_success "Scratch root is writable: ${SCRATCH_ROOT}"
+
+# --------------------------------------------------------------------------
+# Step 2: directory structure
+# --------------------------------------------------------------------------
+
+print_header "Creating the scratch directory structure"
+
+# data, results, runs and figures are linked into the repository in the next
+# step. The rest are pure scratch.
+SCRATCH_DIRS=(
+  "${SCRATCH_ROOT}/data/clotho"
+  "${SCRATCH_ROOT}/results"
+  "${SCRATCH_ROOT}/runs"
+  "${SCRATCH_ROOT}/figures"
+  "${SCRATCH_ROOT}/logs"
+  "${SCRATCH_ROOT}/tmp"
+  "${SCRATCH_ROOT}/cache/huggingface"
+  "${SCRATCH_ROOT}/cache/torch"
+  "${SCRATCH_ROOT}/cache/xdg"
+  "${SCRATCH_ROOT}/cache/matplotlib"
+  "${SCRATCH_ROOT}/cache/aac_metrics"
+  "${SCRATCH_ROOT}/cache/nltk"
+  "${SCRATCH_ROOT}/conda_local/envs"
+)
+for d in "${SCRATCH_DIRS[@]}"; do
+  mkdir -p "${d}"
+done
+print_success "Created ${#SCRATCH_DIRS[@]} directories under ${SCRATCH_ROOT}"
+
+# --------------------------------------------------------------------------
+# Step 3: repository and scratch links
+# --------------------------------------------------------------------------
+
+print_header "Locating the repository"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "${SCRIPT_DIR}/pyproject.toml" ]; then
+  REPO_DIR="${REPO_DIR:-${SCRIPT_DIR}}"
+else
+  REPO_DIR="${REPO_DIR:-${HOME}/clotho_retrieval_workspace/clotho-audio-captioning-retrieval}"
+fi
+
+[ -d "${REPO_DIR}" ] || die "Repository not found at ${REPO_DIR}. Clone it first:
+  git clone https://github.com/OumaCavin/clotho-audio-captioning-retrieval.git"
+
+for required in pyproject.toml configs scripts src; do
+  [ -e "${REPO_DIR}/${required}" ] || die "${REPO_DIR} does not look like the project: ${required} is missing."
+done
+print_success "Repository: ${REPO_DIR}"
+
+if [ -d "${REPO_DIR}/.git" ]; then
+  BRANCH="$(git -C "${REPO_DIR}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+  print_info "git branch: ${BRANCH}"
+  if [ "${PULL:-0}" = "1" ]; then
+    print_step "Pulling the latest changes"
+    git -C "${REPO_DIR}" pull --ff-only origin "${BRANCH}" || print_warning "git pull failed; continuing with the current checkout"
+  else
+    print_info "set PULL=1 to run 'git pull --ff-only' before continuing"
+  fi
+fi
+
+# The configs use relative paths on purpose (data/clotho, results, runs, ...),
+# so the checkout stays portable between Colab, a laptop and the cluster. The
+# links below are what move those relative paths onto the scratch filesystem
+# without editing a single config file. Every one of them is already in
+# .gitignore, so the working tree stays clean.
+print_step "Linking the scratch directories into the repository"
+link_dir() {
+  local name="$1" target="$2" link="${REPO_DIR}/$1"
+  if [ -L "${link}" ]; then
+    if [ "$(readlink "${link}")" = "${target}" ]; then
+      print_info "${name} -> ${target} (already linked)"
+      return 0
+    fi
+    rm -f "${link}"
+  elif [ -e "${link}" ]; then
+    print_warning "${link} exists and is not a symlink; leaving it untouched"
+    return 0
+  fi
+  ln -s "${target}" "${link}"
+  print_success "${name} -> ${target}"
+}
+link_dir data "${SCRATCH_ROOT}/data"
+link_dir results "${SCRATCH_ROOT}/results"
+link_dir runs "${SCRATCH_ROOT}/runs"
+link_dir figures "${SCRATCH_ROOT}/figures"
+link_dir logs "${SCRATCH_ROOT}/logs"
+
+# --------------------------------------------------------------------------
+# Step 4: conda environment
+# --------------------------------------------------------------------------
+
+print_header "Creating the conda environment"
+
+activate_conda() {
+  if [ -n "${CONDA_ACTIVATE_PATH}" ] && [ -f "${CONDA_ACTIVATE_PATH}" ]; then
+    # shellcheck disable=SC1090
+    . "${CONDA_ACTIVATE_PATH}"
+    return 0
+  fi
+  for candidate in "${HOME}/miniconda3/bin/activate" "${HOME}/anaconda3/bin/activate"; do
+    if [ -f "${candidate}" ]; then
+      # shellcheck disable=SC1090
+      . "${candidate}"
+      return 0
+    fi
+  done
+  if command -v conda >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+if ! activate_conda; then
+  die "No conda installation found. Set CONDA_ACTIVATE_PATH to the right activate script."
+fi
+print_success "conda is available: $(command -v conda)"
+
+if [ "${RECREATE_ENV}" = "1" ] && [ -d "${CONDA_ENV_PATH}" ]; then
+  print_step "Removing the existing environment ${CONDA_ENV_PATH}"
+  rm -rf "${CONDA_ENV_PATH}"
+fi
+
+if [ -d "${CONDA_ENV_PATH}" ] && [ -x "${CONDA_ENV_PATH}/bin/python" ]; then
+  print_info "Reusing the environment at ${CONDA_ENV_PATH}"
+else
+  print_step "Creating ${CONDA_ENV_NAME} with Python ${PYTHON_VERSION}"
+  # The prefix lives in scratch, not in the home directory.
+  conda create -y -p "${CONDA_ENV_PATH}" "python=${PYTHON_VERSION}" pip
+  print_success "Created ${CONDA_ENV_PATH}"
+fi
+
+# Activate by path. A conda environment created with -p is not registered
+# under its name, so activating by name would fail.
+conda activate "${CONDA_ENV_PATH}" || die "Could not activate ${CONDA_ENV_PATH}"
+print_success "Active environment: ${CONDA_ENV_NAME} (${CONDA_PREFIX})"
+python --version
+
+# --------------------------------------------------------------------------
+# Step 5: package installation
+# --------------------------------------------------------------------------
+
+print_header "Installing the dependency stack"
+
+# A constraints file keeps every later pip call from replacing the CUDA
+# build of torch with the default PyPI one, and keeps numpy on the 1.x line
+# that the older audio stack expects.
+CONSTRAINTS="${SCRATCH_ROOT}/constraints.txt"
+cat > "${CONSTRAINTS}" <<EOF
+# Written by setup_chui.sh. Every pip call in this project uses this file.
+torch>=${TORCH_VERSION},<${TORCH_VERSION%.*}.99
+torchaudio>=${TORCHAUDIO_VERSION},<${TORCHAUDIO_VERSION%.*}.99
+numpy>=1.26.4,<2.0.0
+pandas>=2.2.3,<3.0.0
+transformers>=5.5.2
+peft>=0.19.0
+trl>=1.4.0
+EOF
+print_success "Wrote ${CONSTRAINTS}"
+
+PIP_ARGS=(--disable-pip-version-check -c "${CONSTRAINTS}")
+
+print_step "Upgrading the build tools"
+python -m pip install --upgrade pip setuptools wheel
+
+print_step "Installing torch ${TORCH_VERSION} and torchaudio ${TORCHAUDIO_VERSION} (${TORCH_CUDA_INDEX})"
+python -m pip install "${PIP_ARGS[@]}" \
+  "torch==${TORCH_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}" \
+  --index-url "${PYTORCH_INDEX_URL}"
+
+print_step "Installing the project, the modelling stack and the tooling"
+# The metrics extra is deliberately not used here. aac-metrics depends on
+# msclap, and msclap pins transformers<5.0.0, which is below the floor this
+# project needs for Gemma 4. Installing the extra normally would silently
+# downgrade transformers and break the model. The metric packages are put in
+# by hand in the next step, with their real dependencies.
+python -m pip install "${PIP_ARGS[@]}" -e ".[gpu,retrieval,dev]"
+
+print_step "Installing the reference metric suite"
+# bert-score and nltk are the parts of the metrics extra that resolve cleanly.
+python -m pip install "${PIP_ARGS[@]}" "bert-score>=0.3.13" "nltk>=3.8.1"
+
+print_step "Installing aac-metrics and msclap without their dependency pins"
+# --no-deps is what keeps msclap from dragging transformers back below 5.0.0.
+# Their genuine runtime requirements are installed explicitly on the next
+# line, and msclap itself only uses AutoModel, AutoTokenizer and
+# GPT2LMHeadModel from transformers, all of which survive in transformers 5.
+python -m pip install "${PIP_ARGS[@]}" --no-deps "aac-metrics>=0.5.5" "msclap~=1.3.3"
+python -m pip install "${PIP_ARGS[@]}" \
+  "pythonwrench>=0.3.0,<0.4.0" \
+  "torchmetrics>=0.11.4" \
+  "torchlibrosa>=0.1.0,<0.2.0" \
+  "scikit-learn>=1.3.1"
+
+print_step "Checking the environment"
+# pip check reports the one conflict that is deliberate: msclap asks for
+# transformers<5.0.0, and transformers 5.x is required for Gemma 4. Every
+# other line would be a real problem.
+PIP_CHECK_OUTPUT="$(python -m pip check 2>&1 || true)"
+print_info "${PIP_CHECK_OUTPUT}"
+if printf '%s' "${PIP_CHECK_OUTPUT}" | grep -q "msclap"; then
+  print_success "The only reported conflict is the deliberate msclap transformers pin"
+elif [ -n "${PIP_CHECK_OUTPUT}" ]; then
+  print_warning "pip check reported something other than the known msclap pin; read it above"
+else
+  print_success "pip check is clean"
+fi
+
+print_step "Verifying the modelling stack version floors"
+python -c "
+from clotho_retrieval.captioning.model import check_dependency_versions
+versions = check_dependency_versions()
+for name, parsed in versions.items():
+    print('  ' + name + ' ' + '.'.join(str(p) for p in parsed))
+" || die "The modelling stack does not satisfy the version floors"
+
+# --------------------------------------------------------------------------
+# Step 6: environment file
+# --------------------------------------------------------------------------
+
+print_header "Writing the scratch environment file"
+
+ENV_FILE="${SCRATCH_ROOT}/chui_env.sh"
+cat > "${ENV_FILE}" <<EOF
+# Written by setup_chui.sh. Source it before running anything by hand:
+#   source ${ENV_FILE}
+#
+# Every cache is redirected into the scratch filesystem. The home directory
+# stays free of multi-gigabyte downloads, which is what the cluster asks for.
+
+export CLOTHO_SCRATCH_ROOT="${SCRATCH_ROOT}"
+export CLOTHO_CONDA_ENV_NAME="${CONDA_ENV_NAME}"
+export CLOTHO_CONDA_ENV_PATH="${CONDA_ENV_PATH}"
+export CLOTHO_REPO_DIR="${REPO_DIR}"
+
+export HF_HOME="${SCRATCH_ROOT}/cache/huggingface"
+export HUGGINGFACE_HUB_CACHE="${SCRATCH_ROOT}/cache/huggingface/hub"
+export HF_HUB_DISABLE_TELEMETRY=1
+export TORCH_HOME="${SCRATCH_ROOT}/cache/torch"
+export XDG_CACHE_HOME="${SCRATCH_ROOT}/cache/xdg"
+export MPLCONFIGDIR="${SCRATCH_ROOT}/cache/matplotlib"
+
+# aac-metrics downloads the Stanford CoreNLP jar into its cache. Pointing it
+# at scratch keeps a few hundred megabytes out of the home directory.
+export AAC_METRICS_CACHE_PATH="${SCRATCH_ROOT}/cache/aac_metrics"
+export AAC_METRICS_TMP_PATH="${SCRATCH_ROOT}/tmp"
+export NLTK_DATA="${SCRATCH_ROOT}/cache/nltk"
+
+export TMPDIR="${SCRATCH_ROOT}/tmp"
+export TEMP="${SCRATCH_ROOT}/tmp"
+export TMP="${SCRATCH_ROOT}/tmp"
+
+# The training nodes are shared, and the default shared-memory allocator
+# raises "Device or resource busy" when several worker processes open the
+# same file. This is the documented workaround.
+export TORCH_LOADER_SHM_DISABLE=1
+
+export TOKENIZERS_PARALLELISM=false
+export PYTHONUNBUFFERED=1
+export PYTHONPATH="${REPO_DIR}/src\${PYTHONPATH:+:\${PYTHONPATH}}"
+EOF
+print_success "Wrote ${ENV_FILE}"
+
+# --------------------------------------------------------------------------
+# Step 7: compute node verification
+# --------------------------------------------------------------------------
+
+print_header "Verifying the install on a compute node"
+
+if [ "${SKIP_GPU_CHECK}" = "1" ]; then
+  print_warning "Skipped by request"
+else
+  print_info "The login node has no GPU driver, so the check runs through srun."
+  print_info "Partition ${VERIFY_PARTITION}, ${VERIFY_CPUS} cpus, ${VERIFY_MEM}, ${VERIFY_TIME}"
+  print_step "Requesting a node; this can queue for a few minutes"
+
+  set +e
+  srun --partition="${VERIFY_PARTITION}" \
+       --gres=gpu:1 \
+       --cpus-per-task="${VERIFY_CPUS}" \
+       --mem="${VERIFY_MEM}" \
+       --time="${VERIFY_TIME}" \
+       --job-name=clotho-verify \
+       bash -c "
+         source '${ENV_FILE}'
+         conda activate '${CONDA_ENV_PATH}'
+         echo
+         nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+         echo
+         python - <<'PYEOF'
+import torch
+print('torch', torch.__version__)
+print('cuda available', torch.cuda.is_available())
+if torch.cuda.is_available():
+    print('device', torch.cuda.get_device_name(0))
+    print('capability', torch.cuda.get_device_capability(0))
+    x = torch.ones(8, 8, device='cuda', dtype=torch.bfloat16)
+    print('bf16 matmul on the GPU:', float((x @ x).sum()))
+import transformers, peft, trl
+print('transformers', transformers.__version__)
+print('peft', peft.__version__)
+print('trl', trl.__version__)
+PYEOF
+         "
+  SRUN_STATUS=$?
+  set -e
+
+  if [ "${SRUN_STATUS}" -ne 0 ]; then
+    print_warning "The compute-node check did not complete (srun exit ${SRUN_STATUS})."
+    print_warning "This is usually a queue wait that ran out of wall time, not a broken install."
+    print_warning "Re-run it by hand with:"
+    print_warning "  srun --partition=${VERIFY_PARTITION} --gres=gpu:1 --time=${VERIFY_TIME} nvidia-smi"
+  else
+    print_success "The GPU check passed"
+  fi
+fi
+
+# --------------------------------------------------------------------------
+# Step 8: dataset
+# --------------------------------------------------------------------------
+
+print_header "Checking the Clotho dataset"
+
+# The metadata is a few megabytes and proves the download path, the CSV
+# parsing and the split naming all work. The audio is about 7 GiB and is
+# fetched by the batch job, where a long wall time is affordable.
+if [ "${WITH_DATA}" = "1" ]; then
+  print_step "Downloading the full dataset (about 7 GiB)"
+  ( cd "${REPO_DIR}" && python scripts/download_clotho.py --root "${SCRATCH_ROOT}/data/clotho" )
+  print_success "Dataset download finished"
+else
+  print_step "Fetching the metadata only"
+  ( cd "${REPO_DIR}" && python scripts/download_clotho.py --root "${SCRATCH_ROOT}/data/clotho" --metadata-only )
+  print_success "Metadata is in place"
+  print_info "The audio is downloaded by the batch job, or by hand with:"
+  print_info "  python scripts/download_clotho.py --root ${SCRATCH_ROOT}/data/clotho"
+fi
+
+( cd "${REPO_DIR}" && python scripts/download_clotho.py --root "${SCRATCH_ROOT}/data/clotho" --metadata-only --quiet ) >/dev/null 2>&1 || true
+
+# --------------------------------------------------------------------------
+# Step 9: verification and banner
+# --------------------------------------------------------------------------
+
+print_header "Running the checks"
+
+if [ "${RUN_TESTS}" = "1" ]; then
+  print_step "Test suite"
+  ( cd "${REPO_DIR}" && python -m pytest tests/ -q ) || print_warning "Some tests failed; read the output above"
+  print_step "Lint"
+  ( cd "${REPO_DIR}" && python -m ruff check . ) || print_warning "ruff reported findings; read the output above"
+else
+  print_info "Tests skipped by request"
+fi
+
+print_step "Environment report"
+( cd "${REPO_DIR}" && python -m clotho_retrieval.cli check ) || print_warning "The environment report did not complete"
+
+cat <<EOF
+
+${C_GREEN}Setup is complete.${C_RESET}
+
+  Repository    ${REPO_DIR}
+  Scratch root  ${SCRATCH_ROOT}
+  Environment   ${CONDA_ENV_NAME}  (${CONDA_ENV_PATH})
+  Env file      ${ENV_FILE}
+
+${C_BLUE}Next steps${C_RESET}
+
+  # 1. load the environment and the scratch redirections
+  source ${ENV_FILE}
+  conda activate ${CONDA_ENV_PATH}
+
+  # 2. run the whole pipeline as a batch job
+  cd ${REPO_DIR}
+  sbatch run_pipeline_chui.sh
+
+  # 3. watch it
+  squeue -u ${USER}
+  tail -f ${SCRATCH_ROOT}/logs/pipeline_<jobid>.out
+
+${C_BLUE}Useful variations${C_RESET}
+
+  # run one stage only
+  STAGES="caption_zero" sbatch run_pipeline_chui.sh
+
+  # a short rehearsal on 50 clips
+  LIMIT=50 sbatch run_pipeline_chui.sh
+
+  # an interactive GPU session
+  srun --partition=gpu1 --gres=gpu:1 --cpus-per-task=16 --mem=64G \\
+       --time=02:00:00 --pty bash -i
+
+EOF

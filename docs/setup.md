@@ -1,7 +1,9 @@
 # Setup
 
 Two ways to run this: a Colab GPU runtime (the notebook does everything for
-you), or a local environment.
+you), or a local environment. On the KENET CHUI cluster there is a third route,
+described in [`chui.md`](chui.md), with a `setup_chui.sh` that builds the
+environment in scratch and a Slurm script that runs the pipeline.
 
 ## Colab
 

@@ -40,10 +40,26 @@ tests/          the suite that covers the parts that fail quietly
 | [`docs/setup.md`](docs/setup.md) | Installing, hardware sizing, the version floors that are requirements, and the silent failure modes |
 | [`docs/datasets.md`](docs/datasets.md) | Where Clotho comes from, and the six properties of the released files that break naive loaders |
 | [`docs/metrics.md`](docs/metrics.md) | Retrieval and captioning metrics, the resampling unit, and why mAP@10 is not R@10 |
+| [`docs/chui.md`](docs/chui.md) | Running the pipeline on the KENET CHUI Slurm cluster: the setup script, the batch job, and the dependency conflict that breaks a plain install |
 
 ---
 
 ## Running it
+
+### On the KENET CHUI cluster
+
+```bash
+git clone https://github.com/OumaCavin/clotho-audio-captioning-retrieval.git
+cd clotho-audio-captioning-retrieval
+chmod +x setup_chui.sh run_pipeline_chui.sh
+./setup_chui.sh          # builds the environment in scratch
+sbatch run_pipeline_chui.sh
+```
+
+`setup_chui.sh` creates a dedicated conda environment, installs the
+dependency stack, and redirects every cache into the scratch filesystem.
+`run_pipeline_chui.sh` runs the eight stages as a resumable Slurm job. See
+[`docs/chui.md`](docs/chui.md) for the full manual.
 
 ### Colab
 
