@@ -2,12 +2,42 @@
 
 ## Before you open a pull request
 
-Run the suite. It needs no GPU and no dataset.
+Run the three checks. They need no GPU and no dataset.
 
 ```bash
 python -m pytest tests/ -q
 python -m ruff check src tests scripts
+python -m mypy src scripts
 ```
+
+The type check is not optional, and it is there because of what it found.
+The fine-tune stage on the cluster died with:
+
+```
+AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'
+```
+
+`mypy` had reported that exact line before the job was submitted:
+
+```
+error: "AudioCaptionCollator" has no attribute "_tokenizer"; maybe "tokenizer"?
+```
+
+The finding was on screen and it was dismissed as pre-existing noise rather
+than acted on, because the type check was a dev dependency and not one of
+the gates. It is a gate now, and it is clean, so a clean run is the baseline
+rather than an aspiration.
+
+A second crash was waiting behind it. The fine-tune script printed
+`outcome.final_loss`, `outcome.wall_clock_s` and `outcome.cost_usd`, none of
+which the outcome object has, so it would have killed the stage *after* the
+training had finished. `mypy` flagged all three as well.
+
+Neither was caught by the test suite, because the collator had no test at all
+and the script's test used a hand-written stand-in for the outcome object,
+carrying the three attribute names that do not exist. A stand-in only knows
+what its author thought of, so it hides exactly the mismatch it was standing
+in for. Use the real object in a test.
 
 ## Commit messages
 

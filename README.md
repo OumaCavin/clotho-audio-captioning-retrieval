@@ -264,6 +264,8 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | A path-typed config field behaves like a string | YAML has no path type, so `data.root` arrived as `"data/clotho"` while the dataclass declared `Path`. Every consumer that wrapped it in `Path(...)` hid the mismatch until one call site joined it | the loader coerces every path-typed field, and the round trip is pinned by a test |
 | The fine-tune stage trains on an empty dataset and reports no loss | the audio root pointed one level too deep, so every clip was skipped and the trainer fitted nothing | `collate_split` raises `FileNotFoundError` when the resolved audio directory is missing |
 | The fine-tune stage dies with `ValueError: Target module Gemma4ClippableLinear(...) is not supported` | the adapter named the projection layers directly. PEFT matches a bare name as a suffix against every module key in the model, so `q_proj` also selected the vision tower's `q_proj`, and Gemma 4 wraps every tower projection in a module PEFT cannot wrap | the adapter leaves `target_modules` unset, so PEFT applies its Gemma 4 aware defaults, and the towers are excluded by name |
+| The fine-tune stage dies with `AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'` | the constructor stored the tokenizer as `self.tokenizer` and then read it back as `self._tokenizer`, and the collator had no test at all | the constructor reads the attribute it stores; `tests/test_finetune_collator.py` now covers the constructor, the marker lookup and the masking |
+| The fine-tune stage trains, then dies printing the summary | the script asked the outcome for `final_loss`, `wall_clock_s` and `cost_usd`, none of which it has, so the crash came after the training had finished | the summary reads `train_loss` and the outcome's own `cost`; the test uses a real outcome object instead of a stand-in for one |
 | Scores look plausible, gallery is wrong | Protocol A numbers quoted as Protocol B | protocol string recorded in every result file |
 
 ---
@@ -272,12 +274,18 @@ caught by an assertion rather than left to produce a plausible wrong number:
 
 ```bash
 python -m pytest tests/ -q
+python -m ruff check src tests scripts
+python -m mypy src scripts
 ```
 
 No GPU and no dataset required. The suite covers the parts that fail without
 raising: the Clotho parsers against the quirks of the real files, audio
 resampling, rank tie-breaking, the cluster bootstrap, the failure categories and
 the figure renderers.
+
+The type check is a gate for the same reason the suite is. It had already
+reported the collator's missing attribute, on the exact line, before the
+cluster job that died on it was submitted. See `CONTRIBUTING.md`.
 
 Two of the files are about the repository rather than the pipeline, and both
 exist because something failed quietly:

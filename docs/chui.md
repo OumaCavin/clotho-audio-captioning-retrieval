@@ -900,7 +900,62 @@ stay frozen and the adapter is limited to the text decoder projections
 
 `train.tune_vision_encoder` was the same, and is refused in the same way.
 
-Nothing has to be reinstalled and nothing has to be downloaded again:
+## The attribute that was never there
+
+The fine-tune stage died in the collator's constructor:
+
+```
+AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'
+```
+
+The constructor stored the tokenizer as `self.tokenizer` and then read it
+back as `self._tokenizer`, one line apart. The type checker had reported it
+before the job was submitted:
+
+```
+error: "AudioCaptionCollator" object has no attribute "_tokenizer"; maybe "tokenizer"?
+```
+
+The report was on screen and was treated as pre-existing noise, because the
+type check was a dev dependency rather than one of the gates. The collator
+had no test at all, so nothing else had an opinion either.
+
+The type check is a gate now, along with the lint and the suite:
+
+```bash
+cd ~/clotho_retrieval_workspace
+python -m pytest tests/ -q
+python -m ruff check src tests scripts
+python -m mypy src scripts
+```
+
+All three are clean on the current tree, and the collator has a test file
+that covers its constructor, its marker lookup and its masking.
+
+### The second crash, waiting behind the first
+
+The fine-tune script printed its summary from the outcome object:
+
+```python
+print(f"Final training loss: {outcome.final_loss:.4f}")
+print(f"Wall clock:          {outcome.wall_clock_s / 3600:.2f} h")
+print(f"Estimated GPU cost:  ${outcome.cost_usd:.2f}")
+```
+
+None of `final_loss`, `wall_clock_s` and `cost_usd` exists on the outcome.
+The stage would have trained for hours, written the adapter, and then died
+while printing its summary, which would have stopped the five stages that
+follow it. The names it does have are `train_loss`, `train_runtime_s` and
+`peak_gpu_gb`, and the cost is now a property of the outcome so that the
+figure in the file and the figure on the console cannot drift apart.
+
+The test for the script used a hand-written stand-in for the outcome object,
+carrying exactly the three names that do not exist, so the test passed while
+the script would have died. The test now builds a real `TrainingOutcome`.
+A stand-in only knows what its author thought of, which is why it hides the
+mismatch it was standing in for.
+
+### Nothing has to be reinstalled
 
 ```bash
 cd ~/clotho_retrieval_workspace
@@ -909,8 +964,10 @@ source ~/scratch/clotho_retrieval/chui_env.sh
 sbatch run_pipeline_chui.sh
 ```
 
-The dataset and the zero-shot captions are already on disk, so the job resumes
-from the fine-tune stage.
+The dataset and the zero-shot captions are already on disk, so the job
+skips those two stages. The fine-tune stage runs again, because the crash
+happened before the adapter was written and
+`runs/gemma4-e2b-lora/adapter_config.json` is not there.
 
 ## The stages
 
@@ -1391,6 +1448,8 @@ possible.
 | The fine-tune stage ends at once, with no loss and no steps | the audio root pointed one level too deep, so every clip was skipped and the trainer fitted an empty dataset | `collate_split` now raises `FileNotFoundError` rather than building a dataset with nothing in it |
 | `ValueError: Target module Gemma4ClippableLinear(...) is not supported` in the fine-tune stage | the adapter named the projection layers directly, and PEFT matches a bare name as a suffix against every module key in the model, so `q_proj` also reached the vision tower, whose projections are wrapped in a module PEFT cannot wrap | the adapter leaves `target_modules` unset, which lets PEFT apply its Gemma 4 aware defaults, and the towers are excluded by name; pull the current code and resubmit |
 | `ValueError: Setting tune_audio_encoder is not supported` | Gemma 4 wraps every tower projection in `Gemma4ClippableLinear`, an `nn.Module` wrapper that PEFT cannot wrap | the towers stay frozen; leave `tune_audio_encoder` and `tune_vision_encoder` false |
+| `AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'` in the fine-tune stage | the constructor stored the tokenizer as `self.tokenizer` and then read it back as `self._tokenizer`, and the collator had no test at all | fixed: the constructor reads the attribute it stores, and `tests/test_finetune_collator.py` covers it; pull the current code and resubmit |
+| `AttributeError: 'TrainingOutcome' object has no attribute 'final_loss'` in the fine-tune stage | the summary asked the outcome for three names it does not have, so the crash landed after the training had finished and the adapter was already written | fixed: the summary reads `train_loss` and the outcome's own `cost`; pull the current code and resubmit |
 | The summary log says a stage FAILED but not why | Slurm sends stdout and stderr to two files, and the traceback was only in the second one | fixed: the summary log now carries the traceback, and each stage keeps its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`; for an older job, `tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.err` |
 | A captioning run started again at the first clip | the stage saved nothing until the end, so a failure near the end of 1,045 clips threw away all of it | fixed: the stage writes a checkpoint after every batch and resumes from it; a checkpoint under different settings is ignored rather than reused |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |

@@ -312,6 +312,8 @@ python scripts/run_retrieval_eval.py --conditions zero_shot fine_tuned --with-cl
 python scripts/run_failure_analysis.py --condition zero_shot
 python scripts/make_figures.py
 python -m pytest tests/ -q
+python -m ruff check src tests scripts
+python -m mypy src scripts
 ```
 
 `notebooks/clotho_audio_captioning_retrieval.ipynb` runs the same pipeline in

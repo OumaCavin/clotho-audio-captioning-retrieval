@@ -888,6 +888,18 @@ if [ "${RUN_TESTS}" = "1" ]; then
   ( cd "${REPO_DIR}" && python -m pytest tests/ -q ) || print_warning "Some tests failed; read the output above"
   print_step "Lint"
   ( cd "${REPO_DIR}" && python -m ruff check . ) || print_warning "ruff reported findings; read the output above"
+  # The type check is a gate, not a nicety: it found the '_tokenizer'
+  # AttributeError that killed the fine-tune stage on the cluster, on the
+  # exact line, before the job was submitted. It is checked for separately
+  # so that a missing mypy is reported as a missing dev extra rather than
+  # as a finding in the source.
+  if python -c 'import mypy' >/dev/null 2>&1; then
+    print_step "Types"
+    ( cd "${REPO_DIR}" && python -m mypy src scripts ) || print_warning "mypy reported findings; read the output above"
+  else
+    print_warning "mypy is not installed, so the type check was skipped."
+    print_warning "Install the dev extra to turn it on: pip install -e '.[dev]'"
+  fi
 else
   print_info "Tests skipped by request"
 fi

@@ -320,6 +320,7 @@ python scripts/verify_environment.py
 python -c "from clotho_retrieval.constants import MIN_TRANSFORMERS_VERSION; print(MIN_TRANSFORMERS_VERSION)"
 python scripts/download_clotho.py --metadata-only --splits evaluation
 python -m pytest tests/ -q
+python -m mypy src scripts
 ```
 
 The first command is the one that matters most after an install. It
@@ -327,14 +328,21 @@ classifies the `pip check` conflicts, fails on any that is not one of the
 three accounted for, checks that the installed numpy and pyarrow can be
 used together, and then imports the metric stack and checks the names it
 uses. Everything after it checks a different thing: the second is the
-version floor, the third is that the released CSVs parse, and the last is
-the suite.
+version floor, the third is that the released CSVs parse, the fourth is the
+suite and the fifth is the type check.
 
 The test suite needs no GPU and no dataset: it exercises the Clotho parsers
 against the quirks of the real files, audio resampling, rank tie-breaking, the
 cluster bootstrap, the failure categories and the figure renderers. A green suite
 means the parts that fail quietly are covered; it does not mean the model
 downloads.
+
+The type check earns its place. It had already reported the collator's
+missing attribute, on the exact line, before the cluster job that died on
+that attribute was submitted, and it had reported the three attributes the
+fine-tune summary asked for and the outcome object did not have. Both were
+dismissed as pre-existing noise, because the check was not one of the
+gates. It is one now.
 
 ## Common failures
 
@@ -351,6 +359,8 @@ downloads.
 | `ValueError: ... decoded to a peak of ..., but a PCM_16 file cannot exceed full scale` | the file's samples were never divided by their scale factor | a genuine decoding bug, raised on purpose; check the file and the decoder rather than clipping it |
 | `TypeError: unsupported operand type(s) for /: 'str' and 'str'` when the fine-tune stage starts | YAML has no path type, so a path-typed config field arrived as a string and the trainer joined it with `/` | the loader coerces every path-typed field, so `data.root` is loaded as a `Path` |
 | The fine-tune stage ends at once, with no loss and no steps | the audio root pointed at a directory that does not exist, so every clip was skipped and the trainer fitted an empty dataset | `collate_split` raises `FileNotFoundError` rather than building a dataset with nothing in it |
+| `AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'` when the fine-tune stage starts | the constructor stored the tokenizer as `self.tokenizer` and then read it back as `self._tokenizer`, and the collator had no test at all | the constructor reads the attribute it stores, and `tests/test_finetune_collator.py` covers the constructor, the marker lookup and the masking |
+| `AttributeError: 'TrainingOutcome' object has no attribute 'final_loss'` after the fine-tune has trained | the summary asked the outcome for `final_loss`, `wall_clock_s` and `cost_usd`, none of which it has, so the crash landed after the training had finished and the adapter was already written | the summary reads `train_loss` and the outcome's own `cost`; the test uses a real outcome object, because a stand-in only knows the names its author thought of |
 | Scores look plausible but the gallery is wrong | Protocol A numbers quoted as Protocol B | the protocol string is recorded in every result file |
 
 The last one produces no error at all. It is the reason every result file carries
