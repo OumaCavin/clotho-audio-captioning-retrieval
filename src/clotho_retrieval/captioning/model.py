@@ -78,7 +78,11 @@ class Captioner:
         """Caption one clip, returning plain decoded text."""
         from ..captioning.generate import generate_one
 
-        return generate_one(self, audio, prompt, **generation_kwargs)
+        # ``generate_one`` also reports the raw text, the token counts and
+        # the input length. This wrapper is the simple public API and returns
+        # the caption alone.
+        caption, _, _, _ = generate_one(self, audio, prompt, **generation_kwargs)
+        return caption
 
 
 def _parse_version(raw: str) -> tuple[int, ...]:
