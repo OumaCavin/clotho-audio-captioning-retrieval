@@ -170,12 +170,43 @@ problem that one transitive package can be capped out of.
 combination is reported with its cause instead of surfacing as an
 `ImportError` from the middle of a metric run.
 
+### The Gemma 4 processor imports `torchvision`
+
+`torchvision` is not a modelling dependency of this project, but the Gemma 4
+processor imports it at module level:
+
+```python
+from torchvision.transforms.v2 import functional as tvF
+```
+
+The import is unconditional, so `AutoProcessor.from_pretrained` cannot
+resolve `Gemma4Processor` without it, and the captioning stage dies in its
+first seconds. `transformers` reports the failure one level above the cause:
+
+```
+ModuleNotFoundError: No module named 'torchvision'
+...
+Could not import module 'Gemma4Processor'. Are this object's requirements defined correctly?
+```
+
+The error names the processor rather than the package, and it arrives inside a
+job that has already passed its preflight, so it reads as a broken model
+rather than as a missing dependency.
+
+Every `torchvision` release pins its `torch` exactly, so the two are
+installed together: `torchvision 0.22.1` is the release that pairs with
+`torch 2.7.1`. The `gpu` extra declares the pair, `setup_chui.sh` installs
+both from the same CUDA index, `scripts/verify_environment.py` imports the
+Gemma 4 processor by name, and `check_dependency_versions()` reports a
+missing `torchvision` before the model is loaded rather than during it.
+
 ### The version floors are requirements, not suggestions
 
 ```
 transformers >= 5.5.2
 peft         >= 0.19.0
 trl          >= 1.4.0
+torchvision  >= 0.22.1
 ```
 
 | Floor | What installing below it actually breaks |
@@ -183,6 +214,7 @@ trl          >= 1.4.0
 | `transformers >= 5.5.2` | No Gemma 4 support. Also fixes the `use_cache=False` KV-cache corruption bug and a spurious `mm_token_type_ids` requirement during training. |
 | `peft >= 0.19.0` | Older releases raise on `Gemma4ClippableLinear` and lack the Gemma 4 aware default target modules. |
 | `trl >= 1.4.0` | Chunked cross-entropy, which matters given E2B's large per-layer embedding tables. |
+| `torchvision >= 0.22.1` | The Gemma 4 processor imports `torchvision.transforms.v2` at module level, so no processor can be built at all. |
 
 `check_dependency_versions()` raises at the start of a run if any of these is
 unsatisfied, because a version that is merely "recent" is not sufficient for

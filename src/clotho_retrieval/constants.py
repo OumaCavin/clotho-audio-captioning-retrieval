@@ -128,6 +128,14 @@ MIN_TRANSFORMERS_VERSION: Final[str] = "5.5.2"
 MIN_PEFT_VERSION: Final[str] = "0.19.0"
 MIN_TRL_VERSION: Final[str] = "1.4.0"
 
+#: torchvision is not a modelling dependency, but it is a hard one. The Gemma 4
+#: processor imports ``torchvision.transforms.v2`` at module level, so
+#: ``AutoProcessor.from_pretrained`` cannot build a processor without it, and
+#: transformers reports that as a failure to import the processor rather than
+#: as the missing package it actually is. Every torchvision release pins its
+#: torch exactly, and 0.22.1 is the release that pairs with torch 2.7.1.
+MIN_TORCHVISION_VERSION: Final[str] = "0.22.1"
+
 #: ``sdpa`` is the only attention implementation with first-party Gemma 4
 #: coverage.
 GEMMA_ATTN_IMPLEMENTATION: Final[str] = "sdpa"

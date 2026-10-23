@@ -64,12 +64,16 @@ REPORTED_DISTRIBUTIONS = (
     "pythonwrench",
     "torch",
     "torchaudio",
+    "torchvision",
     "torchlibrosa",
     "torchmetrics",
     "transformers",
     "librosa",
     "sentence-transformers",
 )
+
+#: The modules the captioning stage imports at module level.
+CAPTIONING_MODULES = ("torchvision",)
 
 #: The modules the metric stage imports at module level.
 METRIC_MODULES = (
@@ -86,6 +90,16 @@ METRIC_MODULES = (
 
 #: The modules the project itself has to be able to import.
 PROJECT_MODULES = ("clotho_retrieval", "clotho_retrieval.data.audio")
+
+#: The transformers module that builds the Gemma 4 processor.
+#:
+#: It imports torchvision at module level, so the processor cannot be built
+#: without it. transformers reports the failure as a failure to import the
+#: processor, one level above the package that is actually missing, and the
+#: captioning stage is the first thing in the pipeline that builds a
+#: processor, so the failure lands inside a job whose preflight has already
+#: passed.
+GEMMA4_PROCESSING = "transformers.models.gemma4.processing_gemma4"
 
 #: The names aac-metrics 0.6.0 uses from pythonwrench.
 PYTHONWRENCH_NAMES = (
@@ -360,13 +374,13 @@ def _missing_names(
 
 
 def check_imports() -> list[str]:
-    """Import everything the metric stage and the project need.
+    """Import everything the captioning stage, the metric stage and the project need.
 
     The list of problems is empty when the environment is sound.
     """
     problems: list[str] = []
     loaded: dict[str, object] = {}
-    for module_name in (*METRIC_MODULES, *PROJECT_MODULES):
+    for module_name in (*METRIC_MODULES, *CAPTIONING_MODULES, *PROJECT_MODULES):
         module, error = _import(module_name)
         if error is not None:
             problems.append(f"importing {module_name} failed: {error}")
@@ -376,6 +390,19 @@ def check_imports() -> list[str]:
     problems.extend(_missing_names("pythonwrench", loaded, PYTHONWRENCH_NAMES))
     problems.extend(_missing_names("transformers", loaded, TRANSFORMERS_NAMES))
     problems.extend(_missing_names("msclap", loaded, MSCLAP_NAMES))
+
+    # The Gemma 4 processor is imported by name because it is the one import
+    # that fails on a package nothing else mentions. The processor pulls in
+    # torchvision at module level, so a missing torchvision surfaces here as
+    # a failure to import the processor rather than as the missing package,
+    # which is the name the reader needs.
+    _, error = _import(GEMMA4_PROCESSING)
+    if error is not None:
+        problems.append(
+            f"importing {GEMMA4_PROCESSING} failed: {error}. The Gemma 4 "
+            "processor imports torchvision at module level, so this is usually "
+            "a missing torchvision rather than a broken transformers."
+        )
 
     # pythonwrench.semver is a submodule, so importing pythonwrench does not
     # necessarily import it. aac-metrics imports Version from it directly.
@@ -451,7 +478,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             for problem in problems:
                 print(f"   XX {problem}")
         else:
-            print("   every module and every name the metric stage uses is present")
+            print("   every module and every name the captioning and metric stages use is present")
 
     failures += len(pairing) + len(problems)
     if failures:

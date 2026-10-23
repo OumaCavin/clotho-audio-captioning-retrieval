@@ -54,8 +54,14 @@ dependencies = [
 #                          releases raise on Gemma4ClippableLinear.
 #   trl >= 1.4.0         : chunked cross-entropy, useful given the large
 #                          per-layer embedding tables in E2B.
+#   torchvision >= 0.22.1: the Gemma 4 processor imports torchvision.transforms
+#                          at module level, so AutoProcessor cannot be built
+#                          without it. The range is the patch line that pairs
+#                          with torch 2.7.1, because every torchvision release
+#                          pins its torch exactly.
 gpu = [
     "torch>=2.7.0",
+    "torchvision>=0.22.1,<0.22.99",
     "transformers>=5.5.2",
     "accelerate>=1.12.0",
     "peft>=0.19.0",

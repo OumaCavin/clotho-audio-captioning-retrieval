@@ -26,6 +26,7 @@ from ..constants import (
     GEMMA_EXPECTED_SAMPLE_RATE,
     MAX_SEQUENCE_LENGTH_HINT,
     MIN_PEFT_VERSION,
+    MIN_TORCHVISION_VERSION,
     MIN_TRANSFORMERS_VERSION,
     MIN_TRL_VERSION,
 )
@@ -109,6 +110,12 @@ def check_dependency_versions(strict: bool = True) -> dict[str, tuple[int, ...]]
       around it by listing modules explicitly.
     * ``trl >= 1.4.0`` adds chunked cross-entropy, which matters because E2B's
       per-layer embedding tables dominate memory for a model billed as 2B.
+    * ``torchvision >= 0.22.1`` is not a modelling dependency, but it is a
+      hard one. The Gemma 4 processor imports ``torchvision.transforms.v2``
+      at module level, so ``AutoProcessor.from_pretrained`` cannot build a
+      processor without it. transformers reports that as a failure to import
+      the processor, one level above the package that is actually missing, so
+      the floor is what turns it into a sentence about torchvision.
 
     Returns:
         A mapping of package name to parsed installed version.
@@ -119,6 +126,7 @@ def check_dependency_versions(strict: bool = True) -> dict[str, tuple[int, ...]]
         "transformers": MIN_TRANSFORMERS_VERSION,
         "peft": MIN_PEFT_VERSION,
         "trl": MIN_TRL_VERSION,
+        "torchvision": MIN_TORCHVISION_VERSION,
     }
     found: dict[str, tuple[int, ...]] = {}
     problems: list[str] = []

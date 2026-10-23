@@ -73,7 +73,7 @@ The order of the steps in that case is in
 | 2 | Creates the scratch directory tree |
 | 3 | Finds the repository and links `data`, `results`, `runs`, `figures` and `logs` into scratch |
 | 4 | Creates the `clotho_retrieval` conda environment under scratch with Python 3.12 |
-| 5 | Installs the dependency stack, caps pyarrow below the release that refuses numpy 1, classifies the dependency conflicts and proves the metric stack imports |
+| 5 | Installs the dependency stack, caps pyarrow below the release that refuses numpy 1, classifies the dependency conflicts, proves the metric stack imports and proves the Gemma 4 processor can be built |
 | 6 | Writes `chui_env.sh`, which redirects every cache into scratch, puts the environment's `bin` directory on `PATH` and carries the proxy settings of the login node |
 | 7 | Verifies the install on a compute node through `srun` |
 | 8 | Fetches the Clotho v2.1 dataset, about 7 GiB, on the node the script runs on, and checks that the captions parse |
@@ -319,6 +319,80 @@ in the `pip check` output and reported the result as "the only reported
 conflict is the deliberate msclap transformers pin". It printed three
 conflicts and then said there was one, which is a worse failure than
 having no check at all.
+
+## The processor needs `torchvision`, and the error does not say so
+
+Job 57903 passed the preflight, found all four checkpoints in the cache and
+found all 8,089 WAV files, and then died in the captioning stage nineteen
+seconds in:
+
+```
+ModuleNotFoundError: No module named 'torchvision'
+...
+Could not import module 'Gemma4Processor'. Are this object's requirements defined correctly?
+```
+
+The message names the processor and not the package, because that is where the
+import fails. The Gemma 4 processor imports the image processor, and the image
+processor imports `torchvision.transforms.v2` at module level:
+
+```python
+from torchvision.transforms.v2 import functional as tvF
+```
+
+The import is unconditional, so `AutoProcessor.from_pretrained` cannot resolve
+`Gemma4Processor` without torchvision. `torchvision` is not a modelling
+dependency of this project and it was not declared in the `gpu` extra, so the
+install completed cleanly and the failure arrived inside a job whose preflight
+had already passed. It reads as a broken model rather than as a missing
+package.
+
+`torchvision` is installed from the same PyTorch index as `torch` and
+`torchaudio`, in the same pip call, because every torchvision release pins its
+torch exactly: 0.22.1 is the release that pairs with torch 2.7.1, and the
+wheels have to be the ones that were built against each other. The index
+carries numpy and pillow as well, so torchvision's own dependencies resolve
+from it too and no second index is needed.
+
+The failure is now reported in four places instead of one:
+
+| Where | What it does |
+|---|---|
+| the `gpu` extra in `pyproject.toml` | declares `torchvision>=0.22.1,<0.22.99` next to `torch` |
+| `setup_chui.sh` | installs it from the PyTorch index, with torch and torchaudio, and then checks that torch still has the CUDA build it asked for |
+| `scripts/verify_environment.py` | imports the Gemma 4 processing module by name, so a missing torchvision is named as a missing torchvision rather than as a processor that will not import |
+| `check_dependency_versions()` | floors it, so a run that reaches the captioning stage without it fails before the model is loaded |
+
+### Repairing an environment that was built before this
+
+An environment built by an earlier version of the setup script has no
+torchvision in it. Rebuilding the environment is not necessary, because the
+package is the only thing that is missing. On the login node:
+
+```bash
+cd ~/clotho_retrieval_workspace
+source ~/scratch/clotho_retrieval/chui_env.sh
+
+pip install --no-cache-dir "torchvision==0.22.1" \
+  --index-url https://download.pytorch.org/whl/cu126
+
+python -c "import torchvision; print(torchvision.__version__)"
+python -c "import torch; print(torch.__version__)"
+
+sbatch run_pipeline_chui.sh
+```
+
+`--no-cache-dir` is what the setup script uses, because the pip cache would
+otherwise land in the home directory and fill its quota. The install goes to
+the same index the setup script uses, so torch is not replaced by the default
+PyPI build; the last command has to still read `2.7.1+cu126`. The installed
+torch `2.7.1+cu126` satisfies the `torch==2.7.1` that torchvision declares,
+because a version without a local label ignores the local label of the
+candidate, so pip leaves torch alone.
+
+`pip install -e ".[gpu,retrieval,dev]"` is the alternative, and it installs the
+same wheel. The explicit `pip install` above is the shorter path, because it
+does not resolve the whole stack again and cannot move anything else.
 
 ## The stages
 
@@ -706,6 +780,8 @@ possible.
 | The job is killed before the fine-tune ends | the wall clock of the partition is shorter than the request | `gpulong` allows four days, `gpu1` only one; the job log prints the limit the job was given and the limit the partition allows |
 | `FileNotFoundError: No LoRA adapter` | the fine-tune stage has not finished | check `runs/gemma4-e2b-lora/adapter_config.json` |
 | `transformers` below 5.5.2 in the job | the environment was built by hand | re-run `./setup_chui.sh --recreate` |
+| `ModuleNotFoundError: No module named 'torchvision'` in the job log | the Gemma 4 processor imports `torchvision.transforms.v2` at module level, so `AutoProcessor` cannot build a processor without it, and transformers reports the failure one level above the cause | install it on the login node: `pip install --no-cache-dir "torchvision==0.22.1" --index-url https://download.pytorch.org/whl/cu126`; the setup script now installs it with torch and torchaudio, and the environment verifier names it |
+| `Could not import module 'Gemma4Processor'` in the job log | the same failure, named the way transformers reports it | the same fix; `scripts/verify_environment.py` imports the processor by name, so a setup run reports the missing package rather than the processor |
 | The setup stops at "the environment did not pass scripts/verify_environment.py" | a dependency conflict that is not one of the three known ones, a name the metric stack needs is missing, or a numpy and pyarrow that cannot be used together | the report names the line, the name or the pair; a new conflict means a new release changed a declaration, so look at it before accepting it |
 | `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4` | pyarrow 26.0.0 refuses numpy 1 from inside its compiled module, and it says so in no metadata, so nothing warns about it at install time | the install caps pyarrow below 26.0.0; re-run `./setup_chui.sh`, and the report names the pair if it is still wrong |
 | The job dies with "Device or resource busy" | the shared-memory allocator on a shared node | `chui_env.sh` sets `TORCH_LOADER_SHM_DISABLE=1`; make sure it is sourced |

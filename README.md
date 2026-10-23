@@ -74,7 +74,10 @@ pyarrow can be used together, because pyarrow 26 refuses numpy 1 from
 inside its compiled module and no package metadata says so. It then
 imports the metric stack and checks the exact names it uses, because a
 declaration that cannot be satisfied says nothing about whether the code
-runs.
+runs. It imports the Gemma 4 processing module by name as well, because
+the processor pulls in `torchvision` at module level and a missing
+torchvision otherwise shows up as a processor that will not import,
+nineteen seconds into a job whose preflight has already passed.
 
 `run_pipeline_chui.sh` runs the eight stages as a resumable Slurm job. It
 asks for the `gpulong` partition, which allows four days; `gpu1` allows
@@ -185,6 +188,13 @@ and breaks the model, so the two metric packages are installed with
 `AutoModel`, `AutoTokenizer` and `GPT2LMHeadModel`, all of which survive
 in `transformers` 5.
 
+`torchvision` arrives with the `gpu` extra and needs no separate command.
+It is not a modelling dependency, but the Gemma 4 processor imports
+`torchvision.transforms.v2` at module level, so `AutoProcessor` cannot
+build a processor without it. Every torchvision release pins its torch
+exactly, so the two are declared together and the range is the patch line
+that pairs with the torch in use.
+
 The `pythonwrench` range is the one place the version cannot simply be
 copied from `aac-metrics`. `aac-metrics` 0.6.0 declares
 `pythonwrench>=0.3.0,<0.4.0`, and PyPI has since yanked every release in
@@ -242,6 +252,7 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | LoRA save unusable | DeepSpeed ZeRO-3 scatters the adapter shards | documented; do not use ZeRO-3 here |
 | Gemma 4 will not load after a clean install | `msclap` pins `transformers<5.0.0`, so the `metrics` extra downgrades it below the floor | the metric packages are installed with `--no-deps`; `check_dependency_versions()` raises |
 | `No matching distribution found for pythonwrench` during setup | every release in `aac-metrics`' own `>=0.3.0,<0.4.0` range has been yanked from PyPI, so the range selects nothing | the pin is moved to `>=0.4.3,<0.5.0`, the oldest range that still resolves |
+| `ModuleNotFoundError: No module named 'torchvision'` when the captioning stage starts | the Gemma 4 processor imports `torchvision.transforms.v2` at module level, so `AutoProcessor` cannot build a processor without it, and transformers reports the failure one level above the cause | the `gpu` extra declares it next to `torch`, the setup script installs it from the same CUDA index, and `check_dependency_versions()` floors it |
 | The setup script reports one conflict while `pip check` printed three | the old check looked for the word `msclap` anywhere in the output, so it accepted every conflict in that family and then named only one | every line is classified separately, each known conflict carries its reason, and an unknown one fails the install |
 | `ModuleNotFoundError: No module named 'clotho_retrieval.data'` after a fresh clone | a `.gitignore` pattern with no leading slash matches at any depth, so `data/` excluded `src/clotho_retrieval/data/` | the directory patterns are anchored with `/`, and `tests/test_repository_layout.py` fails if a source module is untracked |
 | `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4` | pyarrow 26.0.0 refuses numpy 1.x from inside its compiled module, and the requirement is not in its metadata, so nothing installs it differently | pyarrow is capped below 26.0.0 in the constraints, and the pair is checked by version before the metric stack is imported |

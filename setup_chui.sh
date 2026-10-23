@@ -53,8 +53,15 @@ PYTHON_VERSION="${PYTHON_VERSION:-3.12}"
 # Lovelace part, so any CUDA 12 build works, but the exact version has to
 # agree with torchaudio, and torchaudio has to agree with torch, because
 # msclap imports torchaudio at module import time.
+#
+# torchvision joins the two, for the same reason and for one more. Every
+# torchvision release pins its torch exactly, so the three are only ever
+# installed together from one index. And the Gemma 4 processor imports
+# torchvision.transforms.v2 at module level, so AutoProcessor cannot be
+# built without it: the release that pairs with torch 2.7.1 is 0.22.1.
 TORCH_VERSION="${TORCH_VERSION:-2.7.1}"
 TORCHAUDIO_VERSION="${TORCHAUDIO_VERSION:-2.7.1}"
+TORCHVISION_VERSION="${TORCHVISION_VERSION:-0.22.1}"
 TORCH_CUDA_INDEX="${TORCH_CUDA_INDEX:-cu126}"
 PYTORCH_INDEX_URL="https://download.pytorch.org/whl/${TORCH_CUDA_INDEX}"
 
@@ -463,6 +470,7 @@ cat > "${CONSTRAINTS}" <<EOF
 # Written by setup_chui.sh. Every pip call in this project uses this file.
 torch>=${TORCH_VERSION},<${TORCH_VERSION%.*}.99
 torchaudio>=${TORCHAUDIO_VERSION},<${TORCHAUDIO_VERSION%.*}.99
+torchvision>=${TORCHVISION_VERSION},<${TORCHVISION_VERSION%.*}.99
 numpy>=1.26.4,<2.0.0
 pyarrow>=21.0.0,<26.0.0
 pandas>=2.2.3,<3.0.0
@@ -481,10 +489,37 @@ PIP_ARGS=(--disable-pip-version-check --no-cache-dir -c "${CONSTRAINTS}")
 print_step "Upgrading the build tools"
 pip_install install --no-cache-dir --upgrade pip setuptools wheel
 
-print_step "Installing torch ${TORCH_VERSION} and torchaudio ${TORCHAUDIO_VERSION} (${TORCH_CUDA_INDEX})"
+print_step "Installing torch ${TORCH_VERSION}, torchaudio ${TORCHAUDIO_VERSION} and torchvision ${TORCHVISION_VERSION} (${TORCH_CUDA_INDEX})"
+# The three are installed in one call, from the PyTorch index, because every
+# torchvision release pins its torch exactly and the wheels have to be the
+# ones that were built against each other. The index carries numpy and
+# pillow as well, so torchvision's own dependencies resolve from it too.
+#
+# torchvision is not optional. The Gemma 4 processor imports
+# torchvision.transforms.v2 at module level, so without it AutoProcessor
+# cannot be built and the captioning stage dies in its first seconds with a
+# message about the processor rather than about the package that is missing.
 pip_install install "${PIP_ARGS[@]}" \
-  "torch==${TORCH_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}" \
+  "torch==${TORCH_VERSION}" "torchaudio==${TORCHAUDIO_VERSION}" "torchvision==${TORCHVISION_VERSION}" \
   --index-url "${PYTORCH_INDEX_URL}"
+
+print_step "Checking that torch kept the build that was asked for"
+# The install above can quietly replace the CUDA build of torch with the
+# default one, or with a different CUDA version. The environment that
+# results imports cleanly and then fails on the GPU with a message about a
+# missing CUDA runtime, which is a long way from the install that caused it.
+# The check belongs here, where the change is still visible.
+TORCH_INSTALLED="$(python -c 'import torch; print(torch.__version__)')"
+case "${TORCH_INSTALLED}" in
+  "${TORCH_VERSION}"*) ;;
+  *)
+    die "torch is ${TORCH_INSTALLED} after the install and ${TORCH_VERSION} was asked for. The wheels have to come from ${PYTORCH_INDEX_URL}."
+    ;;
+esac
+if ! python -c 'import sys, torch; sys.exit(0 if torch.version.cuda else 1)'; then
+  die "torch ${TORCH_INSTALLED} has no CUDA build. The wheels have to come from ${PYTORCH_INDEX_URL}."
+fi
+print_success "torch ${TORCH_INSTALLED}"
 
 print_step "Installing the project, the modelling stack and the tooling"
 # The metrics extra is deliberately not used here. aac-metrics depends on
