@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from ..analysis.compute_cost import StageCost, Stopwatch, environment_fingerprint
-from ..config import CaptionConfig, DataConfig, ModelConfig, TrainConfig
+from ..config import CaptionConfig, DataConfig, ModelConfig, TrainConfig, json_safe
 from ..hub import load_with_hub_guidance, offline_is_enabled
 
 logger = logging.getLogger(__name__)
@@ -88,6 +88,8 @@ class TrainingOutcome:
     hyperparams: dict[str, Any] = field(default_factory=dict)
     environment: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    measured_tokens_per_record: float | None = None
+    expected_audio_tokens_per_record: float | None = None
 
     @property
     def cost(self) -> StageCost:
@@ -107,9 +109,29 @@ class TrainingOutcome:
         )
 
     def save(self, path: Path | str) -> Path:
+        """Write the outcome as JSON.
+
+        The payload is made JSON-safe first. ``hyperparams`` is a copy of the
+        training configuration, and that configuration declares its output
+        directory as a ``Path``, so ``dataclasses.asdict`` carries the path
+        object into the document and the write fails with ``TypeError:
+        Object of type PosixPath is not JSON serializable``.
+
+        That failure is worth spelling out because of where it happens: the
+        adapter and the processor are already on disk, the GPU hours are
+        already spent, and the file that records them is the last thing the
+        stage writes. A run that fails here has produced a perfectly good
+        adapter and no record of what it cost.
+
+        Args:
+            path: Where to write the JSON document.
+
+        Returns:
+            The path that was written.
+        """
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = asdict(self)
+        payload = json_safe(asdict(self))
         payload["cost"] = self.cost.to_dict()
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return path
