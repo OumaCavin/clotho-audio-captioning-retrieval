@@ -13,7 +13,6 @@ import importlib.util
 import inspect
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -84,7 +83,7 @@ def _patch_the_finetune_script(finetune_script, monkeypatch, recorded, tmp_path)
     recorder. The recorder still binds its call against the real signature,
     which is the point of the test.
     """
-    from clotho_retrieval.finetune.train_lora import run_lora_finetune
+    from clotho_retrieval.finetune.train_lora import TrainingOutcome, run_lora_finetune
 
     monkeypatch.setattr(
         finetune_script, "check_dependency_versions", lambda *a, **k: None
@@ -102,12 +101,19 @@ def _patch_the_finetune_script(finetune_script, monkeypatch, recorded, tmp_path)
         inspect.signature(run_lora_finetune).bind(*args, **kwargs)
         recorded["args"] = args
         recorded["kwargs"] = kwargs
-        return SimpleNamespace(
-            adapter_path=tmp_path / "adapter",
-            final_loss=1.25,
-            wall_clock_s=60.0,
-            cost_usd=0.5,
+        # The real outcome object, not a stand-in for it. A stand-in carries
+        # whatever attribute names the test author thought of, and a name the
+        # script asks for that the outcome does not have is exactly the kind
+        # of mistake a stand-in hides: the test passed while the script died
+        # with an AttributeError after the training had finished.
+        return TrainingOutcome(
+            run_name="test-run",
+            output_dir=str(tmp_path / "adapter"),
+            adapter_path=str(tmp_path / "adapter"),
+            train_loss=1.25,
+            train_runtime_s=60.0,
             peak_gpu_gb=10.0,
+            n_train_records=32,
         )
 
     monkeypatch.setattr(finetune_script, "run_lora_finetune", fake_trainer)

@@ -112,9 +112,15 @@ def main() -> int:
     )
 
     print(f"\nAdapter written to {outcome.adapter_path}")
-    print(f"Final training loss: {outcome.final_loss:.4f}")
-    print(f"Wall clock:          {outcome.wall_clock_s / 3600:.2f} h")
-    print(f"Estimated GPU cost:  ${outcome.cost_usd:.2f}")
+    # The summary is the last thing the stage prints, so it is read off the
+    # outcome object itself. An earlier revision asked for attribute names
+    # that the outcome does not have, and the summary raised an
+    # AttributeError after the training had finished, which stopped the
+    # pipeline before the captioning, scoring and retrieval stages.
+    loss_text = f"{outcome.train_loss:.4f}" if outcome.train_loss is not None else "not reported"
+    print(f"Final training loss: {loss_text}")
+    print(f"Wall clock:          {outcome.cost.wall_clock_h:.2f} h")
+    print(f"Estimated GPU cost:  ${outcome.cost.cost_usd:.2f}")
     print(f"Peak VRAM:           {outcome.peak_gpu_gb:.1f} GB")
     print(
         "\nPoint model.adapter_path at this adapter directory, then rerun\n"

@@ -54,6 +54,15 @@ class AudioCaptionCollator:
     assistant's caption. Splitting them keeps the audio block adjacent to the
     user turn, which is the shape Gemma 4's processor expects, while leaving
     the caption as a distinct assistant turn whose tokens carry the loss.
+
+    The prompt and the audio span are always masked. There is no option to
+    supervise them, and there is not one to offer: the caption span is
+    located from the begin-of-audio and end-of-audio markers, so the tokens
+    before it are masked as a consequence of finding it rather than as a
+    choice. Earlier revisions took ``mask_prompt`` and ``mask_audio``
+    arguments and stored them without ever reading them, which meant a
+    caller who set ``mask_prompt=False`` got a masked prompt and no
+    warning. The arguments are gone rather than quietly ignored.
     """
 
     def __init__(
@@ -62,24 +71,21 @@ class AudioCaptionCollator:
         *,
         max_length: int = 1024,
         label_pad_token_id: int = IGNORE_INDEX,
-        mask_prompt: bool = True,
-        mask_audio: bool = True,
     ) -> None:
         self.processor = processor
         self.tokenizer = getattr(processor, "tokenizer", processor)
         self.max_length = max_length
         self.label_pad_token_id = label_pad_token_id
-        self.mask_prompt = mask_prompt
-        self.mask_audio = mask_audio
 
-        config = getattr(processor, "model_config", None) or getattr(self.tokenizer, "model_max_length", None)
         self.audio_token_id = self._resolve_token_id(("audio_token_id", "audio_token"), default=258881)
         self.bos_audio_id = self._resolve_token_id(("boa_token_id", "bo_audio_token", "begin_of_audio"), default=256000)
         self.eos_audio_id = self._resolve_token_id(("eoa_token_index", "eoa_token_id", "end_of_audio"), default=258883)
-        self.pad_token_id = self._tokenizer.pad_token_id
+        # The tokenizer is the one stored above, under its own name. An earlier
+        # revision read it as ``self._tokenizer``, which does not exist, and
+        # the constructor died with an AttributeError on every run.
+        self.pad_token_id = self.tokenizer.pad_token_id
         if self.pad_token_id is None:
-            self.pad_token_id = self._tokenizer.eos_token_id or 0
-        del config
+            self.pad_token_id = self.tokenizer.eos_token_id or 0
 
     def _resolve_token_id(self, names: Sequence[str], default: int) -> int:
         """Look up a special-token id across the several places it may live."""

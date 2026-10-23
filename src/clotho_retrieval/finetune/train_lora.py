@@ -80,17 +80,28 @@ class TrainingOutcome:
     environment: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
-    def save(self, path: Path | str) -> Path:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        payload = asdict(self)
-        payload["cost"] = StageCost(
+    @property
+    def cost(self) -> StageCost:
+        """The measured cost of this run.
+
+        The report quotes a dollar figure per stage, and the figure has to
+        come from the same place whether it is written to the outcome file
+        or printed to the console. Building it once here keeps the two
+        numbers identical.
+        """
+        return StageCost(
             stage="finetune",
             wall_clock_s=self.train_runtime_s,
             n_items=self.n_train_records,
             peak_gpu_gb=self.peak_gpu_gb,
             notes=f"LoRA fine-tuning, {self.run_name}",
-        ).to_dict()
+        )
+
+    def save(self, path: Path | str) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = asdict(self)
+        payload["cost"] = self.cost.to_dict()
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return path
 
