@@ -257,7 +257,7 @@ class Config:
 
     def to_dict(self) -> dict[str, Any]:
         """Return a plain dict with Paths stringified, for JSON serialisation."""
-        return _stringify(dataclasses.asdict(self))
+        return json_safe(dataclasses.asdict(self))
 
     def save(self, path: Path | str) -> None:
         path = Path(path)
@@ -265,13 +265,31 @@ class Config:
         path.write_text(yaml.safe_dump(self.to_dict(), sort_keys=False), encoding="utf-8")
 
 
-def _stringify(value: Any) -> Any:
+def json_safe(value: Any) -> Any:
+    """Convert a value into something ``json.dumps`` accepts.
+
+    A ``Path`` is the common case. A configuration dataclass declares its
+    directories as paths, and copying that dataclass into a JSON document
+    with ``dataclasses.asdict`` keeps the path objects as they are, so the
+    write fails with ``TypeError: Object of type PosixPath is not JSON
+    serializable``. Paths become strings, sets become sorted lists, and
+    numpy scalars and arrays become the plain Python values they stand for.
+
+    The numpy case is recognised by shape rather than by import, so this
+    module keeps no dependency on numpy: anything with a ``dtype`` and a
+    ``tolist`` is converted, and everything else is left alone.
+    """
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, dict):
-        return {k: _stringify(v) for k, v in value.items()}
+        return {k: json_safe(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_stringify(v) for v in value]
+        return [json_safe(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((json_safe(v) for v in value), key=str)
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist) and hasattr(value, "dtype"):
+        return tolist()
     return value
 
 
