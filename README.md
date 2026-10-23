@@ -261,6 +261,8 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | `ModuleNotFoundError: No module named 'clotho_retrieval.data'` after a fresh clone | a `.gitignore` pattern with no leading slash matches at any depth, so `data/` excluded `src/clotho_retrieval/data/` | the directory patterns are anchored with `/`, and `tests/test_repository_layout.py` fails if a source module is untracked |
 | `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4` | pyarrow 26.0.0 refuses numpy 1.x from inside its compiled module, and the requirement is not in its metadata, so nothing installs it differently | pyarrow is capped below 26.0.0 in the constraints, and the pair is checked by version before the metric stack is imported |
 | fp16 overflow on a T4 | narrow range | `bfloat16` on every GPU |
+| A path-typed config field behaves like a string | YAML has no path type, so `data.root` arrived as `"data/clotho"` while the dataclass declared `Path`. Every consumer that wrapped it in `Path(...)` hid the mismatch until one call site joined it | the loader coerces every path-typed field, and the round trip is pinned by a test |
+| The fine-tune stage trains on an empty dataset and reports no loss | the audio root pointed one level too deep, so every clip was skipped and the trainer fitted nothing | `collate_split` raises `FileNotFoundError` when the resolved audio directory is missing |
 | Scores look plausible, gallery is wrong | Protocol A numbers quoted as Protocol B | protocol string recorded in every result file |
 
 ---

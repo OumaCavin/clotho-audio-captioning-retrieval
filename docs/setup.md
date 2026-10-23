@@ -348,6 +348,8 @@ downloads.
 | `ValueError: Waveform peak is 1.101; expected values in [-1, 1]` when the captioning stage starts | resampling rings at every discontinuity and pushes the peak past full scale; a 16-bit file cannot exceed 0.99997, so the overshoot is the resampler's | `load_audio()` clips it back into range and logs it |
 | `ValueError: ... has a peak of 1.368, past the 1.25 that resampling can explain` | this message was wrong. It came from a ceiling on the *resampled* peak, and the released clip it named has a decoded peak of exactly 1.000000 | the ceiling now sits on the decoded file and is keyed on the sample subtype; the resampled waveform is clipped and never raised |
 | `ValueError: ... decoded to a peak of ..., but a PCM_16 file cannot exceed full scale` | the file's samples were never divided by their scale factor | a genuine decoding bug, raised on purpose; check the file and the decoder rather than clipping it |
+| `TypeError: unsupported operand type(s) for /: 'str' and 'str'` when the fine-tune stage starts | YAML has no path type, so a path-typed config field arrived as a string and the trainer joined it with `/` | the loader coerces every path-typed field, so `data.root` is loaded as a `Path` |
+| The fine-tune stage ends at once, with no loss and no steps | the audio root pointed at a directory that does not exist, so every clip was skipped and the trainer fitted an empty dataset | `collate_split` raises `FileNotFoundError` rather than building a dataset with nothing in it |
 | Scores look plausible but the gallery is wrong | Protocol A numbers quoted as Protocol B | the protocol string is recorded in every result file |
 
 The last one produces no error at all. It is the reason every result file carries

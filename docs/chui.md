@@ -623,6 +623,131 @@ changes nothing the model would not have done itself. A clip that is further
 past the ceiling than the tolerance allows is still a decoding problem and
 is still raised.
 
+## A path in the config file is a string until the loader says otherwise
+
+Job 57929 finished the captioning stage -- all 1,045 clips, resumed from the
+160 that job 57928 had managed -- and then died in the fine-tune stage on a
+line that joins two paths:
+
+```
+  File "/home/couma/clotho_retrieval_workspace/src/clotho_retrieval/finetune/train_lora.py", line 185, in run_lora_finetune
+    dataset = collate_split(train_split, prompt, data_config, audio_root=data_config.root / "clotho")
+                                                                         ~~~~~~~~~~~~~~~~~^~~~~~~~~~
+TypeError: unsupported operand type(s) for /: 'str' and 'str'
+```
+
+The message points at the wrong thing. The trainer is doing the only sensible
+thing -- joining a directory with a subdirectory -- and the string it is
+joining is the *declared* type of a field that is supposed to be a path.
+
+### YAML has no path type
+
+`DataConfig.root` is declared as a path:
+
+```python
+@dataclass(frozen=True)
+class DataConfig:
+    root: Path = Path("data/clotho")
+```
+
+and the config the job read says:
+
+```yaml
+data:
+  root: data/clotho
+```
+
+YAML has no path type, so the loader received the string `"data/clotho"` and
+handed the string straight through. `_coerce()` knew that a tuple-typed field
+has to be built from a YAML list -- `recall_at: [1, 5, 10]` is a list in the
+file and a tuple in the dataclass -- and knew nothing about paths.
+
+It was not only one field. `train.output_dir` and the top-level
+`output_dir` were strings as well. The top-level one was coerced explicitly,
+so the omission read as an oversight in a single place rather than as a rule
+that had never been written down.
+
+Every other consumer of `data.root` wrapped it in `Path(...)` before using
+it, which is why the string survived so long. The trainer was the one call
+site that joined a path without the wrapper.
+
+### The bug the crash was hiding
+
+The line that crashed also appended `"clotho"` to the root, and that was
+wrong in a second, quieter way.
+
+`data.root` is the directory that **holds** the split directories:
+
+```
+data/clotho/development/*.wav
+data/clotho/validation/*.wav
+data/clotho/evaluation/*.wav
+```
+
+`collate_split` appends the split name itself:
+
+```python
+audio_dir = Path(audio_root) / split.name if audio_root else split.audio_dir
+```
+
+so the root it wants is `data/clotho`, and joining `"clotho"` onto it would
+have produced `data/clotho/clotho`, a directory that does not exist. That is
+the quiet kind of failure: the dataset builder skipped every clip whose file
+was missing, so the trainer would have fitted an **empty dataset** and written
+a report about a run that never happened.
+
+### The fix
+
+The loader now coerces every path-typed field, on the same rule it already
+used for tuples:
+
+```python
+elif _is_path_field(spec) and isinstance(kwargs.get(spec.name), str):
+    kwargs[spec.name] = Path(kwargs[spec.name])
+```
+
+The declared type is matched by name, because `from __future__ import
+annotations` turns every annotation into a string, and it is matched as a
+whole word, so a field called `adapter_path` that is declared `str | None` is
+not mistaken for a path.
+
+The trainer now passes the root it means:
+
+```python
+dataset = collate_split(train_split, prompt, data_config, audio_root=data_config.root)
+```
+
+and the dataset builder refuses to build an empty dataset:
+
+```python
+if not audio_dir.is_dir():
+    raise FileNotFoundError(
+        f"Audio directory {audio_dir} does not exist. Run scripts/download_clotho.py first."
+    )
+```
+
+A saved config is still YAML, so it still writes strings and still reads back
+as paths. The round trip is unchanged, because the field that changed is the
+one that was wrong.
+
+Two more places were lying about their types in the same way and are fixed
+with it. `TrainConfig.num_train_epochs` was declared `int` and defaulted to
+`3.0`, which contradicted both the config file and the trainer. The eval loss
+was read through `eval_dataset and ...`, so the type of the expression was the
+dataset or a float, and the cast to `float` was not sound.
+
+Nothing has to be reinstalled and nothing has to be downloaded again:
+
+```bash
+cd ~/clotho_retrieval_workspace
+git pull origin main
+source ~/scratch/clotho_retrieval/chui_env.sh
+sbatch run_pipeline_chui.sh
+```
+
+The captioning stage is already on disk, so the job resumes from it and runs
+the stages that are missing.
+
 ## The stages
 
 `run_pipeline_chui.sh` runs these in order. Each one is skipped when its
@@ -1097,6 +1222,9 @@ possible.
 | `ValueError: ... decoded to a peak of ..., but a PCM_16 file cannot exceed full scale` | the file's samples were never divided by their scale factor | this one is a genuine decoding bug and is raised on purpose; check the file and the decoder rather than clipping it |
 | `ValueError: ... has a peak of ..., past the 2.0 a released recording can reach` | a floating-point file whose samples were never divided by 32768, so the file is not a recording at all | this one is a genuine decoding bug and is raised on purpose; check the file and the decoder rather than clipping it |
 | `ValueError: ... is 30.00s, above the 30.0s limit` | the limit is applied after resampling, and a resampler does not return exactly the number of samples the ratio implies, so a released clip can land one sample past it | fixed in the loader, which allows `AUDIO_DURATION_TOLERANCE_S` of slack and cuts such a clip to the ceiling, which is where the model truncates it anyway; pull the current code and resubmit |
+| `TypeError: unsupported operand type(s) for /: 'str' and 'str'` in the fine-tune stage | YAML has no path type, so a path-typed config field arrived as a string, and the trainer joined it with `/` | the loader now coerces every path-typed field; pull the current code and resubmit |
+| `FileNotFoundError: Audio directory ... does not exist` in the fine-tune stage | the audio root does not hold the split directories | `data.root` must be the directory that contains `development/`, `validation/` and `evaluation/`; the trainer is now given that directory directly |
+| The fine-tune stage ends at once, with no loss and no steps | the audio root pointed one level too deep, so every clip was skipped and the trainer fitted an empty dataset | `collate_split` now raises `FileNotFoundError` rather than building a dataset with nothing in it |
 | The summary log says a stage FAILED but not why | Slurm sends stdout and stderr to two files, and the traceback was only in the second one | fixed: the summary log now carries the traceback, and each stage keeps its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`; for an older job, `tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.err` |
 | A captioning run started again at the first clip | the stage saved nothing until the end, so a failure near the end of 1,045 clips threw away all of it | fixed: the stage writes a checkpoint after every batch and resumes from it; a checkpoint under different settings is ignored rather than reused |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
