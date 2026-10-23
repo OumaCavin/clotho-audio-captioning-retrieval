@@ -115,6 +115,12 @@ python scripts/install_model_cache.py --model-id google/gemma-4-E2B-it \
     --source <the folder holding the downloaded files>
 ```
 
+Give each model a folder of its own: the file names are not unique across
+models, and a folder holding the files of two of them cannot say which is
+which. The cache root is accepted as a source folder too, in which case the
+files are moved into the snapshot rather than left loose where the loader
+cannot find them.
+
 ### Colab
 
 Open `notebooks/clotho_audio_captioning_retrieval.ipynb`, set a GPU runtime, and

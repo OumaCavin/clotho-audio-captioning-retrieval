@@ -1151,3 +1151,335 @@ def test_the_real_hub_client_can_load_an_installed_cache(hub_module, tmp_path):
         assert Path(found).read_text(encoding="utf-8") == (
             f"the contents of {name}\n"
         )
+
+
+# ---------------------------------------------------------------------------
+# Uploading the weights onto the cache root
+# ---------------------------------------------------------------------------
+#
+# The cache root is where a copy of the weights lands when they are uploaded
+# straight onto the cluster, and it is not a folder the loader reads from. The
+# loader looks for a model under models--<repository>/, so a file sitting loose
+# in the cache root is not found at all.
+#
+# The installer therefore has to treat the cache root as a source folder that
+# is also the destination, which brings up three things that have to be true:
+# the models already installed there are not read back in as if they were the
+# download; only the files this model reads are taken, because the file names
+# are not unique across models; and the files are moved rather than linked, so
+# that one name does not end up standing for two things.
+
+
+def test_the_files_uploaded_onto_the_cache_root_are_installed(hub_module, tmp_path):
+    """The upload lands on the cache root, and the loader has to find it.
+
+    This is the case that matters when the weights are copied onto the cluster
+    rather than fetched on the login node. The files arrive loose in the cache
+    root, where nothing reads them, and the installer has to put them where
+    the loader looks.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    snapshot = cache / "models--google--gemma-4-E2B-it" / "snapshots" / "abc123"
+    for name in GEMMA_FILES:
+        assert (snapshot / name).read_text(encoding="utf-8") == (
+            f"the contents of {name}\n"
+        )
+
+
+def test_the_real_hub_client_finds_the_weights_uploaded_onto_the_cache_root(
+    hub_module, tmp_path
+):
+    """The library decides, again, whether the upload is usable.
+
+    The arrangement is this project's idea of the layout. The library is what
+    the job asks, so the library is what has to agree.
+    """
+    hub = pytest.importorskip("huggingface_hub")
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    for name in GEMMA_FILES:
+        found = hub.hf_hub_download(
+            GEMMA_ID, name, cache_dir=str(cache), local_files_only=True
+        )
+        assert Path(found).read_text(encoding="utf-8") == (
+            f"the contents of {name}\n"
+        )
+
+
+def test_the_files_uploaded_onto_the_cache_root_are_moved_not_copied(
+    hub_module, tmp_path
+):
+    """One name for the bytes, not two.
+
+    A link would leave the uploaded file and the installed one pointing at the
+    same bytes, and an upload that overwrote the first would rewrite the
+    second with it. The file is moved, so the cache root holds no loose copy
+    of the weights after the install.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    for name in GEMMA_FILES:
+        assert not (cache / name).exists(), f"{name} was left loose in the cache root"
+
+
+def test_the_files_of_another_model_are_not_installed(hub_module, tmp_path):
+    """The file names are not unique across models, so only this model's go.
+
+    Four of the checkpoints here have a config.json. A cache root that holds
+    the files of two models cannot say which is which, so only the files this
+    model reads are taken and the rest are left alone.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+    (cache / "vocab.json").write_text("the vocabulary of another model\n", "utf-8")
+
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    snapshot = cache / "models--google--gemma-4-E2B-it" / "snapshots" / "abc123"
+    assert not (snapshot / "vocab.json").exists()
+    assert (cache / "vocab.json").exists()
+
+
+def test_the_models_already_in_the_cache_are_not_read_back_in(hub_module, tmp_path):
+    """The cache is the output of an install, not the input of the next one.
+
+    Reading the installed models back in would copy the cache into itself, and
+    a second run would copy the copy.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    snapshot = cache / "models--google--gemma-4-E2B-it" / "snapshots" / "abc123"
+    installed = sorted(path.name for path in snapshot.iterdir())
+    assert installed == sorted(GEMMA_FILES)
+
+
+def test_installing_twice_does_not_nest_the_snapshot_in_itself(hub_module, tmp_path):
+    """A second run has to leave the cache as the first run left it.
+
+    This is the failure that grows: the second run reads the first run's
+    output, writes it back, and the next run reads that.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    snapshot = cache / "models--google--gemma-4-E2B-it" / "snapshots" / "abc123"
+    assert sorted(path.name for path in snapshot.iterdir()) == sorted(GEMMA_FILES)
+    assert not (snapshot / "models--google--gemma-4-E2B-it").exists()
+
+
+def test_a_second_model_can_be_installed_into_the_same_cache(hub_module, tmp_path):
+    """The cache root holds every model, so the second install must not
+    disturb the first one.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    encoder_id = "sentence-transformers/all-MiniLM-L6-v2"
+    encoder_files = ("config.json", "tokenizer.json", "model.safetensors")
+    encoder = tmp_path / "encoder"
+    _downloaded_model(encoder, encoder_files)
+    hub_module.install_model_cache(
+        encoder_id, encoder, revision="def456", cache_dir=cache
+    )
+
+    gemma = cache / "models--google--gemma-4-E2B-it" / "snapshots" / "abc123"
+    assert sorted(path.name for path in gemma.iterdir()) == sorted(GEMMA_FILES)
+    encoder_snapshot = (
+        cache / "models--sentence-transformers--all-MiniLM-L6-v2" / "snapshots" / "def456"
+    )
+    assert (encoder_snapshot / "model.safetensors").is_file()
+
+
+def test_installing_from_the_snapshot_itself_changes_nothing(hub_module, tmp_path):
+    """The source folder may be the snapshot, and then there is nothing to do.
+
+    The file is already where it belongs. Unlinking it and then linking it
+    back would leave nothing behind.
+    """
+    cache = tmp_path / "hub"
+    source = _downloaded_model(tmp_path / "downloaded")
+    snapshot = hub_module.install_model_cache(
+        GEMMA_ID, source, revision="abc123", cache_dir=cache
+    )
+
+    hub_module.install_model_cache(GEMMA_ID, snapshot, revision="abc123", cache_dir=cache)
+
+    for name in GEMMA_FILES:
+        assert (snapshot / name).read_text(encoding="utf-8") == (
+            f"the contents of {name}\n"
+        )
+
+
+def test_the_report_names_the_files_that_belong_to_another_model(
+    monkeypatch, tmp_path, capsys
+):
+    """The tool has to say that the extra files were left alone.
+
+    Otherwise a file left in the cache root looks like a file that was
+    installed, and the next model to be installed finds it and installs it as
+    its own.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+    (cache / "vocab.json").write_text("the vocabulary of another model\n", "utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "install_model_cache.py",
+            "--model-id",
+            GEMMA_ID,
+            "--source",
+            str(cache),
+            "--revision",
+            "abc123",
+            "--cache-dir",
+            str(cache),
+        ],
+    )
+
+    status = _install_script().main()
+    captured = capsys.readouterr()
+
+    assert status == 0
+    assert "vocab.json" in captured.err
+    assert "folder of its own" in captured.err
+
+
+def test_the_tool_says_that_the_uploaded_files_were_moved(
+    monkeypatch, tmp_path, capsys
+):
+    """The tool has to say what it did with the loose files.
+
+    A file left in the cache root is not found by the loader, and the reader
+    of the log has to be able to tell that the files were placed.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "install_model_cache.py",
+            "--model-id",
+            GEMMA_ID,
+            "--source",
+            str(cache),
+            "--revision",
+            "abc123",
+            "--cache-dir",
+            str(cache),
+        ],
+    )
+
+    status = _install_script().main()
+    captured = capsys.readouterr()
+
+    assert status == 0
+    assert "moved" in captured.out
+    assert "the cache root" in captured.out
+
+
+def test_the_cache_root_is_recognised_as_inside_the_cache(hub_module, tmp_path):
+    """The test of the case, so the behaviour it guards is anchored."""
+    cache = tmp_path / "hub"
+    outside = tmp_path / "downloaded"
+
+    assert hub_module.source_is_inside_cache(cache, cache_dir=cache)
+    assert not hub_module.source_is_inside_cache(outside, cache_dir=cache)
+
+
+def test_running_the_tool_twice_on_the_cache_root_succeeds(monkeypatch, tmp_path, capsys):
+    """The second run has to be a success, not an error.
+
+    After the first run there is nothing left in the cache root to install,
+    and the cache is complete. The tool has to say so and exit cleanly,
+    because a reader of the log who sees a failure has to look for one.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "install_model_cache.py",
+            "--model-id",
+            GEMMA_ID,
+            "--source",
+            str(cache),
+            "--revision",
+            "abc123",
+            "--cache-dir",
+            str(cache),
+        ],
+    )
+
+    first = _install_script().main()
+    capsys.readouterr()
+    second = _install_script().main()
+    captured = capsys.readouterr()
+
+    assert first == 0
+    assert second == 0
+    assert "already in place" in captured.out
+    assert "MISSING" not in captured.out
+
+
+def test_a_folder_holding_a_cache_directory_installs_only_the_model_files(
+    hub_module, tmp_path
+):
+    """A cache directory in the download folder is not part of the download.
+
+    The folder may be a copy of the cache, or a folder that already holds one
+    model while another is being installed. Reading it back in would install
+    one model inside the snapshot of another.
+    """
+    source = _downloaded_model(tmp_path / "downloaded")
+    nested = source / "models--someone--else" / "snapshots" / "deadbeef"
+    nested.mkdir(parents=True)
+    (nested / "config.json").write_text("another model's config\n", encoding="utf-8")
+
+    snapshot = hub_module.install_model_cache(
+        GEMMA_ID, source, revision="abc123", cache_dir=tmp_path / "hub"
+    )
+
+    assert not (snapshot / "models--someone--else").exists()
+    assert sorted(path.name for path in snapshot.iterdir()) == sorted(GEMMA_FILES)
+
+
+def test_the_revision_the_cache_already_records_is_kept(hub_module, tmp_path, monkeypatch):
+    """A second run must not point the cache at a revision it does not have.
+
+    The revision comes from the reference file the first run wrote. Without
+    it, a run that cannot reach the Hub writes a local name, and the loader
+    then looks for a directory that does not exist. The failure is the same
+    as an empty cache, which is the mistake this whole path exists to avoid.
+    """
+    cache = tmp_path / "hub"
+    _downloaded_model(cache)
+    hub_module.install_model_cache(GEMMA_ID, cache, revision="abc123", cache_dir=cache)
+
+    # The Hub cannot be reached, so the revision can only come from the cache.
+    monkeypatch.setattr(hub_module, "hub_main_sha", lambda *args, **kwargs: None)
+
+    hub_module.install_model_cache(GEMMA_ID, cache, cache_dir=cache)
+
+    reference = cache / "models--google--gemma-4-E2B-it" / "refs" / "main"
+    assert reference.read_text(encoding="utf-8") == "abc123"
+    assert (cache / "models--google--gemma-4-E2B-it" / "snapshots" / "abc123").is_dir()

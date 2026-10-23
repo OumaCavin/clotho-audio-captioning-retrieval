@@ -520,6 +520,11 @@ loads the model and then fails at the first generated caption.
 The `1_Pooling/config.json` of the sentence encoder is a file in a
 subdirectory, and it has to arrive at that same relative path.
 
+**Give each model a folder of its own.** The file names are not unique across
+models: all four checkpoints here have a `config.json`, and three of them have
+a `tokenizer.json`. A folder holding the files of two models cannot say which
+is which, so the one uploaded last would be installed as both.
+
 **Where to put them.** Upload each checkpoint into a folder of its own, on
 scratch, and let the installer lay the cache out:
 
@@ -573,6 +578,33 @@ library rather than by reading about it:
 
 Either mistake produces the same error as an empty cache, four minutes into
 the job, which points at the network rather than at the layout.
+
+**If the upload lands on the cache root.** The cache root is
+`$HUGGINGFACE_HUB_CACHE`, which on this cluster is
+`/home/couma/scratch/clotho_retrieval/cache/huggingface/hub`. That is the
+right place to put the weights and the wrong place to leave them: the loader
+looks for a model under `models--<repository>/`, so a file sitting loose in
+the cache root is not found at all. The installer accepts the cache root as
+the source folder, and in that case
+
+- the files are **moved** into the snapshot rather than linked, so one name
+  does not end up standing for two things. A link would mean that a later
+  upload overwriting the loose file rewrote the installed model as well;
+- only the files this model reads are taken, so the files of another model are
+  left where they are, and the tool names them;
+- the models already installed are not read back in as if they were the
+  download, so a second run does not copy the cache into itself.
+
+Running the installer twice is safe: the second run finds nothing left to
+install, finds the cache already complete, and exits cleanly.
+
+```bash
+# the upload landed on the cache root itself
+python scripts/install_model_cache.py \
+  --model-id google/gemma-4-E2B-it \
+  --source "$HUGGINGFACE_HUB_CACHE" \
+  --revision 3e22461f65e89153144f8adb70e3b8c2cc9845a7
+```
 
 ### What the job does when the weights are missing
 

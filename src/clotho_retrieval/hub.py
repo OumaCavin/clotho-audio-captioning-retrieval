@@ -600,18 +600,83 @@ def resolve_install_revision(
     return LOCAL_REVISION, "a local name, because the Hub could not be reached"
 
 
-def _collect_model_files(source: Path) -> dict[str, Path]:
+def _absolute(path: Path) -> Path:
+    """The path written out, without resolving the symbolic links in it.
+
+    Resolving the links would move a linked file out of the directory that
+    holds it, and the exclusions below are about directories, so the links are
+    deliberately left alone.
+    """
+    return Path(os.path.normpath(os.path.abspath(str(path))))
+
+
+def _is_inside(path: Path, root: Path) -> bool:
+    """Whether a path lies inside a directory. A directory is inside itself."""
+    try:
+        path.relative_to(root)
+    except ValueError:
+        return False
+    return True
+
+
+def cache_model_dirs(source: Path) -> list[Path]:
+    """The cache directories that sit inside a folder.
+
+    A cache root holds one directory per model, and those directories are the
+    OUTPUT of an installation rather than its input. Collecting them as input
+    would copy the cache into itself, and a second run would copy the copy.
+    """
+    return [path for path in sorted(source.glob("models--*")) if path.is_dir()]
+
+
+def cache_exclusions(
+    source: Path, model_id: str, *, cache_dir: Path | None = None
+) -> list[Path]:
+    """The directories in a folder that hold cache entries rather than files.
+
+    This is what keeps an installation run against the cache root itself from
+    reading the models that are already installed back in as if they were the
+    download.
+    """
+    excluded = cache_model_dirs(source)
+    root = (Path(cache_dir) if cache_dir else hub_cache_root()) / (
+        "models--" + model_id.replace("/", "--")
+    )
+    if not any(_absolute(item) == _absolute(root) for item in excluded):
+        excluded.append(root)
+    return excluded
+
+
+def source_is_inside_cache(source: Path, *, cache_dir: Path | None = None) -> bool:
+    """Whether a folder sits inside the cache it would be installed into.
+
+    This is the case where an upload was copied straight onto the cache root
+    instead of into a folder of its own, and it has to be handled differently
+    from a download that is waiting somewhere else.
+    """
+    root = Path(cache_dir) if cache_dir else hub_cache_root()
+    return _is_inside(_absolute(Path(source)), _absolute(root))
+
+
+def collect_model_files(
+    source: Path, *, exclude: Sequence[Path] = ()
+) -> dict[str, Path]:
     """The files in a downloaded folder, keyed by their path inside it.
 
     The revision markers are left out: they say which commit the files came
-    from and are not part of the model.
+    from and are not part of the model. The excluded directories are left out
+    for a different reason: they are cache entries, not model files.
     """
+    excluded = [_absolute(item) for item in exclude]
     found: dict[str, Path] = {}
     for path in sorted(source.rglob("*")):
         if not path.is_file():
             continue
         relative = path.relative_to(source).as_posix()
         if relative in _REVISION_MARKERS:
+            continue
+        resolved = _absolute(path)
+        if any(_is_inside(resolved, item) for item in excluded):
             continue
         found[relative] = path
     return found
@@ -627,6 +692,8 @@ def _place_file(source_file: Path, target: Path, *, link_mode: str) -> None:
     """
     target.parent.mkdir(parents=True, exist_ok=True)
     if target.exists() or target.is_symlink():
+        if _absolute(target) == _absolute(source_file):
+            return
         target.unlink()
 
     if link_mode == "move":
@@ -642,6 +709,18 @@ def _place_file(source_file: Path, target: Path, *, link_mode: str) -> None:
         os.link(source_file, target)
     except OSError:
         shutil.copy2(source_file, target)
+
+
+def _existing_revision(root: Path) -> str | None:
+    """The revision a cache already records, if it records one."""
+    reference = root / "refs" / "main"
+    if not reference.is_file():
+        return None
+    try:
+        text = reference.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text or None
 
 
 def install_model_cache(
@@ -665,6 +744,13 @@ def install_model_cache(
     content is read verbatim. A newline becomes part of the revision name,
     and the directory it names does not exist.
 
+    A folder that is itself inside the cache is handled specially, because
+    that is where an upload lands when the weights are copied straight onto
+    the cache root. The installed models in it are not read back in as if
+    they were the download, the files are moved rather than linked so that
+    one name does not stand for two things, and only the files this model
+    reads are taken.
+
     Returns:
         The path of the snapshot directory the files were installed into.
     """
@@ -672,17 +758,47 @@ def install_model_cache(
     if not source.is_dir():
         raise FileNotFoundError(f"{source} is not a directory")
 
-    files = _collect_model_files(source)
-    if not files:
-        raise FileNotFoundError(f"{source} holds no files to install")
+    cache_root = Path(cache_dir) if cache_dir else hub_cache_root()
+    root = cache_root / ("models--" + model_id.replace("/", "--"))
+
+    excluded = cache_exclusions(source, model_id, cache_dir=cache_root)
+    files = collect_model_files(source, exclude=excluded)
+
+    inside_cache = source_is_inside_cache(source, cache_dir=cache_root)
+    required = set(cached_file_names(model_id))
+    if inside_cache and required:
+        # The cache root is shared by every model, and the file names are not:
+        # four of them have a config.json. Taking only the files this model
+        # reads keeps one model's files from being installed as another's.
+        kept = {name: path for name, path in files.items() if name in required}
+        files = kept
+
+    if inside_cache and revision is None:
+        # The files that are already in the cache carry their revision in the
+        # reference file, so that is where the revision comes from. Reading it
+        # also repairs a reference file that was written with a newline.
+        revision = _existing_revision(root)
 
     chosen, origin = resolve_install_revision(model_id, source, revision=revision)
     logger.info("Installing %s as revision %s (from %s)", model_id, chosen, origin)
 
-    root = (Path(cache_dir) if cache_dir else hub_cache_root()) / (
-        "models--" + model_id.replace("/", "--")
-    )
     snapshot = root / "snapshots" / chosen
+    if not files:
+        # Nothing to install. That is the state a cache is in after its own
+        # installation, and the answer then is the cache that is already
+        # there rather than an error.
+        if snapshot.is_dir() and any(snapshot.iterdir()):
+            logger.info("%s already holds revision %s", model_id, chosen)
+            return snapshot
+        raise FileNotFoundError(f"{source} holds no files to install")
+
+    if inside_cache and link_mode == "hardlink":
+        # The files are being relocated into the cache, not copied beside it.
+        # A link would leave a second name for the same bytes in the cache
+        # root, and an upload that overwrote that name would rewrite the
+        # installed model along with it.
+        link_mode = "move"
+
     snapshot.mkdir(parents=True, exist_ok=True)
 
     for relative, path in files.items():
