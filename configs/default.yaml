@@ -32,7 +32,9 @@ model:
   # floor is far below the representable range.
   dtype: bfloat16
   device: cuda
-  # sdpa is the only attention implementation documented for Gemma 4.
+  # sdpa is the only attention implementation documented for Gemma 4. It
+  # applies to the text decoder and the vision tower; the audio tower has no
+  # sdpa path upstream and is always loaded with eager.
   attn_implementation: sdpa
   # Set to a LoRA adapter directory to run the fine-tuned condition.
   adapter_path: null

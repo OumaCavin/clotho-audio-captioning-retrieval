@@ -66,6 +66,10 @@ class ModelConfig:
     model_id: str = GEMMA_MODEL_ID
     dtype: str = "bfloat16"
     device: str = "cuda"
+    #: Attention implementation for the text decoder and the vision tower. The
+    #: Gemma 4 audio tower has no ``sdpa`` path and is always loaded with
+    #: ``eager`` regardless of this value; see
+    #: :func:`clotho_retrieval.captioning.model.gemma_attn_implementation`.
     attn_implementation: str = GEMMA_ATTN_IMPLEMENTATION
     #: Load the adapter produced by the fine-tuning stage. Empty means the
     #: base instruction-tuned model, i.e. the zero-shot condition.

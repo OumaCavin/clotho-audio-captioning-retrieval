@@ -394,6 +394,62 @@ candidate, so pip leaves torch alone.
 same wheel. The explicit `pip install` above is the shorter path, because it
 does not resolve the whole stack again and cannot move anything else.
 
+## The audio tower has no `sdpa`, and asking for it is a hard failure
+
+Job 57908 passed the preflight, found all four checkpoints in the cache and
+found all 8,089 WAV files, and then died in the captioning stage twenty-two
+seconds in:
+
+```
+ValueError: Gemma4AudioModel does not support an attention implementation through
+torch.nn.functional.scaled_dot_product_attention yet. Please request the support
+for this architecture: https://github.com/huggingface/transformers/issues/28005.
+```
+
+The traceback names `modeling_gemma4.py` and the model id, so it reads as a
+broken checkpoint. It is neither, and nothing is wrong with the cache.
+
+Gemma 4 is not one attention implementation, it is three of them. The text
+decoder and the vision tower both support `sdpa`. The audio tower does not:
+upstream implements its chunked local attention by hand, never calling
+`scaled_dot_product_attention`, and says so directly by setting
+`_supports_sdpa = False` on `Gemma4AudioModel` with the comment
+
+> The chunked local attention is only implemented in eager
+
+So eager is what the audio tower uses anyway, and asking the whole model for
+`sdpa` is the anomaly rather than the safe choice. `transformers` only papers
+over this when nothing was requested at all: an explicit request for `sdpa`
+raises, and the default falls back to eager silently.
+
+The remedy is to ask for one implementation per submodel, which `transformers`
+supports when `attn_implementation` is a mapping rather than a string.
+`gemma_attn_implementation()` in `src/clotho_retrieval/captioning/model.py`
+builds that mapping:
+
+| Part | Implementation |
+|---|---|
+| the model itself | `sdpa` |
+| the text decoder | `sdpa` |
+| the vision tower | `sdpa` |
+| the audio tower | `eager` |
+
+Both loaders use it: the captioning loader in `captioning/model.py` and the
+fine-tuning loader in `finetune/train_lora.py`. The mapping is written into the
+provenance of every result file, so a caption run records which implementation
+each part of the model actually ran with.
+
+Nothing has to be reinstalled and nothing has to be downloaded again. The
+weights, the dataset and the environment are all in place; only the code
+changed:
+
+```bash
+cd ~/clotho_retrieval_workspace
+git pull origin main
+source ~/scratch/clotho_retrieval/chui_env.sh
+sbatch run_pipeline_chui.sh
+```
+
 ## The stages
 
 `run_pipeline_chui.sh` runs these in order. Each one is skipped when its

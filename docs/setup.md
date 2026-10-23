@@ -200,6 +200,31 @@ both from the same CUDA index, `scripts/verify_environment.py` imports the
 Gemma 4 processor by name, and `check_dependency_versions()` reports a
 missing `torchvision` before the model is loaded rather than during it.
 
+### Gemma 4's three parts do not all support the same attention
+
+Gemma 4 is not one attention implementation, it is three of them. The text
+decoder and the vision tower support `sdpa`. The audio tower does not, and
+upstream says so by setting `_supports_sdpa = False` on `Gemma4AudioModel`,
+with the comment that the chunked local attention is only implemented in
+eager.
+
+Asking the whole model for `sdpa` therefore fails while the audio tower is
+being built, before a single weight is loaded:
+
+```
+ValueError: Gemma4AudioModel does not support an attention implementation through
+torch.nn.functional.scaled_dot_product_attention yet.
+```
+
+The error names the architecture rather than the configuration that caused it,
+so it reads as a broken checkpoint rather than as a setting. The loaders ask
+for one implementation per submodel instead: `sdpa` for the text decoder and
+the vision tower, `eager` for the audio tower.
+
+`attn_implementation` in the configuration file sets the implementation for the
+parts that support more than one. The audio tower ignores it, because it
+supports nothing else.
+
 ### The version floors are requirements, not suggestions
 
 ```

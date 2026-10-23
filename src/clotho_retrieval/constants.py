@@ -136,9 +136,31 @@ MIN_TRL_VERSION: Final[str] = "1.4.0"
 #: torch exactly, and 0.22.1 is the release that pairs with torch 2.7.1.
 MIN_TORCHVISION_VERSION: Final[str] = "0.22.1"
 
-#: ``sdpa`` is the only attention implementation with first-party Gemma 4
-#: coverage.
+#: Attention implementation used for the Gemma 4 text decoder and vision
+#: tower. ``sdpa`` is the only implementation with first-party Gemma 4 coverage
+#: for those two parts. It is *not* usable for the audio tower; see
+#: :data:`GEMMA_AUDIO_ATTN_IMPLEMENTATION`.
 GEMMA_ATTN_IMPLEMENTATION: Final[str] = "sdpa"
+
+#: Attention implementation forced onto the Gemma 4 audio tower.
+#:
+#: The audio tower has no ``sdpa`` path. Upstream implements its chunked local
+#: attention by hand -- it never calls
+#: ``torch.nn.functional.scaled_dot_product_attention`` -- and says so directly
+#: by setting ``_supports_sdpa = False`` on ``Gemma4AudioModel`` with the
+#: comment "The chunked local attention is only implemented in eager". Asking
+#: the whole model for ``sdpa`` therefore fails while the audio tower is being
+#: built, long before a single weight is loaded or a second of GPU time is
+#: spent. Eager is the only implementation the audio tower supports.
+GEMMA_AUDIO_ATTN_IMPLEMENTATION: Final[str] = "eager"
+
+#: The sub-config names that ``transformers`` uses to dispatch an attention
+#: implementation per submodel. The empty string names the model itself.
+GEMMA_ATTN_SUBCONFIGS: Final[tuple[str, ...]] = (
+    "text_config",
+    "vision_config",
+    "audio_config",
+)
 
 #: Resampling method passed to librosa. The Gemma 4 audio front-end is trained
 #: on Fourier-method resampling; default (soxr_hq) resampling measurably

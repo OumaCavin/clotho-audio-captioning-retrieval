@@ -21,6 +21,9 @@ from typing import Any
 
 from ..config import ModelConfig
 from ..constants import (
+    GEMMA_ATTN_IMPLEMENTATION,
+    GEMMA_ATTN_SUBCONFIGS,
+    GEMMA_AUDIO_ATTN_IMPLEMENTATION,
     GEMMA_AUDIO_INPUT_KEY,
     GEMMA_AUDIO_MASK_KEY,
     GEMMA_EXPECTED_SAMPLE_RATE,
@@ -219,6 +222,43 @@ def resolve_dtype(name: str) -> Any:
     return mapping[name]
 
 
+def gemma_attn_implementation(
+    attn_implementation: str = GEMMA_ATTN_IMPLEMENTATION,
+) -> dict[str, str]:
+    """Return the per-submodel attention implementation mapping for Gemma 4.
+
+    Gemma 4 is not one attention implementation, it is three of them, and they
+    do not have the same options. The text decoder and the vision tower both
+    support ``sdpa``. The audio tower does not: upstream implements its chunked
+    local attention by hand and sets ``_supports_sdpa = False`` on
+    ``Gemma4AudioModel``, so asking the whole model for ``sdpa`` fails while
+    the audio tower is being built::
+
+        ValueError: Gemma4AudioModel does not support an attention
+        implementation through torch.nn.functional.scaled_dot_product_attention
+        yet.
+
+    ``transformers`` can dispatch one implementation per submodel, but only if
+    it is handed a mapping rather than a string. The mapping is keyed by
+    sub-config name, and the empty key names the model itself.
+
+    Args:
+        attn_implementation: The implementation to use for the parts of the
+            model that support more than one. The audio tower ignores it.
+
+    Returns:
+        A mapping suitable for the ``attn_implementation`` argument of
+        ``from_pretrained``.
+    """
+    mapping = {"": attn_implementation}
+    for sub_config in GEMMA_ATTN_SUBCONFIGS:
+        mapping[sub_config] = attn_implementation
+    # The audio tower is the exception, and it is the whole reason this
+    # function exists rather than a bare string.
+    mapping["audio_config"] = GEMMA_AUDIO_ATTN_IMPLEMENTATION
+    return mapping
+
+
 def load_captioner(
     config: ModelConfig,
     *,
@@ -236,7 +276,14 @@ def load_captioner(
     from transformers import AutoModelForMultimodalLM, AutoProcessor
 
     dtype = resolve_dtype(config.dtype)
-    logger.info("Loading %s (dtype=%s, attn=%s)", config.model_id, config.dtype, config.attn_implementation)
+    attn = gemma_attn_implementation(config.attn_implementation)
+    logger.info(
+        "Loading %s (dtype=%s, attn=%s, audio_attn=%s)",
+        config.model_id,
+        config.dtype,
+        config.attn_implementation,
+        attn["audio_config"],
+    )
 
     processor = load_with_hub_guidance(
         lambda: AutoProcessor.from_pretrained(
@@ -253,7 +300,7 @@ def load_captioner(
             config.model_id,
             dtype=dtype,
             device_map="auto" if config.device == "cuda" else None,
-            attn_implementation=config.attn_implementation,
+            attn_implementation=attn,
             trust_remote_code=config.trust_remote_code,
             local_files_only=offline_is_enabled(),
         ),
@@ -264,6 +311,9 @@ def load_captioner(
         "model_id": config.model_id,
         "dtype": config.dtype,
         "attn_implementation": config.attn_implementation,
+        # The mapping actually handed to transformers, because the audio tower
+        # never uses the configured implementation.
+        "attn_implementation_per_submodel": dict(attn),
         "processor": processor_info,
         "adapter_path": None,
         "torch_version": torch.__version__,

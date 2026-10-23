@@ -156,7 +156,11 @@ def run_lora_finetune(
     from transformers import AutoModelForMultimodalLM, AutoProcessor
     from trl import SFTConfig, SFTTrainer
 
-    from ..captioning.model import check_dependency_versions, verify_processor
+    from ..captioning.model import (
+        check_dependency_versions,
+        gemma_attn_implementation,
+        verify_processor,
+    )
     from ..captioning.prompts import get_prompt
     from .collator import AudioCaptionCollator
     from .data import collate_split
@@ -189,7 +193,7 @@ def run_lora_finetune(
         lambda: AutoModelForMultimodalLM.from_pretrained(
             model_config.model_id,
             dtype=_resolve_dtype(model_config.dtype),
-            attn_implementation=model_config.attn_implementation,
+            attn_implementation=gemma_attn_implementation(model_config.attn_implementation),
             local_files_only=offline_is_enabled(),
         ),
         model_id=model_config.model_id,
