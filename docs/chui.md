@@ -1040,6 +1040,118 @@ Nothing has to be reinstalled for that one either. The fix is in the
 repository's own code, and the transformers release the cluster already has
 is the one the code now works with.
 
+## The dataset the trainer would not accept
+
+The next job got further still. The configuration was built, the 3,839
+development clips and the 1,045 validation clips were decoded into 19,195 and
+5,225 training records, the 1,951 weight tensors were loaded, the adapter was
+wrapped around the text decoder, and then the stage died:
+
+```
+TypeError: `train_dataset` must be a `Dataset` or `IterableDataset`, got `AudioCaptionDataset`.
+```
+
+Nothing in the repository was wrong this time either. TRL added the check in
+1.10.0:
+
+| trl | `SFTTrainer` and the training set |
+|---|---|
+| 1.9.x and earlier | anything with a length was accepted |
+| 1.10.0 and later | a `datasets.Dataset` or a `datasets.IterableDataset`, and nothing else |
+
+The repository's floor is `trl >= 1.4.0` with no upper bound, on purpose, so
+the cluster installed a release with the check, and the trainer refused the
+in-memory list of records the repository builds.
+
+The obvious fix, writing the records into Arrow, does not work here. Each of
+the five captions of a clip carries its own reference to the waveform, and
+Arrow copies what it stores: the development split is about 5.6 GB of audio
+once, and roughly 28 GB if every caption carries its own copy.
+
+Three designs were tried against the real trainer before one was chosen, and
+two of them died in ways that a reading of the source would not have shown:
+
+| Design | What happened |
+|---|---|
+| a `datasets.IterableDataset` subclass | it died at the first epoch with `AttributeError: ... has no attribute '_epoch'`, because the library sets that attribute in its own constructor |
+| `Dataset.from_generator` | it materialised the records into Arrow, which is the 28 GB problem again |
+| an Arrow table of record indices, with the collator resolving the index | it constructed, shuffled, counted its steps correctly and trained |
+
+The third one is what the repository does now. The trainer is handed an Arrow
+table of record indices:
+
+```python
+trainer_train_dataset = dataset.to_hf_dataset()
+trainer_eval_dataset = (
+    eval_dataset.to_hf_dataset(offset=len(dataset)) if eval_dataset is not None else None
+)
+```
+
+and the collator resolves each index back to the record in the in-memory
+store:
+
+```python
+def _resolve(self, feature: Mapping[str, Any]) -> Mapping[str, Any]:
+    if "messages" in feature:
+        return feature
+    index = feature.get(RECORD_INDEX_COLUMN)
+    ...
+    return self.records[int(index)]
+```
+
+The evaluation rows are numbered after the training rows, so the two datasets
+share one store without overlapping.
+
+### The second failure, hiding behind the first
+
+Behind the type check there was a second one, and it would have cost the
+seven minutes the first one did. TRL 1.16 counts the tokens of every batch to
+report a throughput figure, and refuses a batch that carries neither an
+attention mask nor position ids:
+
+```
+ValueError: Expected 'attention_mask' or 'position_ids' in inputs.
+```
+
+Gemma 4's processor emits the mask, so this only fires for a processor that
+does not. The collator now guarantees the mask on every batch. It builds one
+from the padding id when the processor does not supply it, and refuses to
+guess when the padding token and the end-of-sequence token are the same id,
+because such a mask would hide real end-of-sequence tokens and the run would
+fail later with a loss that never moves.
+
+### What the test looks like
+
+`tests/test_finetune_dataset_contract.py` fits a real `SFTTrainer` to the
+dataset the repository builds and runs an epoch on it, with a tiny model
+standing in for Gemma 4. A stand-in for the trainer could not have caught
+either failure: the type check and the token count both live in the library.
+
+The test fails with the exact message the cluster produced when the fix is
+reverted:
+
+```
+TypeError: `train_dataset` must be a `Dataset` or `IterableDataset`, got `AudioCaptionDataset`.
+```
+
+### Nothing has to be reinstalled
+
+```bash
+cd ~/clotho_retrieval_workspace
+git pull origin main
+source ~/scratch/clotho_retrieval/chui_env.sh
+sbatch run_pipeline_chui.sh
+```
+
+The dataset and the zero-shot captions are already on disk, so the job skips
+those two stages. The fine-tune stage runs again, because the crash happened
+before the adapter was written and
+`runs/gemma4-e2b-lora/adapter_config.json` is not there.
+
+Nothing has to be reinstalled for that one either. The fix is in the
+repository's own code, and the TRL release the cluster already has is the one
+the code now works with.
+
 ## The stages
 
 `run_pipeline_chui.sh` runs these in order. Each one is skipped when its
@@ -1521,6 +1633,8 @@ possible.
 | `ValueError: Setting tune_audio_encoder is not supported` | Gemma 4 wraps every tower projection in `Gemma4ClippableLinear`, an `nn.Module` wrapper that PEFT cannot wrap | the towers stay frozen; leave `tune_audio_encoder` and `tune_vision_encoder` false |
 | `AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'` in the fine-tune stage | the constructor stored the tokenizer as `self.tokenizer` and then read it back as `self._tokenizer`, and the collator had no test at all | fixed: the constructor reads the attribute it stores, and `tests/test_finetune_collator.py` covers it; pull the current code and resubmit |
 | `AttributeError: 'TrainingOutcome' object has no attribute 'final_loss'` in the fine-tune stage | the summary asked the outcome for three names it does not have, so the crash landed after the training had finished and the adapter was already written | fixed: the summary reads `train_loss` and the outcome's own `cost`; pull the current code and resubmit |
+| ``TypeError: `train_dataset` must be a `Dataset` or `IterableDataset`, got `AudioCaptionDataset`.`` in the fine-tune stage | TRL 1.10.0 added a type check to `SFTTrainer`, and the floor is `trl >= 1.4.0` with no upper bound, so the cluster installed a release that refuses a plain in-memory list of records | fixed: the trainer is handed an Arrow table of record indices and the collator resolves each index back to the record in the in-memory store, so the audio is never copied into Arrow; pull the current code and resubmit |
+| ``ValueError: Expected 'attention_mask' or 'position_ids' in inputs.`` in the fine-tune stage | TRL 1.16 counts the tokens of every batch to report a throughput figure and refuses a batch that carries neither an attention mask nor position ids | fixed: the collator guarantees an attention mask on every batch, and refuses to guess one when the padding token and the end-of-sequence token are the same id; pull the current code and resubmit |
 | The summary log says a stage FAILED but not why | Slurm sends stdout and stderr to two files, and the traceback was only in the second one | fixed: the summary log now carries the traceback, and each stage keeps its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`; for an older job, `tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.err` |
 | A captioning run started again at the first clip | the stage saved nothing until the end, so a failure near the end of 1,045 clips threw away all of it | fixed: the stage writes a checkpoint after every batch and resumes from it; a checkpoint under different settings is ignored rather than reused |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |

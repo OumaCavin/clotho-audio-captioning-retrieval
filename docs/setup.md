@@ -320,6 +320,40 @@ the installed `trl.SFTConfig` before it is built, so a field that a release
 has dropped fails in the first second with a message that names the field,
 the library and the installed version.
 
+The same choice has since cost a job for the same reason. TRL 1.10.0 added a
+type check to `SFTTrainer` that refuses anything which is not a
+`datasets.Dataset` or a `datasets.IterableDataset`, and the cluster installed
+a release with that check:
+
+```
+TypeError: `train_dataset` must be a `Dataset` or `IterableDataset`, got `AudioCaptionDataset`.
+```
+
+The repository's records are an in-memory list, because each of the five
+captions of a clip carries its own reference to the waveform and Arrow would
+copy it every time: the development split is about 5.6 GB of audio once, and
+roughly 28 GB if every caption carries its own copy. The trainer is therefore
+handed an Arrow table of record indices, and the collator resolves each index
+back to the record in the in-memory store. The records stay out of Arrow and
+the trainer gets the type it asks for.
+
+A release can also add a requirement rather than remove a field. TRL 1.16
+counts the tokens of every batch to report a throughput figure, and refuses a
+batch that carries neither an attention mask nor position ids:
+
+```
+ValueError: Expected 'attention_mask' or 'position_ids' in inputs.
+```
+
+The collator now guarantees an attention mask on every batch. It builds one
+from the padding id when the processor does not supply it, and refuses to
+guess when the padding token and the end-of-sequence token are the same id,
+because such a mask would hide real end-of-sequence tokens.
+
+Both are covered by `tests/test_finetune_dataset_contract.py`, which fits a
+real `SFTTrainer` to the dataset the repository builds and runs an epoch on
+it. A test that used a stand-in for the trainer could not have caught either.
+
 ## Hardware
 
 | Stage | Minimum | Comfortable |
@@ -385,6 +419,8 @@ gates. It is one now.
 | `AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'` when the fine-tune stage starts | the constructor stored the tokenizer as `self.tokenizer` and then read it back as `self._tokenizer`, and the collator had no test at all | the constructor reads the attribute it stores, and `tests/test_finetune_collator.py` covers the constructor, the marker lookup and the masking |
 | `AttributeError: 'TrainingOutcome' object has no attribute 'final_loss'` after the fine-tune has trained | the summary asked the outcome for `final_loss`, `wall_clock_s` and `cost_usd`, none of which it has, so the crash landed after the training had finished and the adapter was already written | the summary reads `train_loss` and the outcome's own `cost`; the test uses a real outcome object, because a stand-in only knows the names its author thought of |
 | `TypeError: SFTConfig.__init__() got an unexpected keyword argument 'warmup_ratio'` when the fine-tune stage starts | transformers deprecated `TrainingArguments.warmup_ratio` across the 5.x line and removed it in 5.15.0. TRL's `SFTConfig` inherits every `TrainingArguments` field, so it went with it, and the floor has no upper bound | the repository keeps `warmup_ratio` in its own configuration and translates it to `warmup_steps` at the boundary; every field is checked against the installed `SFTConfig` before the configuration is built, so a field a release has dropped fails in a second rather than at the end of the stage |
+| ``TypeError: `train_dataset` must be a `Dataset` or `IterableDataset`, got `AudioCaptionDataset`.`` when the fine-tune stage starts | TRL 1.10.0 added a blanket type check to `SFTTrainer`, and the floor is `trl >= 1.4.0` with no upper bound, so the cluster installed a release that refuses a plain in-memory list of records | the trainer is handed an Arrow table of record indices and the collator resolves each index back to the record in the in-memory store, so the audio is never copied into Arrow once per caption |
+| ``ValueError: Expected 'attention_mask' or 'position_ids' in inputs.`` when the fine-tune stage starts | TRL 1.16 counts the tokens of every batch to report a throughput figure and refuses a batch that carries neither an attention mask nor position ids | the collator guarantees an attention mask on every batch, and refuses to guess one when the padding token and the end-of-sequence token are the same id, because that mask would hide real tokens |
 | Scores look plausible but the gallery is wrong | Protocol A numbers quoted as Protocol B | the protocol string is recorded in every result file |
 
 The last one produces no error at all. It is the reason every result file carries
