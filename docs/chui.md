@@ -473,67 +473,124 @@ innocent, and the arithmetic is the reason.
 Clotho is released as 16-bit PCM at 44.1 kHz and the Gemma 4 front-end wants
 16 kHz, so every clip is resampled on the way in. A resampler reconstructs a
 *bandlimited* signal, and the reconstruction of a signal with a discontinuity
-rings. That ringing is Gibbs overshoot, and its height is proportional to the
-size of the **jump**, not to the peak of the clip. The overshoot of an ideal
-sinc is about 9.6% of the jump, and the largest jump a signal bounded in
-[-1, 1] can contain is 2.0, which puts the ceiling near 1.192.
+rings. That ringing is proportional to the size of the **jump**, not to the
+peak of the clip, and a recording has many jumps rather than one.
 
-Measured, on real 16-bit files:
+The first fix clipped the waveform and let the run continue. Job 57928 then
+got 160 clips in and died on the 161st:
+
+```
+ValueError: data/clotho/evaluation/driveaway.wav has a peak of 1.368, past
+the 1.25 that resampling can explain. The samples were probably never divided
+by 32768.
+```
+
+That diagnosis was wrong. The file is a perfectly ordinary released clip and
+the number was the resampler's, as it had been for every other clip.
+
+### The ceiling that was wrong, and why
+
+The old code raised on a resampled peak above 1.25 and justified it with a
+measured ceiling of 1.192: the ringing of a reconstruction filter is bounded
+by the largest jump a signal bounded in [-1, 1] can contain, which is 2.0, and
+2.0 multiplied by the filter's overshoot lands near 1.192.
+
+The bound is right about **one jump in an otherwise clean signal** and wrong
+about a recording, because the ringing of a real clip is the sum of the
+ringing of every discontinuity in it. The measurement that produced 1.192
+tested clean shapes -- a tone, a click, a step, a square wave -- and a
+recording is none of those. Sweeping signals that are bounded in [-1, 1] but
+are not clean gives a much higher envelope:
 
 | Signal | Peak after resampling |
 |---|---|
-| a clean 1 kHz tone | 1.0000, no overshoot at all |
-| a full-scale click | 1.0649 |
-| a full-scale step | 1.1568 |
+| random ±1, i.e. full-scale white | 1.7633 |
+| random uniform in [-1, 1] | 1.2747 |
 | a full-scale square wave | 1.1923 |
+| a full-scale step | 1.1568 |
+| a full-scale impulse | 0.3628 |
 
-The 1.101 in the log falls between the click and the step, which is what a
-transient in an ordinary recording produces.
+And the released audio itself:
 
-The file cannot be responsible, and this is the part worth being certain
-about. A 16-bit PCM sample is an integer in [-32768, 32767] and `soundfile`
-divides it by 32768, so the largest value any 16-bit file can decode to is
-0.99997. Over 200 random 16-bit files the worst peak was exactly 1.000000.
-**Every peak above 1.0 that appears after resampling came from the
-resampler, never from the file.**
+| File | Decoded peak | Peak after resampling |
+|---|---|---|
+| `driveaway.wav` | 1.000000 | 1.368388 |
+| `driveaway.wav`, resampled with `soxr_hq` | 1.000000 | 1.431643 |
 
-Changing the resampler would not have helped either, which is the reason the
-default was left alone. All of them overshoot:
+`driveaway.wav` is `PCM_16`, 44.1 kHz, mono, 930,887 frames. Its samples never
+leave [-1, 1]; the peak of the file is exactly 1.000000, because the release
+is clipped at full scale. The 1.368 is the resampler's, and `soxr_hq` makes
+it worse rather than better.
 
-| Resampler | Peak of a full-scale square wave |
-|---|---|
-| `scipy` | 1.1923 |
-| `fft` | 1.1923 |
-| `soxr_vhq` | 1.1903 |
-| `soxr_hq` | 1.1895 |
-| `polyphase` | 1.1862 |
+**No ceiling on the resampled peak can tell a resampling artefact from a
+decoding bug, because the two overlap.** A limit of 1.25 sits inside the
+range that ordinary released material produces, so it fires on innocent files
+and the message it produces names a fault that is not there.
 
-`soxr` overshoots slightly *more* than `scipy`, so the "default resampling
-degrades the captions" note in `constants.py` is about the resampling
-fidelity, not about the range.
+The real run says the same thing from the other side. The 49 clips that job
+57928 measured before it reached `driveaway.wav` had resampled peaks from
+1.0009 to 1.2463, with a median of 1.0680. The old limit was 0.004 above the
+largest of them. It was not a limit with room to spare; it was a limit that
+had not been reached yet.
 
 ### The fix
 
-The loader now brings the waveform back inside the range the model accepts,
-and does it in the way that changes as little as possible. A **clip** touches
-only the handful of samples the ringing pushed out of range; a rescale would
-multiply the whole waveform and change the loudness of the recording, which
-is part of what distinguishes one recording from another. On a full-scale
-click the clip changes exactly one sample out of 48,000, and the RMS moves by
-0.18% against the 6.1% a rescale would cause.
+The ceiling moves. It now sits on the **decoded file**, before the resampler
+touches it, and it is keyed on the file's sample subtype rather than on a
+guessed number.
 
-The two failure modes stay separate. An overshoot that a resampler can
-explain is clipped and logged. A peak beyond
-`AUDIO_OVERSHOOT_LIMIT = 1.25` is raised, because that is not an artefact: it
-means the samples were never divided by 32768, and clipping it would hide a
-genuine decoding bug. The limit sits above the worst peak any of the
-resamplers can produce (1.196) and below the smallest peak a decode bug can
-produce (2.0, which is what an int16 array divided by 2**14 looks like).
+A file with an integer subtype (`PCM_S8`, `PCM_U8`, `PCM_16`, `PCM_24`,
+`PCM_32`) is scaled into [-1, 1] by `soundfile` when it is decoded, so it
+cannot decode past full scale however it is read. A peak above 1.0 in one of
+them means the samples were never scaled, which is a broken decode, and it is
+raised rather than clipped. This check needs no guessed number at all: the
+subtype is the proof.
+
+A floating-point file has no such guarantee. It may hold a recording mastered
+above full scale, which is clipped, or raw integers that were never scaled,
+which is a broken decode. The two are separated by
+`AUDIO_DECODE_CEILING = 2.0`, which sits above any recording and at or below
+the smallest peak either classic bug produces: samples that were never divided
+by 32768 decode to 32767, and samples divided by 2**14 rather than 2**15
+decode to exactly 2.0.
+
+**After the resampling, nothing is raised.** A resampled peak is the
+resampler's doing and says nothing about the file it came from, so it is
+clipped and logged, and the log says which of the two it was:
+
+```
+Clipping data/clotho/evaluation/driveaway.wav back to full scale: the
+resampler pushed the peak to 1.3684.
+```
+
+The correction applied to the waveform is still a **clip** rather than a
+rescale. A rescale would move the level of the clip, and the level is part of
+what distinguishes one recording from another. A clip touches only the handful
+of samples the ringing pushed out of range and leaves the rest bit for bit
+unchanged.
 
 `assert_gemma_compatible()` keeps its teeth. The loader now guarantees the
 range, so the check is a backstop for audio that reaches the model by another
 route, and it still rejects an out-of-range waveform rather than trusting the
 loader.
+
+### Measuring the range instead of assuming it
+
+Every number above came from a measurement, and the measurement is a script in
+the repository, so the numbers can be re-checked against whatever audio is on
+disk:
+
+```bash
+python scripts/audit_audio_range.py --root data/clotho --split evaluation
+python scripts/audit_audio_range.py --audio-dir data/clotho/evaluation \
+    --json reports/audio_range_evaluation.json
+```
+
+It reports the decoded peak and the resampled peak of every file separately,
+the subtype counts, how many files sit above each of 1.0, 1.25, 1.5 and 2.0
+on each of the two measures, and the worst offenders by name. The two
+distributions are kept apart deliberately: they are different quantities, and
+conflating them is what produced the wrong diagnosis in the first place.
 
 Nothing has to be reinstalled and nothing has to be downloaded again:
 
@@ -1036,7 +1093,9 @@ possible.
 | `LocalEntryNotFoundError` after installing the weights by hand | the reference file and the snapshot directory name do not agree, or the reference file has a trailing newline, so it names a directory that does not exist | install with `scripts/install_model_cache.py`, which writes both from the same string; if the cache was made by hand, write the reference with `printf` and not with `echo` |
 | `FileNotFoundError` for a WAV file in the fine-tune stage | the validation audio is missing, and the dataset stage only checked two splits | fetch the whole dataset on the login node; the stage now checks all three splits |
 | `ValueError: Waveform peak is 1.101; expected values in [-1, 1]` in the captioning stage | the resampler rings at a discontinuity and pushes the waveform past full scale; a 16-bit file cannot exceed 0.99997, so the overshoot is the resampler's | fixed in the loader, which clips the overshoot back into range and logs it; pull the current code and resubmit |
-| `ValueError: ... has a peak of 2.000, past the 1.25 that resampling can explain` | the samples were never divided by 32768, so the file is not 16-bit PCM | this one is a genuine decoding bug and is raised on purpose; check the file and the decoder rather than clipping it |
+| `ValueError: ... has a peak of 1.368, past the 1.25 that resampling can explain` | this message was wrong. It came from a ceiling on the *resampled* peak, and the released `driveaway.wav` it named has a decoded peak of exactly 1.000000. A resampler can push a file that never left [-1, 1] to 1.368, and a full-scale white signal reaches 1.763, so no ceiling on the resampled peak can work | the ceiling now sits on the decoded file and is keyed on the sample subtype; the resampled waveform is clipped and never raised. Pull the current code and resubmit |
+| `ValueError: ... decoded to a peak of ..., but a PCM_16 file cannot exceed full scale` | the file's samples were never divided by their scale factor | this one is a genuine decoding bug and is raised on purpose; check the file and the decoder rather than clipping it |
+| `ValueError: ... has a peak of ..., past the 2.0 a released recording can reach` | a floating-point file whose samples were never divided by 32768, so the file is not a recording at all | this one is a genuine decoding bug and is raised on purpose; check the file and the decoder rather than clipping it |
 | `ValueError: ... is 30.00s, above the 30.0s limit` | the limit is applied after resampling, and a resampler does not return exactly the number of samples the ratio implies, so a released clip can land one sample past it | fixed in the loader, which allows `AUDIO_DURATION_TOLERANCE_S` of slack and cuts such a clip to the ceiling, which is where the model truncates it anyway; pull the current code and resubmit |
 | The summary log says a stage FAILED but not why | Slurm sends stdout and stderr to two files, and the traceback was only in the second one | fixed: the summary log now carries the traceback, and each stage keeps its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`; for an older job, `tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.err` |
 | A captioning run started again at the first clip | the stage saved nothing until the end, so a failure near the end of 1,045 clips threw away all of it | fixed: the stage writes a checkpoint after every batch and resumes from it; a checkpoint under different settings is ignored rather than reused |

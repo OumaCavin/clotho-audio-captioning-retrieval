@@ -232,17 +232,16 @@ released as 16-bit PCM at 44.1 kHz, so every clip is resampled on the way in,
 and resampling does not preserve the amplitude range of its input.
 
 A resampler reconstructs a *bandlimited* signal, and the reconstruction of a
-signal with a discontinuity rings. That ringing is Gibbs overshoot, and its
-height is proportional to the size of the jump rather than to the peak of the
-clip, so a full-scale click comes out of the resampler at 1.065 and a
-full-scale square wave at 1.192. The overshoot of an ideal sinc is about
-9.6% of the jump, and the largest jump a signal bounded in [-1, 1] can
-contain is 2.0.
+signal with a discontinuity rings. That ringing is proportional to the size of
+the jump rather than to the peak of the clip, and a recording contains many
+jumps, so their ringing adds up. The released clip `driveaway.wav` has a
+decoded peak of exactly 1.000000 and comes out of the 44.1 kHz to 16 kHz
+conversion at 1.368; a full-scale white signal reaches 1.763.
 
-The file is never responsible. A 16-bit PCM sample is an integer in
-[-32768, 32767] and `soundfile` divides it by 32768, so the largest value
-any 16-bit file can decode to is 0.99997. Every peak above 1.0 that appears
-after resampling came from the resampler.
+The file is never responsible for a peak above 1.0 that appears after
+resampling. A 16-bit PCM sample is an integer in [-32768, 32767] and
+`soundfile` divides it by 32768, so the largest value any 16-bit file can
+decode to is 0.99997.
 
 Changing the resampler does not avoid it either. `scipy`, `fft`, `soxr_hq`,
 `soxr_vhq` and `polyphase` all overshoot, and `soxr` overshoots slightly more
@@ -255,11 +254,28 @@ alone, whereas a rescale would multiply the whole waveform. Each clip is
 logged when this happens, and `summarize_split_audio()` reports how many
 reached full scale, so an audit of a run can see it.
 
-A peak beyond `AUDIO_OVERSHOOT_LIMIT = 1.25` is raised instead of clipped,
-because that is not a resampling artefact. It means the samples were never
-divided by 32768, and clipping it would hide a genuine decoding bug. The
-limit sits above the worst peak any of the resamplers can produce (1.196)
-and below the smallest peak a decode bug can produce (2.0).
+**Nothing is raised for a resampled peak.** A resampled peak is the
+resampler's doing and says nothing about the file it came from, and no
+ceiling on it can work: the released material produces peaks up to 1.368 and
+a synthetic full-scale signal reaches 1.763, so the two ranges overlap.
+
+The ceiling is on the **decoded file**, checked before the resampler touches
+it, and it is keyed on the file's sample subtype rather than on a guessed
+number. A file with an integer subtype (`PCM_16` and the rest) is scaled
+into [-1, 1] by `soundfile`, so a peak above 1.0 in one of them means the
+samples were never scaled, and that is raised. A floating-point file has no
+such guarantee: a recording mastered above full scale is clipped, and a peak
+at or above `AUDIO_DECODE_CEILING = 2.0` means the samples were never divided
+by 32768, which is raised. Both are genuine decoding bugs, and clipping them
+would hide the fault.
+
+`scripts/audit_audio_range.py` measures the range of whatever audio is on
+disk, so the numbers behind these rules can be re-checked rather than
+assumed:
+
+```bash
+python scripts/audit_audio_range.py --root data/clotho --split evaluation
+```
 
 ### The version floors are requirements, not suggestions
 
@@ -329,7 +345,9 @@ downloads.
 | Corrupted attention during training | `use_cache=False` with gradient checkpointing | leave `use_cache` at `True` |
 | PEFT raises on `Gemma4ClippableLinear` | trying to tune the audio encoder | `tune_audio_encoder: false`; leave `target_modules` unset |
 | LoRA save is unusable after training | DeepSpeed ZeRO-3 scatters the adapter shards | do not use ZeRO-3 here |
-| `ValueError: Waveform peak is 1.101; expected values in [-1, 1]` when the captioning stage starts | resampling rings at every discontinuity and pushes the peak past full scale; a 16-bit file cannot exceed 0.99997, so the overshoot is the resampler's | `load_audio()` clips it back into range and logs it; a peak past 1.25 is raised instead, because that is a decoding bug |
+| `ValueError: Waveform peak is 1.101; expected values in [-1, 1]` when the captioning stage starts | resampling rings at every discontinuity and pushes the peak past full scale; a 16-bit file cannot exceed 0.99997, so the overshoot is the resampler's | `load_audio()` clips it back into range and logs it |
+| `ValueError: ... has a peak of 1.368, past the 1.25 that resampling can explain` | this message was wrong. It came from a ceiling on the *resampled* peak, and the released clip it named has a decoded peak of exactly 1.000000 | the ceiling now sits on the decoded file and is keyed on the sample subtype; the resampled waveform is clipped and never raised |
+| `ValueError: ... decoded to a peak of ..., but a PCM_16 file cannot exceed full scale` | the file's samples were never divided by their scale factor | a genuine decoding bug, raised on purpose; check the file and the decoder rather than clipping it |
 | Scores look plausible but the gallery is wrong | Protocol A numbers quoted as Protocol B | the protocol string is recorded in every result file |
 
 The last one produces no error at all. It is the reason every result file carries
