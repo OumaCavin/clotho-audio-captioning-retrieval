@@ -39,6 +39,36 @@ carrying the three attribute names that do not exist. A stand-in only knows
 what its author thought of, so it hides exactly the mismatch it was standing
 in for. Use the real object in a test.
 
+The third finding was not a crash at all. When the cluster moved to a newer
+release of transformers, the type check reported on a line that is obviously
+right at runtime:
+
+```
+error: Argument 1 to "__call__" of "_Wrapped" has incompatible type "str | None"; expected "PreTrainedModel"
+```
+
+That is `model.to(device).eval()`, and it was the *library* that had broken
+the signature. Transformers decorates `PreTrainedModel.to` with
+`functools.wraps`, and the decorator leaves the method typed as the
+decorator's own signature instead of the one it wraps, so a type checker
+reads the call as one whose first argument must be a model. `reveal_type`
+names the culprit outright:
+
+```
+Revealed type is "functools._Wrapped[[self: _RWrapped, device: str | torch._C.device | int | None =, ...], ...]"
+```
+
+So the finding was true and the code was right, which is the awkward case: the
+answer is not to cast the call away but to ask who owns the signature. The
+library owns it, the library is free to change it, and this repository moves
+the model through a parameter typed `Any` so that the checker is never asked
+about a signature that is not ours to fix.
+`tests/test_retrieval_encoders.py` covers the behaviour with a real module.
+
+All three findings point the same way. The type check earns its place by
+finding things that are true, and a finding that looks wrong is usually a
+question about who owns the code rather than a reason to switch the check off.
+
 ## Commit messages
 
 Conventional Commits, human-readable description:
