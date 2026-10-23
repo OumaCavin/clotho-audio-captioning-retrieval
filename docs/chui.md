@@ -1152,6 +1152,187 @@ Nothing has to be reinstalled for that one either. The fix is in the
 repository's own code, and the TRL release the cluster already has is the one
 the code now works with.
 
+## The run that finished, and the record it could not write
+
+Job 57954 was the first fine-tune that ran to the end. The numbers are in
+`~/scratch/clotho_retrieval/logs/stage_finetune.log`:
+
+| | |
+|---|---|
+| training records | 19,195 (3,839 clips × 5 captions) |
+| validation records | 5,225 (1,045 clips × 5 captions) |
+| steps | 3,600 (3 epochs) |
+| wall clock | 1.048 × 10⁴ s (2 h 54 m 42 s) |
+| throughput | 5.494 records per second |
+| training loss | 1.83 |
+| evaluation loss | 1.779 |
+| mean token accuracy | 0.2635 → 0.62 |
+
+The adapter was written. The processor was written. The evaluation had run. And
+then the stage died on its last line:
+
+```
+File "src/clotho_retrieval/finetune/train_lora.py", line 114, in save
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+TypeError: Object of type PosixPath is not JSON serializable
+```
+
+### Why it happened
+
+The payload carries a copy of the training configuration, and that
+configuration declares its output directory as a `Path`:
+
+```python
+@dataclass
+class TrainConfig:
+    ...
+    output_dir: Path = Path("runs/gemma4-e2b-lora")
+```
+
+`dataclasses.asdict` copies the path object as it is, and `json.dumps` refuses
+it. The repository already knew how to make a configuration JSON-safe — the
+config loader has had a helper for it since it was written — but the outcome
+file did not use it.
+
+The failure is in the worst possible place. The file that says what the run
+cost is the last thing the stage writes, so a run that fails here has produced
+a perfectly good adapter and no record of itself.
+
+### The second failure, hiding behind the first
+
+The pipeline would have skipped the stage for ever. The fine-tune stage
+skipped on `runs/gemma4-e2b-lora/adapter_config.json`, and the adapter *was*
+there, because it is written before the outcome. The next submission would
+have printed `finetune: skipping` and carried straight on to the captioning
+stage, and `training_outcome.json` would never have existed at all.
+
+The stage now skips on the outcome file, which is the last thing it writes:
+
+```bash
+FINETUNE_MARKER="runs/gemma4-e2b-lora/training_outcome.json"
+```
+
+### The fix
+
+The helper in `config.py` became public, and it was extended to cover the
+values a configuration can hold besides a path: a set becomes a sorted list,
+and a numpy scalar or array becomes the plain Python value it stands for. The
+outcome file uses it, and so does the configuration's own `to_dict`.
+
+```python
+def json_safe(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    ...
+```
+
+`tests/test_finetune_outcome.py` builds an outcome the way the stage builds
+it, from a real `TrainConfig`, and writes it. The test fails with the exact
+message the cluster produced when the fix is reverted, and it checks the whole
+document recursively, so a new `Path`-typed field cannot reintroduce the same
+crash in the same place three GPU hours later.
+
+### The warning that was wrong
+
+Five times in the same log:
+
+```
+WARNING: Initial loss 6.74 is below the expected 10.0-20.0 range. On an
+audio sample this usually means the audio was dropped and the model trained
+as text-only.
+```
+
+The warning was wrong, and it was wrong in a way that would have been fatal to
+the project. Every number in the report depends on the fine-tuned captions
+being grounded in the audio. If the warning were right, the adapter would have
+been worthless and the whole run would have had to be repeated with a
+different collator.
+
+The reasoning runs backwards. A caption cannot be predicted from the prompt
+alone, so a run whose audio never arrived starts **higher** than one whose
+audio did: near `ln(V)`, about 12.5, rather than 6.7. A loss below the range
+is evidence that the model is already good at the task, which is exactly what
+an audio-grounded run looks like on a model that already captions audio well.
+
+The loss check now reports only a loss that is too **high**, and whether the
+audio arrived is settled by a measurement instead.
+
+### How the audio is measured
+
+The trainer counts the input tokens it has seen and reports that count as
+`num_tokens`, alongside the cumulative `epoch`. Both are cumulative, so the
+ratio of their differences gives the tokens in one training record. Nothing
+else has to be known: the batch size, the gradient accumulation factor and the
+logging interval all cancel out, so the measurement survives a change to any
+of them.
+
+A Clotho clip averages 22.8 s, which is 570 audio tokens at 40 ms per token,
+and the prompt and the caption add about a hundred more. A record without its
+audio would hold about 96.
+
+| | tokens per record | against the 570 the clips imply |
+|---|---|---|
+| job 57954 | 673 | 118 % |
+| the same run without its audio | 96 | 17 % |
+
+The two cases differ by a factor of seven, so no threshold can confuse them.
+The check runs at the end of the stage, writes its verdict into the outcome
+file, and prints one line into the log:
+
+```
+INFO: Audio grounding: 673 tokens per record, against about 570 audio tokens
+per record implied by a 22.8 s mean clip
+```
+
+A run whose records fall below 60 % of the expected span is reported, because
+that is a run that trained on the text alone.
+
+### The 16,359 warnings
+
+The same log holds 16,359 copies of this:
+
+```
+WARNING: Kwargs passed to `processor.__call__` have to be in `processor_kwargs`
+dict, not in `**kwargs`
+```
+
+One per collator call, which is 14,400 training micro-batches plus 1,962
+evaluation batches. Transformers moves a stray keyword into the processor
+arguments and warns while it does so, so the batch was never wrong; the log
+was simply unreadable, because the warning was longer than the training curve.
+
+The padding now travels the route the library asks for:
+
+```python
+batch = self.processor.apply_chat_template(
+    messages_batch,
+    tokenize=True,
+    return_dict=True,
+    return_tensors="pt",
+    processor_kwargs={"padding": True},
+)
+```
+
+The processor receives exactly what it received before. The warning does not
+appear at all.
+
+### Nothing has to be reinstalled
+
+```bash
+cd ~/clotho_retrieval_workspace
+git pull origin main
+source ~/scratch/clotho_retrieval/chui_env.sh
+sbatch run_pipeline_chui.sh
+```
+
+The dataset and the zero-shot captions are already on disk, so the job skips
+those two stages. **The fine-tune stage runs again**, and it has to: the
+adapter on disk is good, but the record of the run was never written, and the
+report quotes that record. The stage costs about three GPU hours.
+
+The next run writes `runs/gemma4-e2b-lora/training_outcome.json`, and from
+then on the stage skips on it.
+
 ## The stages
 
 `run_pipeline_chui.sh` runs these in order. Each one is skipped when its
@@ -1162,7 +1343,7 @@ kill and it will carry on from where it stopped.
 |---|---|---|
 | `dataset` | `scripts/download_clotho.py` | `data/clotho/` |
 | `caption_zero` | `scripts/run_captioning.py --config configs/zeroshot.yaml --condition zero_shot` | `results/zeroshot/captions_zero_shot_evaluation.json` |
-| `finetune` | `scripts/run_finetune.py --config configs/finetune.yaml` | `runs/gemma4-e2b-lora/` |
+| `finetune` | `scripts/run_finetune.py --config configs/finetune.yaml` | `runs/gemma4-e2b-lora/training_outcome.json` |
 | `caption_ft` | `scripts/run_captioning.py --config configs/finetune.yaml --condition fine_tuned` | `results/finetuned/captions_fine_tuned_evaluation.json` |
 | `score` | `clotho-retrieval score` | `results/caption_metrics_*.json` |
 | `retrieve` | `scripts/run_retrieval_eval.py` | `results/retrieval_summary.json` |
@@ -1635,6 +1816,9 @@ possible.
 | `AttributeError: 'TrainingOutcome' object has no attribute 'final_loss'` in the fine-tune stage | the summary asked the outcome for three names it does not have, so the crash landed after the training had finished and the adapter was already written | fixed: the summary reads `train_loss` and the outcome's own `cost`; pull the current code and resubmit |
 | ``TypeError: `train_dataset` must be a `Dataset` or `IterableDataset`, got `AudioCaptionDataset`.`` in the fine-tune stage | TRL 1.10.0 added a type check to `SFTTrainer`, and the floor is `trl >= 1.4.0` with no upper bound, so the cluster installed a release that refuses a plain in-memory list of records | fixed: the trainer is handed an Arrow table of record indices and the collator resolves each index back to the record in the in-memory store, so the audio is never copied into Arrow; pull the current code and resubmit |
 | ``ValueError: Expected 'attention_mask' or 'position_ids' in inputs.`` in the fine-tune stage | TRL 1.16 counts the tokens of every batch to report a throughput figure and refuses a batch that carries neither an attention mask nor position ids | fixed: the collator guarantees an attention mask on every batch, and refuses to guess one when the padding token and the end-of-sequence token are the same id; pull the current code and resubmit |
+| ``TypeError: Object of type PosixPath is not JSON serializable`` at the end of the fine-tune stage | the outcome file carries a copy of the training configuration, and that configuration declares its output directory as a `Path`; the record of the run is the last thing the stage writes, so the crash landed after the adapter was saved and the GPU hours were spent | fixed: the outcome is made JSON-safe before it is written; the stage now skips on the outcome file rather than on the adapter, so the run is repeated and the record exists; pull the current code and resubmit |
+| `Initial loss 6.74 is below the expected 10.0-20.0 range ... the audio was dropped` in the fine-tune stage | this warning was wrong, and it reasoned backwards: a caption cannot be predicted from the prompt alone, so a run whose audio never arrived starts *higher*, near `ln(V)`, not lower. The first real run was reported as broken five times for a loss that is what an audio-grounded run looks like | fixed: the loss check reports only a loss that is too high, and whether the audio arrived is measured from the trainer's token counts. The first real run carried 673 tokens per record against the 570 the clip durations imply, so the audio was there |
+| The log is 16,359 warnings long | transformers warns once per call when a processor argument is passed as a plain keyword rather than inside `processor_kwargs` | fixed: the padding travels inside `processor_kwargs`; the processor receives exactly what it received before and the warning does not appear |
 | The summary log says a stage FAILED but not why | Slurm sends stdout and stderr to two files, and the traceback was only in the second one | fixed: the summary log now carries the traceback, and each stage keeps its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`; for an older job, `tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.err` |
 | A captioning run started again at the first clip | the stage saved nothing until the end, so a failure near the end of 1,045 clips threw away all of it | fixed: the stage writes a checkpoint after every batch and resumes from it; a checkpoint under different settings is ignored rather than reused |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
