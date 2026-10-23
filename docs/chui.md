@@ -637,8 +637,10 @@ failure, and the failures are the ones that cost the most.
 
 Each stage now runs through a helper that tees its combined output into two
 places: the summary log, and a file of its own under
-`~/scratch/clotho_retrieval/logs/`. The last twenty-five lines of that file
-are echoed into the summary log when the stage fails.
+`~/scratch/clotho_retrieval/logs/`. The traceback of a stage therefore
+appears in the summary log itself, immediately above the line that says the
+stage failed, and the error file keeps the status the stage exited with
+together with the last twenty-five lines of the stage log.
 
 ```bash
 # the old way: the traceback is in a second file
