@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..constants import (
+    AUDIO_DURATION_TOLERANCE_S,
     AUDIO_OVERSHOOT_LIMIT,
     CLOTHO_MAX_DURATION_S,
     CLOTHO_SAMPLE_RATE,
@@ -69,17 +70,18 @@ def load_audio(
             the Gemma 4 audio front-end was trained with; the librosa default
             is measurably worse for caption quality.
         max_duration_s: Upper bound on clip length.
-        truncate_to_max: If False (default), exceeding the bound raises. Clotho
-            clips are 15-30 s, so truncation should never be needed and a
-            silent cut would hide a decoding bug.
+        truncate_to_max: If False (default), exceeding the bound by more than
+            ``AUDIO_DURATION_TOLERANCE_S`` raises. Clotho clips are 15-30 s,
+            so a clip that is genuinely longer than that is a decoding
+            problem rather than a long clip, and a silent cut would hide it.
 
     Returns:
         A 1-D float32 array.
 
     Raises:
-        ValueError: If the clip is longer than ``max_duration_s`` and
-            truncation was not requested, or if the waveform was not decoded
-            correctly.
+        ValueError: If the clip is longer than ``max_duration_s`` by more
+            than the tolerance and truncation was not requested, or if the
+            waveform was not decoded correctly.
     """
     import soundfile as sf
 
@@ -98,11 +100,24 @@ def load_audio(
     if max_duration_s is not None:
         limit = int(round(max_duration_s * sample_rate))
         if len(audio) > limit:
-            if not truncate_to_max:
+            slack = int(round(AUDIO_DURATION_TOLERANCE_S * sample_rate))
+            if len(audio) > limit + slack and not truncate_to_max:
                 raise ValueError(
                     f"{path} is {len(audio) / sample_rate:.2f}s, above the "
                     f"{max_duration_s}s limit. Clotho clips are 15-30s, so this "
                     "indicates a decoding problem rather than a genuinely long clip."
+                )
+            if len(audio) <= limit + slack:
+                # A released clip that the resampler pushed a sample or two
+                # past the ceiling. The model truncates the waveform at
+                # exactly this limit, so cutting it here changes nothing the
+                # model would not have done itself.
+                logger.warning(
+                    "%s is %.6fs, a fraction past the %.1fs limit; it is cut "
+                    "to the limit, which is where the model truncates it anyway.",
+                    path,
+                    len(audio) / sample_rate,
+                    max_duration_s,
                 )
             audio = audio[:limit]
 
@@ -242,7 +257,7 @@ def assert_gemma_compatible(audio: np.ndarray, sample_rate: int) -> None:
     if peak > 1.0 + 1e-4:
         raise ValueError(f"Waveform peak is {peak:.3f}; expected values in [-1, 1].")
     duration = audio.size / sample_rate
-    if duration > CLOTHO_MAX_DURATION_S + 1e-3:
+    if duration > CLOTHO_MAX_DURATION_S + AUDIO_DURATION_TOLERANCE_S:
         raise ValueError(
             f"Clip is {duration:.2f}s; Gemma 4 E2B is trained for at most "
             f"{CLOTHO_MAX_DURATION_S}s."

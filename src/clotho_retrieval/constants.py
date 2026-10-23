@@ -189,6 +189,24 @@ GEMMA_RESAMPLE_TYPE: Final[str] = "scipy"
 #: by 32768.
 AUDIO_OVERSHOOT_LIMIT: Final[float] = 1.25
 
+#: Slack allowed on top of the documented clip ceiling before a clip is
+#: treated as a decoding problem rather than as a released one.
+#:
+#: The limit is applied to the sample count *after* resampling, and a
+#: resampler does not return exactly the number of samples the ratio implies.
+#: A released clip of 30.00002 s at 44.1 kHz becomes 480,001 samples at
+#: 16 kHz: one sample past the limit. The message that comes out of that
+#: reads "is 30.00s, above the 30.0s limit", because the duration is
+#: rounded to two decimals, so it names a cause one level below where it
+#: points.
+#:
+#: The model truncates the waveform at exactly 480,000 samples anyway, its
+#: own feature extractor is built with ``max_length=480_000`` and
+#: ``truncation=True``, so a clip a fraction over the ceiling is cut to the
+#: ceiling and used. Only a clip that is genuinely longer than any Clotho
+#: clip is a decoding problem, and the released ones stop at 30 s.
+AUDIO_DURATION_TOLERANCE_S: Final[float] = 0.1
+
 #: E2B supports a 128K context, but a 30 s clip costs only 750 audio tokens
 #: plus a short instruction, so a captioning batch needs far less. This bound
 #: exists to stop a malformed prompt allocating an unbounded sequence.

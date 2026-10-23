@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from clotho_retrieval.constants import (
+    AUDIO_DURATION_TOLERANCE_S,
     CLOTHO_MAX_DURATION_S,
     CLOTHO_SAMPLE_RATE,
     GEMMA_EXPECTED_SAMPLE_RATE,
@@ -95,6 +96,47 @@ def test_overlong_clip_raises_unless_truncation_is_requested(tmp_path) -> None:
     assert truncated.size <= int(CLOTHO_MAX_DURATION_S * GEMMA_EXPECTED_SAMPLE_RATE) + 1
 
 
+def test_a_clip_a_fraction_over_the_limit_is_cut_rather_than_rejected(tmp_path) -> None:
+    """A released clip must not be rejected over one sample.
+
+    The limit is applied to the sample count after resampling, and a
+    resampler does not return exactly the number of samples the ratio
+    implies. A released clip of 30.00002 s at 44.1 kHz becomes 480,001
+    samples at 16 kHz, one past the limit, and the message that came out of
+    that read "is 30.00s, above the 30.0s limit" because the duration is
+    rounded to two decimals.
+
+    The model truncates the waveform at exactly 480,000 samples anyway, so
+    rejecting the clip would fail a thousand-clip run over one sample.
+    """
+    n_source = 1_323_001  # 30.0000227 s at 44.1 kHz.
+    path = tmp_path / "one_sample_over.wav"
+    _write_wav(path, np.zeros(n_source, dtype=np.float32), CLOTHO_SAMPLE_RATE)
+
+    loaded = load_audio(path, max_duration_s=CLOTHO_MAX_DURATION_S)
+
+    limit = int(round(CLOTHO_MAX_DURATION_S * GEMMA_EXPECTED_SAMPLE_RATE))
+    assert loaded.size == limit
+    # The cut waveform is still accepted by the front-end contract.
+    assert_gemma_compatible(loaded, GEMMA_EXPECTED_SAMPLE_RATE)
+
+
+def test_a_clip_far_over_the_limit_is_still_rejected(tmp_path) -> None:
+    """The tolerance must not become a way to accept a broken file.
+
+    A clip that is well past the ceiling is a decoding problem, and the
+    tolerance is a rounding allowance rather than a licence to cut
+    arbitrarily.
+    """
+    seconds = CLOTHO_MAX_DURATION_S + AUDIO_DURATION_TOLERANCE_S + 1.0
+    n = int(seconds * GEMMA_EXPECTED_SAMPLE_RATE)
+    path = tmp_path / "far_too_long.wav"
+    _write_wav(path, np.zeros(n, dtype=np.float32), GEMMA_EXPECTED_SAMPLE_RATE)
+
+    with pytest.raises(ValueError, match="decoding problem"):
+        load_audio(path, max_duration_s=CLOTHO_MAX_DURATION_S)
+
+
 def test_resample_for_gemma_is_idempotent(sample_rate: int, synthetic_audio) -> None:
     """Feeding already-converted audio through again must not resample it."""
     once = resample_for_gemma(synthetic_audio, orig_sr=sample_rate)
@@ -167,3 +209,15 @@ def test_assert_gemma_compatible_rejects_overlong_clip(sample_rate) -> None:
     n = int((CLOTHO_MAX_DURATION_S + 1.0) * sample_rate)
     with pytest.raises(ValueError, match="at most"):
         assert_gemma_compatible(np.zeros(n, dtype=np.float32), sample_rate)
+
+
+def test_assert_gemma_compatible_accepts_a_clip_within_the_tolerance(sample_rate) -> None:
+    """The contract check and the loader have to agree about the ceiling.
+
+    The loader cuts a clip that is a fraction over the limit, and the check
+    runs on what the loader returns. If the check were stricter than the
+    loader, a clip the loader accepted would still be rejected a moment
+    later, and the two would be blaming each other.
+    """
+    n = int((CLOTHO_MAX_DURATION_S + AUDIO_DURATION_TOLERANCE_S / 2) * sample_rate)
+    assert_gemma_compatible(np.zeros(n, dtype=np.float32), sample_rate)
