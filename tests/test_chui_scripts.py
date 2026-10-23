@@ -284,9 +284,9 @@ def test_the_batch_script_skips_a_stage_when_its_output_is_present() -> None:
     """
     text = PIPELINE.read_text(encoding="utf-8")
     assert "should_skip" in text
-    assert re.search(r"should_skip\s+\"?\$\{?(CAPTIONS_|SUMMARY|ADAPTER_MARKER)", text), (
-        "the artefact constants are not used in the skip test"
-    )
+    assert re.search(
+        r"should_skip\s+\"?\$\{?(CAPTIONS_|SUMMARY|FINETUNE_MARKER)", text
+    ), "the artefact constants are not used in the skip test"
 
 
 # ---------------------------------------------------------------------------
@@ -525,6 +525,54 @@ def test_the_adapter_marker_is_where_the_trainer_writes_the_adapter() -> None:
     assert str(finetune.model.adapter_path) == str(finetune.train.output_dir), (
         "the fine-tuned config points at a different directory than the trainer writes"
     )
+
+
+def test_the_finetune_marker_is_the_file_the_trainer_writes_last() -> None:
+    """The stage is complete when the outcome is there, not when the adapter is.
+
+    Job 57954 trained for two hours and fifty-four minutes, wrote the
+    adapter, and then died on the last line of the stage while it was
+    writing the record of what the run had cost. The adapter was on disk
+    and the record was not, so a pipeline that skipped on the adapter would
+    have skipped the stage for ever and the outcome would never have
+    existed at all.
+    """
+    from clotho_retrieval.config import load_config
+
+    finetune = load_config(ROOT / "configs" / "finetune.yaml")
+    expected = str(Path(finetune.train.output_dir) / "training_outcome.json")
+    assert _shell_constant("FINETUNE_MARKER") == expected
+
+
+def test_the_finetune_stage_skips_on_the_outcome_and_not_on_the_adapter() -> None:
+    """The skip condition of the fine-tune stage is the outcome file.
+
+    The adapter is written first and the outcome last, so the outcome is
+    the only marker that says the stage ran to its end.
+    """
+    function = _shell_function(PIPELINE, "stage_finetune")
+
+    assert re.search(r"should_skip\s+\"?\$\{?FINETUNE_MARKER", function), (
+        "the fine-tune stage does not skip on the outcome file"
+    )
+    assert "ADAPTER_MARKER" not in function, (
+        "the fine-tune stage still skips on the adapter, which is written before the outcome"
+    )
+
+
+def test_the_trainer_writes_the_outcome_where_the_marker_expects_it() -> None:
+    """The marker and the trainer have to name the same file.
+
+    The batch script and the Python that it calls are edited separately, and
+    a rename on one side alone would make the stage re-run on every
+    submission, which costs three GPU hours each time.
+    """
+    source = (
+        ROOT / "src" / "clotho_retrieval" / "finetune" / "train_lora.py"
+    ).read_text(encoding="utf-8")
+
+    assert 'outcome.save(output_dir / "training_outcome.json")' in source
+    assert _shell_constant("FINETUNE_MARKER").endswith("/training_outcome.json")
 
 
 def test_the_configs_the_batch_script_uses_all_exist() -> None:

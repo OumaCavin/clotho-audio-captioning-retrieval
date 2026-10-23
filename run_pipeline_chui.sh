@@ -102,6 +102,7 @@ cd "${REPO_DIR}" || exit 1
 CAPTIONS_ZERO="results/zeroshot/captions_zero_shot_evaluation.json"
 CAPTIONS_FT="results/finetuned/captions_fine_tuned_evaluation.json"
 ADAPTER_MARKER="runs/gemma4-e2b-lora/adapter_config.json"
+FINETUNE_MARKER="runs/gemma4-e2b-lora/training_outcome.json"
 SUMMARY="results/retrieval_summary.json"
 FAILURES_ZERO="results/failures_gemma4_e2b_zero_shot_dense.json"
 FAILURES_FT="results/failures_gemma4_e2b_fine_tuned_dense.json"
@@ -448,8 +449,16 @@ stage_caption_zero() {
 }
 
 stage_finetune() {
-  if should_skip "${ADAPTER_MARKER}"; then
-    log "finetune: ${ADAPTER_MARKER} exists, skipping"
+  # The stage is complete when the outcome file is there, not when the
+  # adapter is. The adapter is written first and the outcome last, so an
+  # adapter on its own means a run that died after the training and before
+  # it could record what the training cost. The outcome file is what the
+  # report reads for the fine-tuning cost, and it is what says the GPU hours
+  # were spent. Skipping on the adapter would leave the report with the
+  # zero-shot condition and no fine-tuned one, with nothing in the log to
+  # explain why.
+  if should_skip "${FINETUNE_MARKER}"; then
+    log "finetune: ${FINETUNE_MARKER} exists, skipping"
     return 0
   fi
   log "finetune: LoRA fine-tuning Gemma 4 E2B"
@@ -570,7 +579,7 @@ if [ -n "${FAILED_STAGES}" ]; then
 fi
 
 log "artefacts:"
-for artefact in "${CAPTIONS_ZERO}" "${CAPTIONS_FT}" "${ADAPTER_MARKER}" "${SUMMARY}" \
+for artefact in "${CAPTIONS_ZERO}" "${CAPTIONS_FT}" "${ADAPTER_MARKER}" "${FINETUNE_MARKER}" "${SUMMARY}" \
                  "${FAILURES_ZERO}" "${FAILURES_FT}"; do
   if [ -e "${artefact}" ]; then
     log "  present  ${artefact}"
