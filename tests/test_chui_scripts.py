@@ -1852,3 +1852,188 @@ def test_every_scratch_path_the_guide_names_is_one_the_setup_script_creates() ->
             f"does not create {top}/"
         )
 
+
+
+# ---------------------------------------------------------------------------
+# The order of the steps
+# ---------------------------------------------------------------------------
+
+
+def _guide_section(guide: str, heading: str) -> str:
+    """The text of one section of the guide.
+
+    A code block may hold a line that starts with a hash, so the section
+    ends at the first heading that is not inside a fenced block.
+    """
+    start = guide.find(heading)
+    assert start >= 0, f"the guide has no {heading!r} section"
+    rest = guide[start + len(heading) :]
+    in_code = False
+    offset = 0
+    for line in rest.splitlines(keepends=True):
+        if line.startswith("```"):
+            in_code = not in_code
+        elif not in_code and line.startswith("#"):
+            return rest[:offset]
+        offset += len(line)
+    return rest
+
+
+def _code_blocks(text: str) -> list[str]:
+    """The fenced code blocks of a piece of text."""
+    blocks: list[str] = []
+    current: list[str] = []
+    inside = False
+    for line in text.splitlines():
+        if line.startswith("```"):
+            if inside:
+                blocks.append("\n".join(current))
+                current = []
+            inside = not inside
+            continue
+        if inside:
+            current.append(line)
+    return blocks
+
+
+def _the_steps(text: str) -> tuple[int, int, int, int]:
+    """Where the four commands are, in the order a reader would run them.
+
+    The block that gives all four is the one the reader runs. A shorter
+    block that shows a single command is a snippet, not an order, and the
+    quickstart above them submits a job without any of the others, which is
+    a different way into the cluster rather than another order of the same
+    one.
+    """
+    wanted = (
+        "python scripts/install_model_cache.py",
+        "python scripts/fetch_model.py\n",
+        "python scripts/fetch_model.py --cached",
+        "sbatch run_pipeline_chui.sh",
+    )
+    complete = [block for block in _code_blocks(text) if all(c in block for c in wanted)]
+    assert complete, "no code block gives all four commands"
+    commands = "\n".join(complete)
+    install = commands.find("python scripts/install_model_cache.py")
+    fetch = commands.find("python scripts/fetch_model.py\n")
+    check = commands.find("python scripts/fetch_model.py --cached")
+    submit = commands.find("sbatch run_pipeline_chui.sh")
+    return install, fetch, check, submit
+
+
+def test_the_guide_states_the_order_of_the_steps() -> None:
+    """The order of the steps is the thing a reader cannot work out.
+
+    The weights can be fetched or uploaded, the fetch skips a model that is
+    already in the cache, and the setup script downloads rather than
+    installs. Put those three facts together and the order is forced, and
+    the guide has to say it: install the upload first, fetch the rest
+    second, check the cache third, submit last.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    section = _guide_section(guide, "### The order of the steps")
+    install, fetch, check, submit = _the_steps(section)
+    assert min(install, fetch, check, submit) >= 0, (
+        "the section does not give all four steps: install, fetch, check, submit"
+    )
+    assert install < fetch, "the install has to come before the fetch"
+    assert fetch < check, "the fetch has to come before the check"
+    assert check < submit, "the check has to come before the job is submitted"
+
+
+def test_the_readme_gives_the_same_order_as_the_guide() -> None:
+    """Two documents, one order.
+
+    The readme is where a reader starts and the guide is where the detail
+    is. If the two give the steps in a different order, the reader follows
+    the readme and transfers the same gigabytes twice.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    for text, name in (
+        (_guide_section(guide, "### The order of the steps"), "the guide"),
+        (readme, "the readme"),
+    ):
+        install, fetch, check, submit = _the_steps(text)
+        assert min(install, fetch, check, submit) >= 0, f"{name} is missing a step"
+        assert install < fetch < check < submit, (
+            f"{name} gives the steps in another order"
+        )
+
+
+def test_the_setup_script_downloads_the_weights_and_does_not_install_an_upload() -> None:
+    """The guide claims the setup script does not install an upload.
+
+    The claim is load-bearing. A reader who has uploaded the weights and
+    then runs the setup script would otherwise expect the upload to be
+    picked up, and would find the same gigabytes downloaded a second time.
+    The claim has to be true of the script and not only of the prose.
+    """
+    setup = SETUP.read_text(encoding="utf-8")
+    start = setup.find("# Step 9: model weights")
+    assert start >= 0, "the setup script has no weights step"
+    weights = setup[start:]
+
+    def executed(command: str) -> list[str]:
+        """The lines of the step that run a command.
+
+        A line that only mentions the command in a comment, or prints it as
+        advice, does not run it.
+        """
+        return [
+            line.strip()
+            for line in weights.splitlines()
+            if command in line
+            and not line.strip().startswith("#")
+            and not re.match(r"^print_(error|warning|info|success)\b", line.strip())
+        ]
+
+    installed = executed("install_model_cache.py")
+    assert not installed, f"the weights step runs the installer: {installed}"
+    assert executed("python scripts/fetch_model.py"), (
+        "the weights step does not fetch anything"
+    )
+
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    section = _guide_section(guide, "### The order of the steps")
+    assert re.search(r"does \*\*not\*\*\s+install an upload", section), (
+        "the guide does not say that the setup script does not install an upload"
+    )
+
+
+def test_the_guide_quotes_the_paths_of_the_account_the_job_uses() -> None:
+    """The guide quotes job output, so the paths in it have to be real.
+
+    The pipeline prints the paths it resolved, and the guide quotes that
+    output. A quote left over from a layout that no longer exists sends the
+    reader to a directory that is not there.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    pipeline = PIPELINE.read_text(encoding="utf-8")
+    match = re.search(r"#SBATCH --output=(/home/[A-Za-z0-9._-]+)/scratch", pipeline)
+    assert match, "the pipeline does not name the directory it writes its logs to"
+    account = match.group(1)
+    for path in sorted(set(re.findall(r"/home/[A-Za-z0-9._-]+/", guide))):
+        assert path.startswith(f"{account}/"), (
+            f"the guide quotes {path}, which belongs to another account; the "
+            f"job writes its logs under {account}"
+        )
+
+
+def test_the_guide_uses_one_checkout_path() -> None:
+    """One checkout, one path.
+
+    The guide tells the reader where to run the commands from, in several
+    places. Two spellings of the checkout are two chances to send the
+    reader to a directory that is not there.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    checkouts = {
+        path.split("/")[-1]
+        for path in re.findall(
+            r"cd\s+((?:~|/home/[A-Za-z0-9._-]+)/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?)",
+            guide,
+        )
+    }
+    assert checkouts, "the guide names no checkout"
+    assert len(checkouts) == 1, f"the guide names more than one checkout: {checkouts}"

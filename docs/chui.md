@@ -59,6 +59,11 @@ runs the eight stages and finds the audio and the weights already in place.
 See [The dataset and the route out](#the-dataset-and-the-route-out) and
 [The model weights and the route out](#the-model-weights-and-the-route-out).
 
+If the environment is already built, or if the weights were downloaded
+elsewhere and uploaded to the cluster, the setup script is not the way in.
+The order of the steps in that case is in
+[The order of the steps](#the-order-of-the-steps).
+
 ## What the setup script does
 
 | Step | What it does |
@@ -72,7 +77,7 @@ See [The dataset and the route out](#the-dataset-and-the-route-out) and
 | 6 | Writes `chui_env.sh`, which redirects every cache into scratch, puts the environment's `bin` directory on `PATH` and carries the proxy settings of the login node |
 | 7 | Verifies the install on a compute node through `srun` |
 | 8 | Fetches the Clotho v2.1 dataset, about 7 GiB, on the node the script runs on, and checks that the captions parse |
-| 9 | Fetches the model weights, about 14 GB, on the node the script runs on |
+| 9 | Fetches the model weights, about 14 GB, from the Hub on the node the script runs on; it does not install an upload |
 | 10 | Runs the test suite and the linter, then prints the usage banner |
 
 Useful flags:
@@ -240,9 +245,9 @@ traceback:
 ```
 [pipeline] ERROR: dataset: Zenodo cannot be reached from node hpc-icolo-12.
 [pipeline] ERROR: dataset: the login node has the route out, so fetch the dataset there:
-[pipeline] ERROR: dataset:   cd /home/cavin/Clotho/clotho-audio-captioning-retrieval
-[pipeline] ERROR: dataset:   source /home/cavin/scratch/clotho_retrieval/chui_env.sh
-[pipeline] ERROR: dataset:   python scripts/download_clotho.py --root /home/cavin/scratch/clotho_retrieval/data/clotho
+[pipeline] ERROR: dataset:   cd /home/couma/clotho_retrieval_workspace
+[pipeline] ERROR: dataset:   source /home/couma/scratch/clotho_retrieval/chui_env.sh
+[pipeline] ERROR: dataset:   python scripts/download_clotho.py --root /home/couma/scratch/clotho_retrieval/data/clotho
 ```
 
 The stage checks all three splits before it decides to download anything. The
@@ -470,6 +475,62 @@ out, so a config that names a different checkpoint is fetched and not the one
 that happens to be the default. The three pipeline configurations name the
 same four models between them, and the union of the three is fetched.
 
+### The order of the steps
+
+The weights reach the cache in one of two ways: fetched from the Hub by
+`scripts/fetch_model.py`, or uploaded from somewhere else and laid out by
+`scripts/install_model_cache.py`. Which way is used does not change the order
+of the steps, and the order matters:
+
+1. **Put the weights in the cache.** Either fetch them or install an upload.
+   The fetch skips whatever is already in the cache, so a checkpoint that was
+   installed by hand is not downloaded a second time.
+2. **Fetch or install the rest.** The three configurations name four
+   checkpoints between them, so a fetch covers all four.
+3. **Check the cache**, on the login node, before the job is submitted:
+   `python scripts/fetch_model.py --cached`. The exit status is **4** while
+   anything is missing.
+4. **Submit the job.**
+
+`setup_chui.sh` does the first two of these for the weights. It does **not**
+install an upload: its ninth step calls `scripts/fetch_model.py`, which
+downloads from the Hub. A reader whose environment is already built does not
+need to run it again, and running it after an upload without installing that
+upload first downloads the same gigabytes a second time and leaves the
+uploaded folder unused.
+
+When the environment is already built and the weights have been uploaded, the
+whole sequence is:
+
+```bash
+cd ~/clotho_retrieval_workspace
+source ~/scratch/clotho_retrieval/chui_env.sh
+
+# 1. lay the cache out around the weights that were uploaded
+python scripts/install_model_cache.py \
+  --model-id google/gemma-4-E2B-it \
+  --source ~/scratch/clotho_retrieval/models/gemma-4-E2B-it \
+  --revision 3e22461f65e89153144f8adb70e3b8c2cc9845a7 \
+  --cache-dir "$HUGGINGFACE_HUB_CACHE"
+
+# 2. fetch the checkpoints that are still missing
+python scripts/fetch_model.py
+
+# 3. check the cache, then submit
+python scripts/fetch_model.py --cached
+sbatch run_pipeline_chui.sh
+```
+
+Step 1 comes before step 2 because of what the fetch does with a model it
+finds already in the cache: it prints `cached` and moves on. Installed first,
+the ten gigabytes of Gemma are transferred once. Fetched first, they are
+transferred twice, and the uploaded folder is never read.
+
+`python scripts/fetch_model.py` with no arguments reads `configs/default.yaml`,
+which names all four checkpoints. The setup script passes the three
+configurations explicitly instead, and the union of them is fetched; the two
+agree here.
+
 ### The probe and the cache check
 
 ```bash
@@ -530,8 +591,8 @@ scratch, and let the installer lay the cache out:
 
 ```bash
 # on the login node, once the folders are on scratch
-cd /home/cavin/Clotho/clotho-audio-captioning-retrieval
-source /home/cavin/scratch/clotho_retrieval/chui_env.sh
+cd ~/clotho_retrieval_workspace
+source ~/scratch/clotho_retrieval/chui_env.sh
 
 python scripts/install_model_cache.py \
   --model-id google/gemma-4-E2B-it \
@@ -617,12 +678,12 @@ its first second rather than four minutes into the captioning stage, and it
 says which node would have worked:
 
 ```
-[pipeline] ERROR: the model weights are not in /home/cavin/scratch/clotho_retrieval/cache/huggingface/hub
+[pipeline] ERROR: the model weights are not in /home/couma/scratch/clotho_retrieval/cache/huggingface/hub
 [pipeline] ERROR: the compute nodes of this cluster have no route out to the internet, so
 [pipeline] ERROR: the weights have to be fetched on the login node before the job is
 [pipeline] ERROR: submitted:
-[pipeline] ERROR:   cd /home/cavin/Clotho/clotho-audio-captioning-retrieval
-[pipeline] ERROR:   source /home/cavin/scratch/clotho_retrieval/chui_env.sh
+[pipeline] ERROR:   cd /home/couma/clotho_retrieval_workspace
+[pipeline] ERROR:   source /home/couma/scratch/clotho_retrieval/chui_env.sh
 [pipeline] ERROR:   python scripts/fetch_model.py
 ```
 
@@ -654,6 +715,8 @@ possible.
 | The setup script stops with "Zenodo cannot be reached from this node" | the setup script was run on a compute node, or the login node needs a proxy | run it on the login node; if the login node cannot reach Zenodo either, set the proxy variables in your shell and run it again, so that they are carried into `chui_env.sh` |
 | `Name or service not known` for `huggingface.co` in the job log | the compute nodes have no route out to the internet, and the login node does | fetch the weights on the login node: `python scripts/fetch_model.py`, then submit the job again |
 | The job stops with "the model weights are not in" | the weights were never fetched, or they were fetched into a cache the job does not read | fetch them on the login node with `python scripts/fetch_model.py`; the cache has to be the one `chui_env.sh` points at |
+| The weights were uploaded but the job still says they are not in | the upload was left in a folder and never installed into the cache | install it with `scripts/install_model_cache.py --source <the folder>`, then run `python scripts/fetch_model.py --cached` to confirm |
+| The setup script downloaded the weights again after they were uploaded | the setup script's ninth step calls `scripts/fetch_model.py`, which downloads from the Hub and does not install an upload | install the upload first with `scripts/install_model_cache.py`, then run `python scripts/fetch_model.py`; the fetch skips what is already in the cache |
 | `LocalEntryNotFoundError` in the job log | the same, caught by the loader rather than by the preflight | the message now names the model and the command to run on the login node; the job also runs with `HF_HUB_OFFLINE=1`, so it fails in a second rather than after four minutes of retries |
 | The setup script stops with "The Hugging Face Hub cannot be reached from this node" | the setup script was run on a compute node, or the login node needs a proxy | run it on the login node; the probe distinguishes a name that does not resolve from a connection that is refused |
 | The installer exits with status 5 | a file the model needs is not in the source folder | the message names the file; upload it and run the installer again |
@@ -665,7 +728,7 @@ possible.
 
 ```bash
 source ~/scratch/clotho_retrieval/chui_env.sh
-cd ~/clotho-audio-captioning-retrieval
+cd ~/clotho_retrieval_workspace
 
 # an interactive GPU session
 srun --partition=gpulong --gres=gpu:1 --cpus-per-task=16 --mem=64G \

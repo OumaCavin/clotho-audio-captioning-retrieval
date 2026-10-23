@@ -121,6 +121,34 @@ which. The cache root is accepted as a source folder too, in which case the
 files are moved into the snapshot rather than left loose where the loader
 cannot find them.
 
+Install the upload **before** fetching the rest. `fetch_model.py` skips a
+model that is already in the cache, so the ten gigabytes of Gemma are
+transferred once rather than twice, and the uploaded folder is read rather
+than left sitting there. The setup script does not install an upload: its
+ninth step calls `fetch_model.py`, which downloads from the Hub.
+
+```bash
+cd ~/clotho_retrieval_workspace
+source ~/scratch/clotho_retrieval/chui_env.sh
+
+# 1. lay the cache out around the weights that were uploaded
+python scripts/install_model_cache.py \
+  --model-id google/gemma-4-E2B-it \
+  --source ~/scratch/clotho_retrieval/models/gemma-4-E2B-it \
+  --revision 3e22461f65e89153144f8adb70e3b8c2cc9845a7 \
+  --cache-dir "$HUGGINGFACE_HUB_CACHE"
+
+# 2. fetch the checkpoints that are still missing
+python scripts/fetch_model.py
+
+# 3. check the cache, then submit
+python scripts/fetch_model.py --cached
+sbatch run_pipeline_chui.sh
+```
+
+The full order, and the reason each step comes where it does, is in
+[`docs/chui.md`](docs/chui.md) under "The order of the steps".
+
 ### Colab
 
 Open `notebooks/clotho_audio_captioning_retrieval.ipynb`, set a GPU runtime, and

@@ -791,6 +791,13 @@ print_header "Fetching the model weights"
 #
 # The probe below says which of the two nodes this script is running on
 # before a multi-gigabyte transfer is started.
+#
+# This step downloads the weights from the Hub. It does not install an
+# upload: a folder that was uploaded by hand is not read here, and the fetch
+# skips a model that is already in the cache. A reader who has the weights
+# on the cluster runs scripts/install_model_cache.py first, and this step
+# then transfers only the checkpoints that are still missing. The order is
+# written down in docs/chui.md under "The order of the steps".
 HUB_STATUS=0
 ( cd "${REPO_DIR}" && python scripts/fetch_model.py --check-only ) || HUB_STATUS=$?
 if [ "${HUB_STATUS}" -eq 0 ]; then
