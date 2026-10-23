@@ -263,6 +263,7 @@ caught by an assertion rather than left to produce a plausible wrong number:
 | fp16 overflow on a T4 | narrow range | `bfloat16` on every GPU |
 | A path-typed config field behaves like a string | YAML has no path type, so `data.root` arrived as `"data/clotho"` while the dataclass declared `Path`. Every consumer that wrapped it in `Path(...)` hid the mismatch until one call site joined it | the loader coerces every path-typed field, and the round trip is pinned by a test |
 | The fine-tune stage trains on an empty dataset and reports no loss | the audio root pointed one level too deep, so every clip was skipped and the trainer fitted nothing | `collate_split` raises `FileNotFoundError` when the resolved audio directory is missing |
+| The fine-tune stage dies with `ValueError: Target module Gemma4ClippableLinear(...) is not supported` | the adapter named the projection layers directly. PEFT matches a bare name as a suffix against every module key in the model, so `q_proj` also selected the vision tower's `q_proj`, and Gemma 4 wraps every tower projection in a module PEFT cannot wrap | the adapter leaves `target_modules` unset, so PEFT applies its Gemma 4 aware defaults, and the towers are excluded by name |
 | Scores look plausible, gallery is wrong | Protocol A numbers quoted as Protocol B | protocol string recorded in every result file |
 
 ---

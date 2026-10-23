@@ -89,7 +89,7 @@ Three settings are not optional, and each fails without an error message:
 |---|---|
 | `remove_unused_columns: false` | TRL's `SFTTrainer` drops the audio columns before the forward pass and the sample trains as text-only |
 | `use_cache` left `True` | turning it off for gradient checkpointing corrupts attention on this architecture |
-| `tune_audio_encoder: false` | PEFT raises on `Gemma4ClippableLinear`; target modules are left unset so PEFT applies Gemma 4 aware defaults that skip the audio and vision towers |
+| `tune_audio_encoder: false` | Gemma 4 wraps every tower projection in `Gemma4ClippableLinear`, which PEFT cannot wrap. The target modules are left unset so PEFT applies its Gemma 4 aware defaults, which reach the text decoder only, and the towers are excluded by name |
 
 A fourth is not a setting but an artefact: `processor.save_pretrained()` strips
 the feature extractor, so a processor reloaded from disk silently drops audio

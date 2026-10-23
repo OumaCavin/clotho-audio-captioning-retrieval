@@ -748,6 +748,170 @@ sbatch run_pipeline_chui.sh
 The captioning stage is already on disk, so the job resumes from it and runs
 the stages that are missing.
 
+## The towers have the same projection names as the decoder
+
+Job 57933 got further than any job before it. The dataset was built -- 3,839
+development clips, 1,045 validation clips, 5,225 training records from five
+captions each -- the weights loaded, and the resampler clipped the ringing
+clips exactly as it should. Then the run died while the adapter was being
+attached:
+
+```
+  File "/home/couma/clotho_retrieval_workspace/src/clotho_retrieval/finetune/train_lora.py", line 209, in run_lora_finetune
+    model = get_peft_model(model, _build_lora_config(train_config))
+...
+ValueError: Target module Gemma4ClippableLinear(
+  (linear): Linear(in_features=768, out_features=768, bias=False)
+) is not supported. Currently, only the following modules are supported: `torch.nn.Linear`, `torch.nn.Embedding`, `torch.nn.Conv1d`, `torch.nn.Conv2d`, `torch.nn.Conv3d`, `transformers.pytorch_utils.Conv1D`, `torch.nn.MultiheadAttention.`.
+```
+
+The adapter configuration named seven projection layers:
+
+```python
+LORA_TARGET_MODULES = (
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+)
+```
+
+### A name is a suffix, not a layer
+
+PEFT matches a target name against every module key in the model, and the
+match is a suffix match:
+
+```python
+target_module_found = any(key.endswith(f".{target_key}") for target_key in config.target_modules)
+```
+
+So `q_proj` does not mean "the decoder's q_proj". It means every module whose
+key ends in `.q_proj`, and Gemma 4 has three of them: the audio tower's
+attention, the vision tower's attention and the text decoder's attention. The
+decoder's `Gemma4TextAttention` holds a plain `nn.Linear`:
+
+```python
+self.q_proj = nn.Linear(...)
+```
+
+and the vision tower's `Gemma4VisionAttention` holds something else:
+
+```python
+self.q_proj = Gemma4ClippableLinear(config, config.hidden_size, config.num_attention_heads * config.head_dim)
+```
+
+### Why the towers are a different kind of module
+
+`Gemma4ClippableLinear` is a wrapper, not a linear layer:
+
+```python
+class Gemma4ClippableLinear(nn.Module):
+    def __init__(self, config, in_features: int, out_features: int) -> None:
+        super().__init__()
+        self.use_clipped_linears = config.use_clipped_linears
+        self.linear = nn.Linear(in_features, out_features, bias=False)
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if self.use_clipped_linears:
+            hidden_states = torch.clamp(hidden_states, self.input_min, self.input_max)
+        hidden_states = self.linear(hidden_states)
+        if self.use_clipped_linears:
+            hidden_states = torch.clamp(hidden_states, self.output_min, self.output_max)
+        return hidden_states
+```
+
+Gemma 4 clamps the tower activations to the bounds the checkpoint carries for
+each layer, and the wrapper is where that clamping happens. PEFT's
+`dispatch_default` accepts `nn.Linear`, `nn.Embedding`, the convolutions,
+`Conv1D` and `MultiheadAttention`, and a wrapper matches none of them, so it
+refuses the module and names it in the error.
+
+The `768` in the message is the giveaway. The vision tower's hidden size is
+768, twelve heads of sixty-four dimensions, and its `o_proj` is
+`Linear(768, 768)`. The audio tower's default is 1024. The module PEFT
+complained about was never in the decoder at all.
+
+### The fix
+
+The comment above the adapter configuration already said what should happen:
+
+```python
+# Leaving target_modules unset lets PEFT >= 0.19 apply its Gemma 4 aware
+# defaults, which deliberately skip the audio and vision towers.
+```
+
+and the code below it did the opposite. PEFT consults its default map only
+when the configuration names no targets at all:
+
+```python
+if peft_config.target_modules is None:
+    target_modules = self.target_module_mapping.get(model_config["model_type"])
+```
+
+For `gemma4` that map holds a single regular expression:
+
+```python
+"gemma4": r".*language_model\..*\.(q_proj|v_proj)",
+```
+
+It matches the decoder and nothing else, because the decoder is the only part
+of Gemma 4 whose keys contain `language_model`.
+
+The adapter configuration now leaves the field alone when the operator has not
+set it, and excludes the towers by name so that an explicit list stays inside
+the decoder as well:
+
+```python
+target_modules = (
+    list(train_config.target_modules) if train_config.target_modules else None
+)
+
+return LoraConfig(
+    r=train_config.lora_r,
+    lora_alpha=train_config.lora_alpha,
+    lora_dropout=train_config.lora_dropout,
+    bias="none",
+    task_type=TaskType.CAUSAL_LM,
+    target_modules=target_modules,
+    exclude_modules=FROZEN_TOWER_PATTERN,
+)
+```
+
+PEFT asks about `exclude_modules` before it looks at the type of a module, so
+an excluded tower is never offered to the wrapper.
+
+### The flag that was never read
+
+`train.tune_audio_encoder` was in both config files and in the dataclass, and
+nothing in the repository read it. Setting it to true promised an adapted
+audio encoder and delivered a frozen one, silently. The towers cannot be
+adapted at all, for the reason above, so the flag is now refused:
+
+```
+ValueError: Setting tune_audio_encoder is not supported. Gemma 4 wraps the
+audio and vision tower projections in Gemma4ClippableLinear, an nn.Module
+wrapper rather than a torch.nn.Linear, and PEFT cannot wrap it. The towers
+stay frozen and the adapter is limited to the text decoder projections
+(q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj).
+```
+
+`train.tune_vision_encoder` was the same, and is refused in the same way.
+
+Nothing has to be reinstalled and nothing has to be downloaded again:
+
+```bash
+cd ~/clotho_retrieval_workspace
+git pull origin main
+source ~/scratch/clotho_retrieval/chui_env.sh
+sbatch run_pipeline_chui.sh
+```
+
+The dataset and the zero-shot captions are already on disk, so the job resumes
+from the fine-tune stage.
+
 ## The stages
 
 `run_pipeline_chui.sh` runs these in order. Each one is skipped when its
@@ -1225,6 +1389,8 @@ possible.
 | `TypeError: unsupported operand type(s) for /: 'str' and 'str'` in the fine-tune stage | YAML has no path type, so a path-typed config field arrived as a string, and the trainer joined it with `/` | the loader now coerces every path-typed field; pull the current code and resubmit |
 | `FileNotFoundError: Audio directory ... does not exist` in the fine-tune stage | the audio root does not hold the split directories | `data.root` must be the directory that contains `development/`, `validation/` and `evaluation/`; the trainer is now given that directory directly |
 | The fine-tune stage ends at once, with no loss and no steps | the audio root pointed one level too deep, so every clip was skipped and the trainer fitted an empty dataset | `collate_split` now raises `FileNotFoundError` rather than building a dataset with nothing in it |
+| `ValueError: Target module Gemma4ClippableLinear(...) is not supported` in the fine-tune stage | the adapter named the projection layers directly, and PEFT matches a bare name as a suffix against every module key in the model, so `q_proj` also reached the vision tower, whose projections are wrapped in a module PEFT cannot wrap | the adapter leaves `target_modules` unset, which lets PEFT apply its Gemma 4 aware defaults, and the towers are excluded by name; pull the current code and resubmit |
+| `ValueError: Setting tune_audio_encoder is not supported` | Gemma 4 wraps every tower projection in `Gemma4ClippableLinear`, an `nn.Module` wrapper that PEFT cannot wrap | the towers stay frozen; leave `tune_audio_encoder` and `tune_vision_encoder` false |
 | The summary log says a stage FAILED but not why | Slurm sends stdout and stderr to two files, and the traceback was only in the second one | fixed: the summary log now carries the traceback, and each stage keeps its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`; for an older job, `tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.err` |
 | A captioning run started again at the first clip | the stage saved nothing until the end, so a failure near the end of 1,045 clips threw away all of it | fixed: the stage writes a checkpoint after every batch and resumes from it; a checkpoint under different settings is ignored rather than reused |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
