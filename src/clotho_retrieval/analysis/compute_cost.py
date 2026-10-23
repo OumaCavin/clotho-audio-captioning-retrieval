@@ -53,6 +53,17 @@ class Stopwatch:
         self.start_time = None
         return self.elapsed_s
 
+    @property
+    def elapsed(self) -> float:
+        """Seconds since the timer was started, without stopping it.
+
+        A stage that reports its progress as it goes needs the elapsed time
+        at each report, and stopping the timer to read it would end it.
+        """
+        if self.start_time is None:
+            return self.elapsed_s
+        return time.perf_counter() - self.start_time
+
     def __enter__(self) -> Stopwatch:
         return self.start()
 

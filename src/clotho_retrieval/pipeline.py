@@ -81,6 +81,18 @@ class ExperimentPipeline:
         split = split or self.config.retrieval.gallery_split
         return self.output_dir / f"captions_{condition}_{split}.json"
 
+    def caption_checkpoint_path(self, condition: str, split: str | None = None) -> Path:
+        """Where a captioning run keeps the captions it has produced so far.
+
+        The checkpoint sits in a directory of its own rather than next to the
+        final artefact. The figures stage collects the caption files with a
+        glob over the output directory, and a run that is only half done
+        must not be mistaken for a finished one.
+        """
+        split = split or self.config.retrieval.gallery_split
+        name = self.caption_path(condition, split).name
+        return self.output_dir / "checkpoints" / name
+
     def _audio_root(self) -> Path:
         return Path(self.config.data.root)
 
@@ -117,6 +129,7 @@ class ExperimentPipeline:
             condition=condition,
             limit=limit,
             audio_root=self._audio_root(),
+            checkpoint_path=self.caption_checkpoint_path(condition, split_name),
         )
         if run.cost:
             self.costs.append(run.cost)

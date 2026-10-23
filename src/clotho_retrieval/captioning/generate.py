@@ -120,6 +120,161 @@ class CaptionRun:
         return run
 
 
+@dataclass
+class CaptionCheckpoint:
+    """The captions produced so far, so a failed run does not start over.
+
+    A captioning pass over the evaluation split is 1,045 clips of GPU work.
+    When the pass failed near the end of it, all of it used to be thrown
+    away and the next attempt began again at the first clip. The checkpoint
+    holds the captions that were produced, together with a signature of the
+    settings that produced them, so a rerun picks up where the last one
+    stopped, and refuses to resume when anything that changes a caption has
+    changed in between.
+    """
+
+    signature: dict[str, Any] = field(default_factory=dict)
+    captions: list[CaptionResult] = field(default_factory=list)
+    #: Wall clock of the attempts that came before this one.
+    wall_clock_s: float = 0.0
+    #: Peak GPU memory of the attempts that came before this one.
+    peak_gpu_gb: float = 0.0
+
+    @property
+    def done(self) -> set[str]:
+        """The clips this checkpoint already holds a caption for."""
+        return {caption.file_name for caption in self.captions}
+
+    def save(self, path: Path | str) -> Path:
+        """Write the checkpoint, so a run that is killed leaves a usable one.
+
+        The file is written to a temporary name and moved into place, so a
+        run that is killed in the middle of the write does not leave a
+        half-written checkpoint behind. A checkpoint that cannot be read is
+        ignored by the next run, but a half-written one that can be read is
+        a caption set with a hole in it.
+        """
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "signature": self.signature,
+            "wall_clock_s": self.wall_clock_s,
+            "peak_gpu_gb": self.peak_gpu_gb,
+            "captions": [caption.to_dict() for caption in self.captions],
+        }
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        temporary.replace(path)
+        return path
+
+    @classmethod
+    def load(cls, path: Path | str) -> CaptionCheckpoint | None:
+        """Read a checkpoint, or return ``None`` when there is nothing to read.
+
+        A checkpoint that cannot be parsed is treated as if it were absent.
+        Losing the checkpoint costs one run; trusting a damaged one costs the
+        integrity of the caption set.
+        """
+        path = Path(path)
+        if not path.exists():
+            return None
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as error:
+            logger.warning("Ignoring the unreadable checkpoint at %s: %s", path, error)
+            return None
+        try:
+            captions = [
+                CaptionResult(**record) for record in payload.get("captions", [])
+            ]
+        except TypeError as error:
+            logger.warning("Ignoring the checkpoint at %s: %s", path, error)
+            return None
+        return cls(
+            signature=payload.get("signature", {}),
+            captions=captions,
+            wall_clock_s=float(payload.get("wall_clock_s", 0.0)),
+            peak_gpu_gb=float(payload.get("peak_gpu_gb", 0.0)),
+        )
+
+
+def _run_signature(
+    *,
+    condition: str,
+    split: str,
+    prompt: str,
+    limit: int | None,
+    items: Sequence[Any],
+    caption_config: CaptionConfig,
+    data_config: DataConfig,
+    model_id: str,
+    adapter_path: str | None,
+) -> dict[str, Any]:
+    """Everything that decides what a caption says.
+
+    Two runs whose signatures differ cannot share a checkpoint, because half
+    of the captions of one would then be the captions of the other and the
+    comparison between the two conditions would be meaningless. The list of
+    clips is part of the signature because the order of the captions follows
+    the order of the split.
+    """
+    return {
+        "condition": condition,
+        "split": split,
+        "prompt": prompt,
+        "limit": limit,
+        "items": [item.file_name for item in items],
+        "model_id": model_id,
+        "adapter_path": adapter_path,
+        "caption": {
+            "max_new_tokens": caption_config.max_new_tokens,
+            "do_sample": caption_config.do_sample,
+            "temperature": caption_config.temperature,
+            "top_p": caption_config.top_p,
+            "top_k": caption_config.top_k,
+            "num_beams": caption_config.num_beams,
+            "seed": caption_config.seed,
+        },
+        "data": {
+            "target_sample_rate": data_config.target_sample_rate,
+            "resample_type": data_config.resample_type,
+            "max_duration_s": data_config.max_duration_s,
+            "mono": data_config.mono,
+        },
+    }
+
+
+def _ordered_captions(
+    captions: Sequence[CaptionResult], items: Sequence[Any]
+) -> list[CaptionResult]:
+    """Put the captions in the order of the split, and insist on a full set.
+
+    A run that resumed from a checkpoint has two sources of captions, and
+    the order they end up in depends on where the failure happened. The
+    retrieval evaluation reads the captions by file name, so the order does
+    not change the scores, but a clip with no caption does: the gallery
+    would be smaller than the split and the scores would be measured
+    against the wrong number of clips. That has to be an error rather than
+    a quietly smaller gallery.
+    """
+    by_name: dict[str, CaptionResult] = {}
+    for caption in captions:
+        if caption.file_name in by_name:
+            raise RuntimeError(
+                f"{caption.file_name} was captioned twice, so the caption set "
+                "cannot be trusted."
+            )
+        by_name[caption.file_name] = caption
+
+    missing = [item.file_name for item in items if item.file_name not in by_name]
+    if missing:
+        raise RuntimeError(
+            f"{len(missing)} of {len(items)} clips have no caption, the first "
+            f"is {missing[0]}. The gallery would be smaller than the split."
+        )
+    return [by_name[item.file_name] for item in items]
+
+
 @contextmanager
 def gpu_memory_tracker() -> Iterator[dict]:
     """Record peak GPU memory for the enclosed block, when CUDA is available."""
@@ -224,12 +379,19 @@ def caption_split(
     stage: str = "captioning",
     limit: int | None = None,
     audio_root: Path | None = None,
+    checkpoint_path: Path | None = None,
 ) -> CaptionRun:
     """Caption every clip in a split and return a timed, costed run record.
 
     Audio is loaded lazily one batch at a time. Decoding all 1,045 evaluation
     clips to a float32 array up front would hold roughly 1.2 GiB resident for
     no benefit, since each clip is used exactly once.
+
+    When ``checkpoint_path`` is given, the captions produced so far are
+    written to it after every batch and a later run resumes from it. The
+    captions of the clips that are already done are not produced again, so a
+    failure near the end of a pass costs one clip rather than the whole
+    pass.
     """
     from .prompts import get_prompt
 
@@ -248,13 +410,54 @@ def caption_split(
         items = items[:limit]
 
     generation_kwargs = _resolve_dtype_kwargs(caption_config)
+    model_id = captioner.provenance.get("model_id", "unknown")
+    adapter_path = captioner.provenance.get("adapter_path")
+
+    signature = _run_signature(
+        condition=condition,
+        split=split.name,
+        prompt=prompt,
+        limit=limit,
+        items=items,
+        caption_config=caption_config,
+        data_config=data_config,
+        model_id=model_id,
+        adapter_path=adapter_path,
+    )
+
+    # A checkpoint is only resumed when it was written with the same
+    # settings. Anything else would mix two sets of captions.
+    resumed: list[CaptionResult] = []
+    prior_wall_clock = 0.0
+    prior_peak_gpu_gb = 0.0
+    if checkpoint_path is not None:
+        checkpoint = CaptionCheckpoint.load(checkpoint_path)
+        if checkpoint is not None:
+            if checkpoint.signature == signature:
+                resumed = checkpoint.captions
+                prior_wall_clock = checkpoint.wall_clock_s
+                prior_peak_gpu_gb = checkpoint.peak_gpu_gb
+                logger.info(
+                    "Resuming from %s: %d of %d clips are already captioned.",
+                    checkpoint_path,
+                    len(resumed),
+                    len(items),
+                )
+            else:
+                logger.warning(
+                    "The checkpoint at %s was written with different settings, "
+                    "so it is ignored and every clip is captioned again.",
+                    checkpoint_path,
+                )
+
     run = CaptionRun(
         stage=stage,
         condition=condition,
         split=split.name,
-        model_id=captioner.provenance.get("model_id", "unknown"),
+        model_id=model_id,
         prompt_id=caption_config.prompt_id,
-        adapter_path=captioner.provenance.get("adapter_path"),
+        adapter_path=adapter_path,
+        captions=list(resumed),
         config={
             "max_new_tokens": caption_config.max_new_tokens,
             "do_sample": caption_config.do_sample,
@@ -269,11 +472,14 @@ def caption_split(
 
     torch.manual_seed(caption_config.seed)
 
+    done_already = {caption.file_name for caption in resumed}
     stopwatch = Stopwatch()
     stopwatch.start()
     with gpu_memory_tracker() as memory:
         for batch_index, batch in enumerate(_batches(items, caption_config.batch_size)):
             for item in batch:
+                if item.file_name in done_already:
+                    continue
                 path = audio_dir / item.file_name
                 audio = load_audio(
                     path,
@@ -301,17 +507,27 @@ def caption_split(
                         audio_duration_s=len(audio) / GEMMA_EXPECTED_SAMPLE_RATE,
                     )
                 )
+            if checkpoint_path is not None:
+                # The checkpoint is written after every batch, so a run that
+                # is killed holds the captions of every batch it finished.
+                CaptionCheckpoint(
+                    signature=signature,
+                    captions=list(run.captions),
+                    wall_clock_s=prior_wall_clock + stopwatch.elapsed,
+                    peak_gpu_gb=max(prior_peak_gpu_gb, memory.get("peak_gb", 0.0)),
+                ).save(checkpoint_path)
             done = min(batch_index + 1, (len(items) + caption_config.batch_size - 1) // caption_config.batch_size)
             logger.info("Captioned %d/%d clips", min(done * caption_config.batch_size, len(items)), len(items))
 
-    wall_clock = stopwatch.stop()
+    wall_clock = prior_wall_clock + stopwatch.stop()
+    run.captions = _ordered_captions(run.captions, items)
     run.cost = StageCost.from_measurement(
         stage=stage,
         wall_clock_s=wall_clock,
         n_items=len(run.captions),
         total_tokens=sum(c.n_generated_tokens for c in run.captions),
         prompt_tokens=sum(c.prompt_tokens for c in run.captions),
-        peak_gpu_gb=memory.get("peak_gb", 0.0),
+        peak_gpu_gb=max(prior_peak_gpu_gb, memory.get("peak_gb", 0.0)),
         audio_seconds=sum(c.audio_duration_s for c in run.captions),
     )
     logger.info(
