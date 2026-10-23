@@ -540,6 +540,10 @@ python scripts/install_model_cache.py \
   --cache-dir "$HUGGINGFACE_HUB_CACHE"
 ```
 
+The `models` directory is one of the ones the setup script creates, so it is
+there after `./setup_chui.sh`; the folder named after the model inside it is
+the one to create for each upload.
+
 `--cache-dir` is optional; without it the cache is the one `chui_env.sh`
 points at, which is the one the job reads. `--revision` is optional too: the
 installer takes the commit from a `revision.txt` in the folder, and otherwise

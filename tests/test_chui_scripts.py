@@ -1764,3 +1764,91 @@ def test_the_guide_documents_the_manual_weight_path() -> None:
     # The size of the whole set, not of one checkpoint.
     assert "about 14 GB" in guide
 
+
+# ---------------------------------------------------------------------------
+# The folder a hand-uploaded download is staged in
+# ---------------------------------------------------------------------------
+
+
+def _scratch_directories_block() -> str:
+    """The setup script's directory creation, copied out.
+
+    The list and the loop that walks it are taken together, so the test
+    exercises the text the setup script runs rather than a restatement of
+    it.
+    """
+    text = SETUP.read_text(encoding="utf-8")
+    start = text.find("SCRATCH_DIRS=(")
+    end = text.find('print_success "Ensured', start)
+    assert start >= 0 and end > start, "the setup script has no scratch directory list"
+    return text[start:end]
+
+
+def _run_the_scratch_directories(root: Path) -> None:
+    """Run the setup script's directory creation against a fake scratch root."""
+    harness = root / "scratch_directories.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'SCRATCH_ROOT="{root}"',
+                _scratch_directories_block(),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", "--noprofile", "--norc", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_setup_script_creates_the_folder_for_a_hand_uploaded_download() -> None:
+    """The guide names a scratch directory, so the setup script makes it.
+
+    The weights can be fetched anywhere and uploaded, and the guide points
+    at ``~/scratch/clotho_retrieval/models/gemma-4-E2B-it`` as the place to
+    stage them. A directory the setup script never creates is one the reader
+    has to get right by hand, and the upload then lands somewhere the
+    installer is not pointed at.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _run_the_scratch_directories(root)
+        assert (root / "models").is_dir(), (
+            "the setup script does not create models/, so the path the guide "
+            "names does not exist after ./setup_chui.sh"
+        )
+
+
+def test_every_scratch_path_the_guide_names_is_one_the_setup_script_creates() -> None:
+    """The guide and the setup script have to agree about the layout.
+
+    The guide tells the reader where to put an upload. If the directory it
+    names is not one the setup script creates, the two documents contradict
+    each other, and the reader finds out only when the installer is pointed
+    at a folder that is not there.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    sources = set(
+        re.findall(
+            r"--source\s+(?:~|\$HOME)/scratch/clotho_retrieval/([^\s\\]+)", guide
+        )
+    )
+    assert sources, "the guide names no folder to stage an upload in"
+
+    created = set(
+        re.findall(r"\$\{SCRATCH_ROOT\}/([A-Za-z0-9_]+)", _scratch_directories_block())
+    )
+    for source in sorted(sources):
+        top = source.split("/")[0]
+        assert top in created, (
+            f"the guide stages an upload in {source}, and the setup script "
+            f"does not create {top}/"
+        )
+

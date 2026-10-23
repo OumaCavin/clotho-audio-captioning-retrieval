@@ -296,9 +296,11 @@ print_info "about 3 GB of downloads that are not kept"
 print_header "Creating the scratch directory structure"
 
 # data, results, runs and figures are linked into the repository in the next
-# step. The rest are pure scratch.
+# step. The rest are pure scratch. models/ is where a set of model weights
+# uploaded by hand is staged before the installer lays the cache out.
 SCRATCH_DIRS=(
   "${SCRATCH_ROOT}/data/clotho"
+  "${SCRATCH_ROOT}/models"
   "${SCRATCH_ROOT}/results"
   "${SCRATCH_ROOT}/runs"
   "${SCRATCH_ROOT}/figures"
