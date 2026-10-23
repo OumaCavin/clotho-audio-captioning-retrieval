@@ -23,13 +23,22 @@ left to defaults, because each of them produces a run that *looks* healthy:
   parameters, which trains to a near-zero loss and then reproduces base-model
   behaviour at inference. DeepSpeed is therefore refused rather than silently
   producing an adapter that does not work.
+* Transformers deprecated ``TrainingArguments.warmup_ratio`` across the 5.x
+  line and removed it in 5.15.0. TRL's ``SFTConfig`` inherits that field
+  from ``TrainingArguments``, so passing it raised ``unexpected keyword
+  argument 'warmup_ratio'`` on the cluster. The repository keeps its own
+  ``warmup_ratio`` name and translates it at the boundary, and the training
+  configuration is built and checked before the audio is decoded, so a field
+  a library has dropped costs a second rather than a seven-minute stage.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -170,6 +179,162 @@ def _sanity_check_loss(loss: float) -> list[str]:
     return warnings
 
 
+def _installed_version(package: str) -> str:
+    """The installed version of a package, or ``"unknown"``."""
+    try:
+        return version(package)
+    except PackageNotFoundError:
+        return "unknown"
+
+
+def accepted_config_fields(config_class: type) -> set[str] | None:
+    """The keyword names the installed config class accepts.
+
+    ``trl.SFTConfig`` is a dataclass that inherits every
+    ``transformers.TrainingArguments`` field, so the accepted set is wide
+    and it moves between releases. It is read from the installed class
+    rather than hard-coded, because noticing that a release changed it is
+    the entire purpose of the check.
+
+    Returns:
+        The accepted keyword names, or ``None`` when the class accepts
+        arbitrary keywords and no check is possible.
+    """
+    try:
+        signature = inspect.signature(config_class)
+    except (TypeError, ValueError):
+        signature = None
+
+    if signature is not None:
+        parameters = list(signature.parameters.values())
+        if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters):
+            return None
+        accepted = {p.name for p in parameters if p.name != "self"}
+        if accepted:
+            return accepted
+
+    try:
+        return {f.name for f in fields(config_class) if f.init}
+    except TypeError:
+        return None
+
+
+def check_config_fields(
+    kwargs: dict[str, Any],
+    config_class: type,
+    *,
+    package: str = "trl",
+) -> None:
+    """Fail loudly when the installed library no longer accepts a field.
+
+    A field that a library has removed is a ``TypeError`` at construction,
+    and construction is the last thing the fine-tune stage does: on the
+    cluster the run died with ``unexpected keyword argument
+    'warmup_ratio'`` after seven minutes of decoding audio and loading
+    five billion weights. Checking the signature first turns that into a
+    failure in the first second, with a message that names the field and
+    the version that dropped it.
+
+    Args:
+        kwargs: The keyword arguments about to be passed to the config.
+        config_class: The installed config class to check against.
+        package: The package the class comes from, for the message.
+
+    Raises:
+        RuntimeError: If the class does not accept one of the fields.
+    """
+    accepted = accepted_config_fields(config_class)
+    if accepted is None:
+        return
+
+    rejected = sorted(name for name in kwargs if name not in accepted)
+    if not rejected:
+        return
+
+    raise RuntimeError(
+        f"{package} {_installed_version(package)} does not accept the "
+        f"SFTConfig field(s): {', '.join(rejected)}. That release has "
+        "removed or renamed them, and the repository's own configuration "
+        "files are unaffected: the field is translated to the library's "
+        "name in clotho_retrieval.finetune.train_lora.sft_config_kwargs, "
+        "so that translation needs updating for this version."
+    )
+
+
+def sft_config_kwargs(
+    train_config: TrainConfig,
+    *,
+    output_dir: Path | str,
+    has_eval: bool,
+    bf16: bool,
+) -> dict[str, Any]:
+    """The keyword arguments handed to ``trl.SFTConfig``.
+
+    Kept free of the model, the dataset and the GPU so that it can be
+    checked by a unit test and reused by any caller.
+
+    The repository's own configuration keeps ``warmup_ratio`` because that
+    is the unambiguous name for the setting and the YAML files say so. The
+    library's name is not the same. Transformers deprecated
+    ``TrainingArguments.warmup_ratio`` across the 5.x line and removed it
+    in 5.15.0, and TRL's ``SFTConfig`` inherits that field from
+    ``TrainingArguments``, so passing it raised ``unexpected keyword
+    argument 'warmup_ratio'`` on the cluster. ``warmup_steps`` replaces it
+    with the same meaning in every 5.x release: a value below 1 is a
+    fraction of the total number of steps, and a value of 1 or more is an
+    exact number of steps.
+    """
+    return {
+        "output_dir": str(output_dir),
+        "run_name": train_config.run_name,
+        "num_train_epochs": train_config.num_train_epochs,
+        "per_device_train_batch_size": train_config.per_device_train_batch_size,
+        "gradient_accumulation_steps": train_config.gradient_accumulation_steps,
+        "learning_rate": train_config.learning_rate,
+        "warmup_steps": train_config.warmup_ratio,
+        "lr_scheduler_type": train_config.lr_scheduler_type,
+        "weight_decay": train_config.weight_decay,
+        "optim": train_config.optim,
+        "max_grad_norm": train_config.max_grad_norm,
+        "logging_steps": train_config.logging_steps,
+        "eval_strategy": train_config.eval_strategy if has_eval else "no",
+        "save_strategy": train_config.save_strategy,
+        "save_total_limit": train_config.save_total_limit,
+        "seed": train_config.seed,
+        "max_length": train_config.max_seq_length,
+        "bf16": bf16,
+        "report_to": [],
+        # Mandatory for audio SFT. Without these, TRL pre-tokenises and
+        # destroys the audio arrays, or drops the multimodal columns.
+        "remove_unused_columns": train_config.remove_unused_columns,
+        "dataset_text_field": "",
+        "dataset_kwargs": {"skip_prepare_dataset": train_config.skip_prepare_dataset},
+    }
+
+
+def build_sft_config(
+    train_config: TrainConfig,
+    *,
+    output_dir: Path | str,
+    has_eval: bool,
+    bf16: bool,
+) -> Any:
+    """Build the ``trl.SFTConfig`` for a run, after checking its fields.
+
+    The configuration is built before the audio is decoded and the weights
+    are loaded, so a field that the installed library no longer accepts
+    costs a second rather than the seven minutes the fine-tune stage
+    spends reaching the point where it would otherwise fail.
+    """
+    from trl import SFTConfig
+
+    kwargs = sft_config_kwargs(
+        train_config, output_dir=output_dir, has_eval=has_eval, bf16=bf16
+    )
+    check_config_fields(kwargs, SFTConfig)
+    return SFTConfig(**kwargs)
+
+
 def run_lora_finetune(
     train_config: TrainConfig,
     model_config: ModelConfig,
@@ -198,7 +363,7 @@ def run_lora_finetune(
     """
     import torch
     from transformers import AutoModelForMultimodalLM, AutoProcessor
-    from trl import SFTConfig, SFTTrainer
+    from trl import SFTTrainer
 
     from ..captioning.model import (
         check_dependency_versions,
@@ -217,6 +382,17 @@ def run_lora_finetune(
 
     if train_split is None:
         raise ValueError("run_lora_finetune() needs a training split.")
+
+    # The training configuration is built first, before the audio is decoded
+    # and the weights are loaded. A field that the installed library no
+    # longer accepts is a one-second failure here instead of a seven-minute
+    # one after the stage has spent GPU time on work that is thrown away.
+    sft_config = build_sft_config(
+        train_config,
+        output_dir=output_dir,
+        has_eval=eval_split is not None,
+        bf16=torch.cuda.is_bf16_supported() if torch.cuda.is_available() else False,
+    )
 
     processor = load_with_hub_guidance(
         lambda: AutoProcessor.from_pretrained(
@@ -263,33 +439,6 @@ def run_lora_finetune(
         model.enable_input_require_grads()
 
     collator = AudioCaptionCollator(processor, max_length=train_config.max_seq_length)
-
-    sft_config = SFTConfig(
-        output_dir=str(output_dir),
-        run_name=train_config.run_name,
-        num_train_epochs=train_config.num_train_epochs,
-        per_device_train_batch_size=train_config.per_device_train_batch_size,
-        gradient_accumulation_steps=train_config.gradient_accumulation_steps,
-        learning_rate=train_config.learning_rate,
-        warmup_ratio=train_config.warmup_ratio,
-        lr_scheduler_type=train_config.lr_scheduler_type,
-        weight_decay=train_config.weight_decay,
-        optim=train_config.optim,
-        max_grad_norm=train_config.max_grad_norm,
-        logging_steps=train_config.logging_steps,
-        eval_strategy=train_config.eval_strategy if eval_dataset else "no",
-        save_strategy=train_config.save_strategy,
-        save_total_limit=train_config.save_total_limit,
-        seed=train_config.seed,
-        max_length=train_config.max_seq_length,
-        bf16=torch.cuda.is_bf16_supported() if torch.cuda.is_available() else False,
-        report_to=[],
-        # Mandatory for audio SFT. Without these, TRL pre-tokenises and
-        # destroys the audio arrays, or drops the multimodal columns.
-        remove_unused_columns=train_config.remove_unused_columns,
-        dataset_text_field="",
-        dataset_kwargs={"skip_prepare_dataset": train_config.skip_prepare_dataset},
-    )
 
     trainer = SFTTrainer(
         model=model,
