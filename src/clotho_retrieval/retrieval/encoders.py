@@ -44,6 +44,25 @@ def l2_normalize(matrix: np.ndarray) -> np.ndarray:
     return matrix / norms
 
 
+def move_to_device(model: Any, device: str | None) -> Any:
+    """Move a model onto a device and switch it to evaluation mode.
+
+    Transformers decorates ``PreTrainedModel.to`` with ``functools.wraps``,
+    and the decorator leaves the method typed as the decorator's own
+    signature rather than the signature it wraps. A type checker therefore
+    reads ``model.to("cuda")`` as a call whose first argument must be a
+    model, and reports ``Argument 1 to "__call__" of "_Wrapped" has
+    incompatible type "str"``. The call is correct; the annotation is not,
+    and the annotation belongs to the library rather than to this
+    repository. Passing the model through a parameter typed ``Any`` keeps
+    the type checker out of a signature that is not ours to fix.
+
+    A device of ``None`` leaves the model on the device it was loaded on,
+    which is what the callers mean when they name no device.
+    """
+    return model.to(device).eval()
+
+
 class SentenceEncoder:
     """Symmetric sentence embedder for captions and queries."""
 
@@ -137,9 +156,12 @@ class AudioTextEncoder:
                 model_id=self.model_name,
             )
             self._model = load_with_hub_guidance(
-                lambda: ClapModel.from_pretrained(
-                    self.model_name, local_files_only=offline_is_enabled()
-                ).to(self._device).eval(),
+                lambda: move_to_device(
+                    ClapModel.from_pretrained(
+                        self.model_name, local_files_only=offline_is_enabled()
+                    ),
+                    self._device,
+                ),
                 model_id=self.model_name,
             )
         return self
