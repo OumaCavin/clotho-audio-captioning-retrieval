@@ -37,7 +37,7 @@ class StageOutputs:
     extras: dict[str, Path] = field(default_factory=dict)
 
     def all_paths(self) -> dict[str, Path]:
-        payload: dict[str, Path] = {
+        payload: dict[str, Path | None] = {
             "captioning_zero_shot": self.captioning_zero_shot,
             "captioning_fine_tuned": self.captioning_fine_tuned,
             "adapter": self.adapter,

@@ -15,7 +15,7 @@ import json
 import logging
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -134,7 +134,7 @@ class CaptionIndex:
     def from_captions(
         cls,
         clip_ids: Sequence[str],
-        captions: dict[str, str],
+        captions: Mapping[str, str],
         *,
         text_encoder: Any = None,
         enable_bm25: bool = True,

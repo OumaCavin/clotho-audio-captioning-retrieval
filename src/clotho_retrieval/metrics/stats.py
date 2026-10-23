@@ -24,6 +24,11 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+#: One series of per-observation scores. The retrieval evaluation builds its
+#: metric series as NumPy arrays, and every function here converts its input
+#: to an array anyway, so an array is accepted wherever a sequence is.
+ScoreSeries = Sequence[float] | np.ndarray
+
 
 @dataclass
 class BootstrapResult:
@@ -70,7 +75,7 @@ def _group_indices(keys: Sequence[str]) -> dict[str, np.ndarray]:
 
 
 def bootstrap_ci(
-    values: Sequence[float],
+    values: ScoreSeries,
     *,
     name: str = "value",
     groups: Sequence[str] | None = None,
@@ -96,20 +101,20 @@ def bootstrap_ci(
     Returns:
         A :class:`BootstrapResult`.
     """
-    values = np.asarray(values, dtype=float)
-    if values.size == 0:
+    array = np.asarray(values, dtype=float)
+    if array.size == 0:
         raise ValueError("bootstrap_ci() requires at least one observation.")
     if not 0.0 < confidence_level < 1.0:
         raise ValueError("confidence_level must lie strictly between 0 and 1.")
 
     rng = np.random.default_rng(seed)
-    point_estimate = float(np.mean(values))
+    point_estimate = float(np.mean(array))
 
     if groups is None:
-        n_units = values.size
-        replicate_estimates = _resample_rows(values, n_units, n_resamples, rng)
+        n_units = array.size
+        replicate_estimates = _resample_rows(array, n_units, n_resamples, rng)
     else:
-        if len(groups) != values.size:
+        if len(groups) != array.size:
             raise ValueError("groups must have one entry per value.")
         members = _group_indices(groups)
         unit_keys = list(members.keys())
@@ -118,7 +123,7 @@ def bootstrap_ci(
         for r in range(n_resamples):
             picks = rng.integers(0, n_units, size=n_units)
             replicate_estimates[r] = float(
-                np.mean(values[np.concatenate([members[unit_keys[p]] for p in picks])])
+                np.mean(array[np.concatenate([members[unit_keys[p]] for p in picks])])
             )
 
     alpha = (1.0 - confidence_level) / 2.0
@@ -177,8 +182,8 @@ def bootstrap_by_group(
 
 
 def paired_difference(
-    values_a: Sequence[float],
-    values_b: Sequence[float],
+    values_a: ScoreSeries,
+    values_b: ScoreSeries,
     groups: Sequence[str],
     *,
     name: str = "difference",
@@ -228,8 +233,8 @@ def paired_difference(
 
 
 def compare_conditions(
-    scores_a: Sequence[float],
-    scores_b: Sequence[float],
+    scores_a: ScoreSeries,
+    scores_b: ScoreSeries,
     groups: Sequence[str],
     *,
     label_a: str = "fine_tuned",
@@ -271,8 +276,8 @@ def compare_conditions(
 
 
 def compare_metric_table(
-    scores_a: Mapping[str, Sequence[float]],
-    scores_b: Mapping[str, Sequence[float]],
+    scores_a: Mapping[str, ScoreSeries],
+    scores_b: Mapping[str, ScoreSeries],
     groups: Sequence[str],
     *,
     label_a: str = "fine_tuned",
@@ -317,7 +322,7 @@ def significance_of_difference(result: BootstrapResult) -> str:
     return "not distinguishable from zero (interval contains zero)"
 
 
-def cohen_dz(a: Sequence[float], b: Sequence[float]) -> float:
+def cohen_dz(a: ScoreSeries, b: ScoreSeries) -> float:
     """Paired effect size: mean difference over the standard deviation of it.
 
     Reported alongside the interval because a paired interval describes

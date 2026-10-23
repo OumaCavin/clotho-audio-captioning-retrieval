@@ -201,23 +201,26 @@ def load_split(
     licenses: dict[str, str | None] = {}
     if with_metadata and paths["metadata"].exists():
         meta = _read_csv(paths["metadata"])
+        # The duration column is read on its own, and the two text columns
+        # together. They hold different things, and reading them through one
+        # loop means one branch of it has to write a float and the other a
+        # string into the same dictionary.
+        #
+        # Parse durations through the shared helper so the empty-cell
+        # convention is applied uniformly across splits. Both series come
+        # from the same table, so they are the same length; strict=True
+        # says so out loud rather than truncating if that ever changes.
+        if "start_end_samples" in meta.columns:
+            for file_name, raw in zip(meta["file_name"], meta["start_end_samples"], strict=True):
+                durations[file_name] = parse_start_end_samples(raw)
         for column, target in (
-            ("start_end_samples", durations),
             ("manufacturer", manufacturers),
             ("license", licenses),
         ):
             if column not in meta.columns:
                 continue
-            # Parse durations through the shared helper so the empty-cell
-            # convention is applied uniformly across splits. Both series come
-            # from the same table, so they are the same length; strict=True
-            # says so out loud rather than truncating if that ever changes.
             for file_name, raw in zip(meta["file_name"], meta[column], strict=True):
-                if column == "start_end_samples":
-                    target[file_name] = parse_start_end_samples(raw)
-                else:
-                    value = None if pd.isna(raw) else str(raw)
-                    target[file_name] = value
+                target[file_name] = None if pd.isna(raw) else str(raw)
 
     items: list[ClothoItem] = []
     for row in frame.itertuples(index=False):

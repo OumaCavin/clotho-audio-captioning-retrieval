@@ -329,7 +329,7 @@ def analyse_failures(
     if similarities is not None:
         for query_index in np.nonzero(~failure_mask)[0]:
             top_index = int(np.argmax(similarities[query_index]))
-            clip = query_clip_ids[query_index]
+            clip = query_clip_ids[int(query_index)]
             target_index = position.get(clip)
             if target_index is None or target_index == top_index:
                 continue
