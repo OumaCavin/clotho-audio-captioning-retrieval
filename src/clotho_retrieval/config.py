@@ -103,7 +103,10 @@ class TrainConfig:
     output_dir: Path = Path("runs/gemma4-e2b-lora")
     run_name: str = "gemma4-e2b-clotho-lora"
 
-    num_train_epochs: int = 3.0
+    #: A fractional epoch count is allowed, so this is a float and not an
+    #: integer: the trainer takes one and a half passes over the data if
+    #: that is what the config asks for.
+    num_train_epochs: float = 3.0
     per_device_train_batch_size: int = 4
     gradient_accumulation_steps: int = 4
     learning_rate: float = 2e-4
@@ -280,6 +283,24 @@ def _filter_kwargs(cls: type, payload: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in payload.items() if k in allowed}
 
 
+def _is_path_field(spec: dataclasses.Field) -> bool:
+    """Whether a dataclass field is declared as a path.
+
+    ``from __future__ import annotations`` turns every annotation into a
+    string, so the declared type is matched by name rather than by identity.
+    The name is matched as a whole word, so a field called ``adapter_path`` or
+    one declared ``str | None`` is not mistaken for a path.
+    """
+    annotation = spec.type if isinstance(spec.type, str) else getattr(spec.type, "__name__", "")
+    # ``list[Path]`` and ``Path | None`` both name the type once the brackets
+    # and the union bar are split off.
+    tokens = {
+        token.strip()
+        for token in annotation.replace("[", " ").replace("]", " ").split("|")
+    }
+    return bool(tokens & {"Path", "PurePath"})
+
+
 def _coerce(cls: type, payload: dict[str, Any] | None) -> Any:
     if not payload:
         return cls()
@@ -290,6 +311,11 @@ def _coerce(cls: type, payload: dict[str, Any] | None) -> Any:
     for spec in dataclasses.fields(cls):
         if "tuple" in str(spec.type) and isinstance(kwargs.get(spec.name), list):
             kwargs[spec.name] = tuple(kwargs[spec.name])
+        # Path-typed fields arrive as strings, because YAML has no path type.
+        # Leaving them as strings means the declared type is a lie, and the
+        # lie is invisible until something joins the path with another one.
+        elif _is_path_field(spec) and isinstance(kwargs.get(spec.name), str):
+            kwargs[spec.name] = Path(kwargs[spec.name])
     return cls(**kwargs)
 
 

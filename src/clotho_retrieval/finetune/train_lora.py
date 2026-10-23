@@ -182,9 +182,13 @@ def run_lora_finetune(
     )
     verify_processor(processor)
 
-    dataset = collate_split(train_split, prompt, data_config, audio_root=data_config.root / "clotho")
+    # ``audio_root`` is the directory that holds the split directories, and
+    # ``data.root`` is that directory: the split name is appended by
+    # ``collate_split``. Appending another "clotho" here would point the
+    # trainer at data/clotho/clotho, where no clip can be found.
+    dataset = collate_split(train_split, prompt, data_config, audio_root=data_config.root)
     eval_dataset = (
-        collate_split(eval_split, prompt, data_config, audio_root=data_config.root / "clotho")
+        collate_split(eval_split, prompt, data_config, audio_root=data_config.root)
         if eval_split is not None
         else None
     )
@@ -280,7 +284,7 @@ def run_lora_finetune(
         output_dir=str(output_dir),
         adapter_path=adapter_path,
         train_loss=float(getattr(result, "training_loss", 0.0)) or None,
-        eval_loss=float(eval_dataset and trainer.state.log_history[-1].get("eval_loss", 0.0)) if eval_dataset else None,
+        eval_loss=float(trainer.state.log_history[-1].get("eval_loss", 0.0)) if eval_dataset else None,
         train_runtime_s=elapsed,
         samples_per_second=len(dataset) / elapsed if elapsed else 0.0,
         peak_gpu_gb=peak_gb,

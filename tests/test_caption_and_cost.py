@@ -240,6 +240,65 @@ def test_unknown_config_keys_are_ignored(tmp_path: Path) -> None:
     assert load_config(path).caption.max_new_tokens == Config().caption.max_new_tokens
 
 
+def test_path_fields_are_loaded_as_paths(tmp_path: Path) -> None:
+    """YAML has no path type, so a path field arrives as a string.
+
+    It has to be turned back into a path on the way in. Otherwise the
+    declared type is a lie, and the lie stays invisible until something joins
+    the path with another one.
+    """
+    path = tmp_path / "paths.yaml"
+    path.write_text("data:\n  root: data/clotho\n", encoding="utf-8")
+    config = load_config(path)
+    assert isinstance(config.data.root, Path)
+    assert config.data.root == Path("data/clotho")
+
+
+def test_a_loaded_path_can_be_joined(tmp_path: Path) -> None:
+    """The expression that stopped the fine-tuning stage where it stood."""
+    path = tmp_path / "paths.yaml"
+    path.write_text("data:\n  root: data/clotho\n", encoding="utf-8")
+    config = load_config(path)
+    assert config.data.root / "development" == Path("data/clotho/development")
+
+
+def test_a_string_field_is_not_turned_into_a_path(tmp_path: Path) -> None:
+    """The field is called adapter_path, but it is declared as a string.
+
+    Turning it into a path would change what the model loader is handed.
+    """
+    path = tmp_path / "paths.yaml"
+    path.write_text("model:\n  adapter_path: runs/gemma4-e2b-lora\n", encoding="utf-8")
+    config = load_config(path)
+    assert config.model.adapter_path == "runs/gemma4-e2b-lora"
+    assert not isinstance(config.model.adapter_path, Path)
+
+
+def test_the_shipped_configs_load_their_paths_as_paths() -> None:
+    """Every shipped config has to survive the loader with a usable root."""
+    root = Path(__file__).resolve().parents[1] / "configs"
+    for name in ("default", "zeroshot", "finetune"):
+        config = load_config(root / f"{name}.yaml")
+        assert isinstance(config.data.root, Path), name
+        assert isinstance(config.train.output_dir, Path), name
+        assert isinstance(config.output_dir, Path), name
+
+
+def test_a_saved_config_is_still_written_as_strings(tmp_path: Path) -> None:
+    """A saved config is YAML, and YAML has no path type.
+
+    The round trip is therefore a string on the way out and a path on the way
+    back in, which is the whole point of the coercion.
+    """
+    import yaml
+
+    path = tmp_path / "config.yaml"
+    Config().save(path)
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert isinstance(raw["data"]["root"], str)
+    assert isinstance(load_config(path).data.root, Path)
+
+
 # -- caption metric sanity bands ---------------------------------------------
 
 

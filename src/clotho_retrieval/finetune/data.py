@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -60,7 +61,7 @@ def collate_split(
     prompt: str,
     data_config: DataConfig | None = None,
     *,
-    audio_root: Any = None,
+    audio_root: Path | str | None = None,
     captions_per_clip: int = CAPTIONS_PER_CLIP,
     limit: int | None = None,
     seed: int = 3407,
@@ -82,13 +83,17 @@ def collate_split(
     Returns:
         An :class:`AudioCaptionDataset`.
     """
-    from pathlib import Path
-
     data_config = data_config or DataConfig()
     audio_dir = Path(audio_root) / split.name if audio_root else split.audio_dir
     if audio_dir is None:
         raise ValueError(
             f"Split {split.name!r} has no audio directory. Run scripts/download_clotho.py first."
+        )
+    if not audio_dir.is_dir():
+        # Without this the missing directory would skip every clip and the
+        # trainer would fit an empty dataset instead of failing.
+        raise FileNotFoundError(
+            f"Audio directory {audio_dir} does not exist. Run scripts/download_clotho.py first."
         )
 
     rng = np.random.default_rng(seed)
