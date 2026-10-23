@@ -8,10 +8,19 @@ left to defaults, because each of them produces a run that *looks* healthy:
   most LoRA tutorials do, corrupts attention and drives the loss to the 10-15
   range with near-random predictions. The cache is therefore left enabled and
   gradient checkpointing is used for memory instead.
-* A training loss in the 13-15 range at step 1 is normal for E2B and is not a
-  sign of a broken run. Losses of 2-3 on an audio sample would be the anomaly,
-  since they usually mean the audio was dropped and the sample trained as
-  text-only.
+* Whether the audio reached the model is measured rather than inferred from
+  the loss. The trainer counts the input tokens it has seen, so the tokens in
+  one training record can be divided out of the log and compared against the
+  audio span the clip durations imply. A record without its audio holds only
+  the prompt and the caption, about a seventh of the size, so the two cases
+  cannot be confused. The first cluster run measured 673 tokens per record
+  against the 570 audio tokens a 22.8 s Clotho clip implies.
+* A training loss in the single digits at step 1 is normal for E2B and is not
+  a sign of a broken run. The first cluster run started at 6.74, fell to 1.70
+  within one epoch and evaluated at 1.78 after three, because Gemma 4 E2B
+  already captions audio well before it is fine-tuned. A loss that stays high
+  is the anomaly: a caption cannot be predicted from the prompt alone, so a
+  run whose audio never arrived starts near ln(V) and loses *more*, not less.
 * Gemma 4 wraps the audio and vision tower projections in
   ``Gemma4ClippableLinear``, which is an ``nn.Module`` wrapper around a
   ``torch.nn.Linear``. PEFT wraps only the latter, and it refuses a module it
@@ -37,6 +46,8 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import statistics
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, fields
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -45,11 +56,40 @@ from typing import Any
 from ..analysis.compute_cost import StageCost, Stopwatch, environment_fingerprint
 from ..config import CaptionConfig, DataConfig, ModelConfig, TrainConfig, json_safe
 from ..hub import load_with_hub_guidance, offline_is_enabled
+from .data import collate_split, estimate_audio_tokens, mean_clip_duration
 
 logger = logging.getLogger(__name__)
 
-#: Loss range observed at initialisation for Gemma 4 E2B on audio samples.
-EXPECTED_INITIAL_LOSS_RANGE = (10.0, 20.0)
+#: Loss above which the first logged step is reported as suspect.
+#:
+#: The first run on the cluster started at 6.74, fell to 1.70 within one
+#: epoch and evaluated at 1.78 after three epochs, so the range assumed
+#: before that run was never calibrated against a real one. Only the upper
+#: end is a fault: a loss that is too *low* is evidence that the model is
+#: already good at the task, which is what an audio-grounded run looks like.
+MAX_PLAUSIBLE_INITIAL_LOSS = 20.0
+
+#: Evaluation loss above which the run is reported as having learned nothing.
+#:
+#: A caption cannot be predicted from the prompt alone, so a run whose audio
+#: never arrived settles near ln(V), about 12.5, and a healthy run settles
+#: near 1.8. Five sits between the two with room on either side.
+MAX_PLAUSIBLE_EVAL_LOSS = 5.0
+
+#: Fraction of the expected audio-token span a training record has to carry
+#: for the run to count as audio-grounded.
+#:
+#: A record without its audio holds only the prompt and the caption, which
+#: is about a seventh of the size of one that carries the audio, so any
+#: threshold between a fifth and nine tenths separates the two cases. Six
+#: tenths is used because it also survives a mean clip duration that is
+#: overestimated by half.
+AUDIO_TOKEN_PRESENCE_RATIO = 0.6
+
+#: Mean clip duration used when the split does not carry its durations.
+#:
+#: This is the documented mean of the Clotho development split.
+DEFAULT_MEAN_CLIP_DURATION_S = 22.8
 
 #: Standard Llama-style projection names used by the Gemma 4 text decoder.
 LORA_TARGET_MODULES = (
@@ -182,23 +222,152 @@ def _build_lora_config(train_config: TrainConfig) -> Any:
     )
 
 
+def measure_tokens_per_record(
+    log_history: Sequence[Mapping[str, Any]],
+    n_records: int,
+) -> float | None:
+    """Tokens in one training record, measured from the trainer's log.
+
+    The trainer counts the unpadded input tokens it has seen and reports
+    that count as ``num_tokens``, and it reports ``epoch`` alongside it.
+    Both are cumulative, so the ratio of their differences gives the tokens
+    in one record. Nothing else has to be known: the batch size, the
+    gradient accumulation factor and the logging interval all cancel out,
+    which means the measurement survives a change to any of them.
+
+    The first cluster run measured 673 tokens per record. A Clotho clip
+    averages 22.8 s, which is 570 audio tokens at 40 ms per token, so the
+    records carried the audio. A record without its audio would have held
+    only the prompt and the caption, about 95 tokens.
+
+    Args:
+        log_history: The trainer's log history.
+        n_records: How many records the training set holds.
+
+    Returns:
+        The median number of tokens per record, or ``None`` when the log
+        does not carry enough information to measure it.
+    """
+    if n_records <= 0:
+        return None
+
+    ratios: list[float] = []
+    previous_epoch = 0.0
+    previous_tokens = 0.0
+    for record in log_history:
+        # Only training records carry a loss. The evaluation records are
+        # logged under "eval_loss" and would otherwise break the series,
+        # because they report the token counter at a moment when no
+        # training tokens have been consumed.
+        if "loss" not in record or "num_tokens" not in record or "epoch" not in record:
+            continue
+        try:
+            epoch = float(record["epoch"])
+            tokens = float(record["num_tokens"])
+        except (TypeError, ValueError):
+            continue
+        token_delta = tokens - previous_tokens
+        record_delta = (epoch - previous_epoch) * n_records
+        if token_delta > 0 and record_delta > 0:
+            ratios.append(token_delta / record_delta)
+        previous_epoch = epoch
+        previous_tokens = tokens
+
+    if not ratios:
+        return None
+    return float(statistics.median(ratios))
+
+
+def check_audio_grounding(
+    tokens_per_record: float | None,
+    expected_audio_tokens_per_record: float,
+    *,
+    min_ratio: float = AUDIO_TOKEN_PRESENCE_RATIO,
+) -> list[str]:
+    """Flag a run whose training records do not carry the audio span.
+
+    The check measures the records and compares them with the span the
+    clip durations imply. It does not infer anything from the loss: a
+    caption cannot be predicted from the prompt alone, so a run whose audio
+    never arrived starts *higher* than one whose audio did, and a loss
+    threshold cannot tell the two apart.
+
+    Args:
+        tokens_per_record: The measured tokens per record, or ``None``.
+        expected_audio_tokens_per_record: The audio tokens one clip implies.
+        min_ratio: The fraction of that span a record has to carry.
+
+    Returns:
+        The warnings to report. An empty list means the records carry the
+        audio.
+    """
+    if tokens_per_record is None or expected_audio_tokens_per_record <= 0:
+        return []
+    ratio = tokens_per_record / expected_audio_tokens_per_record
+    if ratio >= min_ratio:
+        return []
+    return [
+        f"The training records carry {tokens_per_record:.0f} tokens each, but the "
+        f"clips imply about {expected_audio_tokens_per_record:.0f} audio tokens per "
+        f"record, which is {ratio:.0%} of the expected span. The audio most likely "
+        "never reached the model and the run trained on the text alone."
+    ]
+
+
 def _sanity_check_loss(loss: float) -> list[str]:
-    """Flag an initial loss that indicates a misconfigured run."""
+    """Flag an initial loss that indicates a misconfigured run.
+
+    Only a loss that is too *high* is reported. The check used to fire on a
+    loss below the expected range as well, on the grounds that a low loss
+    meant the audio had been dropped. That reasoning runs backwards: a
+    caption is unpredictable from the prompt alone, so a run without the
+    audio starts near ``ln(V)`` and loses more, not less. The first run on
+    the cluster started at 6.74 with the audio present and was reported as
+    broken for it.
+
+    Whether the audio arrived is settled by :func:`check_audio_grounding`,
+    which measures the training records instead of guessing from the loss.
+    """
     warnings: list[str] = []
-    low, high = EXPECTED_INITIAL_LOSS_RANGE
-    if loss > high:
+    if loss > MAX_PLAUSIBLE_INITIAL_LOSS:
         warnings.append(
-            f"Initial loss {loss:.2f} is above the expected {low}-{high} range for "
+            f"Initial loss {loss:.2f} is above {MAX_PLAUSIBLE_INITIAL_LOSS:.0f} for "
             "Gemma 4 E2B on audio. Check that the KV cache was not disabled and "
             "that audio features are reaching the model."
         )
-    elif loss < low:
-        warnings.append(
-            f"Initial loss {loss:.2f} is below the expected {low}-{high} range. On an "
-            "audio sample this usually means the audio was dropped and the model "
-            "trained as text-only."
-        )
     return warnings
+
+
+def _sanity_check_eval_loss(eval_loss: float | None) -> list[str]:
+    """Flag a run that finished without learning anything."""
+    if eval_loss is None:
+        return []
+    if eval_loss <= MAX_PLAUSIBLE_EVAL_LOSS:
+        return []
+    return [
+        f"The evaluation loss settled at {eval_loss:.2f}, above "
+        f"{MAX_PLAUSIBLE_EVAL_LOSS:.0f}. A caption cannot be predicted from the "
+        "prompt alone, so a run that ends this high most likely never saw the "
+        "audio."
+    ]
+
+
+def _mean_clip_duration(split: Any) -> float:
+    """The mean clip duration of a split, in seconds.
+
+    The durations are read from the split when it carries them. A split that
+    cannot be read falls back to the documented mean rather than failing the
+    run: this number feeds a diagnostic, and a diagnostic is not worth
+    failing three GPU hours over.
+    """
+    try:
+        return mean_clip_duration(split, default=DEFAULT_MEAN_CLIP_DURATION_S)
+    except (AttributeError, TypeError, ValueError):
+        logger.warning(
+            "The mean clip duration could not be read from the split; assuming %.1f s.",
+            DEFAULT_MEAN_CLIP_DURATION_S,
+        )
+        return DEFAULT_MEAN_CLIP_DURATION_S
 
 
 def _installed_version(package: str) -> str:
@@ -394,7 +563,6 @@ def run_lora_finetune(
     )
     from ..captioning.prompts import get_prompt
     from .collator import AudioCaptionCollator
-    from .data import collate_split
 
     check_dependency_versions(strict=True)
     caption_config = caption_config or CaptionConfig()
@@ -510,6 +678,35 @@ def run_lora_finetune(
     for record in trainer.state.log_history:
         if "loss" in record and "epoch" in record and record.get("epoch", 0) < 0.05:
             warnings.extend(_sanity_check_loss(float(record["loss"])))
+
+    # The evaluation loss is read from the log rather than from its last
+    # entry. The last entry is an evaluation record only when the run ends
+    # on one, and a trainer that logs anything after the final evaluation
+    # would leave the outcome claiming an evaluation loss of zero.
+    eval_loss: float | None = None
+    for record in trainer.state.log_history:
+        if "eval_loss" in record:
+            eval_loss = float(record["eval_loss"])
+    if eval_dataset is None:
+        eval_loss = None
+    warnings.extend(_sanity_check_eval_loss(eval_loss))
+
+    # Whether the audio reached the model is measured, not assumed. The
+    # tokens in one training record are divided out of the trainer's log and
+    # compared with the audio span the clip durations imply.
+    mean_duration_s = _mean_clip_duration(train_split)
+    expected_audio_tokens = float(estimate_audio_tokens(1, mean_duration_s))
+    tokens_per_record = measure_tokens_per_record(trainer.state.log_history, len(dataset))
+    warnings.extend(check_audio_grounding(tokens_per_record, expected_audio_tokens))
+    if tokens_per_record is not None:
+        logger.info(
+            "Audio grounding: %.0f tokens per record, against about %.0f audio tokens "
+            "per record implied by a %.1f s mean clip",
+            tokens_per_record,
+            expected_audio_tokens,
+            mean_duration_s,
+        )
+
     for message in warnings:
         logger.warning(message)
 
@@ -518,7 +715,7 @@ def run_lora_finetune(
         output_dir=str(output_dir),
         adapter_path=adapter_path,
         train_loss=float(getattr(result, "training_loss", 0.0)) or None,
-        eval_loss=float(trainer.state.log_history[-1].get("eval_loss", 0.0)) if eval_dataset else None,
+        eval_loss=eval_loss,
         train_runtime_s=elapsed,
         samples_per_second=len(dataset) / elapsed if elapsed else 0.0,
         peak_gpu_gb=peak_gb,
@@ -528,6 +725,8 @@ def run_lora_finetune(
         hyperparams=asdict(train_config) | {"prompt_id": caption_config.prompt_id, "model_id": model_config.model_id},
         environment=environment_fingerprint(),
         warnings=warnings,
+        measured_tokens_per_record=tokens_per_record,
+        expected_audio_tokens_per_record=expected_audio_tokens,
     )
     outcome.save(output_dir / "training_outcome.json")
 
