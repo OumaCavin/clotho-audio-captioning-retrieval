@@ -12,9 +12,13 @@ left to defaults, because each of them produces a run that *looks* healthy:
   sign of a broken run. Losses of 2-3 on an audio sample would be the anomaly,
   since they usually mean the audio was dropped and the sample trained as
   text-only.
-* PEFT's ``exclude_modules`` filtering runs *after* its type check, so older
-  PEFT releases cannot be coaxed into accepting Gemma 4's wrapped linear
-  layers by listing modules explicitly. The version floor is enforced instead.
+* Gemma 4 wraps the audio and vision tower projections in
+  ``Gemma4ClippableLinear``, which is an ``nn.Module`` wrapper around a
+  ``torch.nn.Linear``. PEFT wraps only the latter, and it refuses a module it
+  does not recognise with a ``ValueError`` that names it. The towers are
+  therefore excluded by name and the adapter is confined to the text decoder.
+  PEFT only ships a Gemma 4 aware default target map from 0.19, so the
+  version floor is enforced as well.
 * DeepSpeed ZeRO-3 has been observed writing empty tensors for offloaded LoRA
   parameters, which trains to a near-zero loss and then reproduces base-model
   behaviour at inference. DeepSpeed is therefore refused rather than silently
@@ -48,6 +52,13 @@ LORA_TARGET_MODULES = (
     "up_proj",
     "down_proj",
 )
+
+#: Module key pattern for the towers that must stay frozen. Gemma 4 holds the
+#: audio and vision encoders in separate submodules of the top level model,
+#: named ``audio_tower`` and ``vision_tower``, and their projections are
+#: wrapped in ``Gemma4ClippableLinear``. PEFT matches an excluded pattern
+#: against the whole module key, so the pattern is anchored on those names.
+FROZEN_TOWER_PATTERN = r".*(audio_tower|vision_tower).*"
 
 
 @dataclass
@@ -87,14 +98,35 @@ class TrainingOutcome:
 def _build_lora_config(train_config: TrainConfig) -> Any:
     from peft import LoraConfig, TaskType
 
+    # Both towers are wrapped in Gemma4ClippableLinear, so neither can carry
+    # a LoRA adapter. The flags are refused rather than ignored, because a
+    # flag that is read nowhere is a promise the run does not keep.
+    requested = []
+    if train_config.tune_audio_encoder:
+        requested.append("tune_audio_encoder")
+    if train_config.tune_vision_encoder:
+        requested.append("tune_vision_encoder")
+    if requested:
+        raise ValueError(
+            f"Setting {', '.join(requested)} is not supported. Gemma 4 wraps "
+            "the audio and vision tower projections in Gemma4ClippableLinear, "
+            "an nn.Module wrapper rather than a torch.nn.Linear, and PEFT "
+            "cannot wrap it. The towers stay frozen and the adapter is "
+            f"limited to the text decoder projections ({', '.join(LORA_TARGET_MODULES)})."
+        )
+
     # Leaving target_modules unset lets PEFT >= 0.19 apply its Gemma 4 aware
     # defaults, which deliberately skip the audio and vision towers. Passing
     # "all-linear" is unsafe: it recurses into the wrapped tower linear layers
     # and drags the frozen encoders into training.
+    #
+    # A bare projection name is not enough on its own. PEFT matches a name as
+    # a suffix against every module key in the model, so "q_proj" selects the
+    # vision tower's q_proj as well, and that module is a
+    # Gemma4ClippableLinear rather than a torch.nn.Linear. Excluding the
+    # towers by name keeps an explicit list inside the text decoder.
     target_modules = (
-        list(train_config.target_modules)
-        if train_config.target_modules
-        else list(LORA_TARGET_MODULES)
+        list(train_config.target_modules) if train_config.target_modules else None
     )
 
     return LoraConfig(
@@ -104,6 +136,7 @@ def _build_lora_config(train_config: TrainConfig) -> Any:
         bias="none",
         task_type=TaskType.CAUSAL_LM,
         target_modules=target_modules,
+        exclude_modules=FROZEN_TOWER_PATTERN,
     )
 
 

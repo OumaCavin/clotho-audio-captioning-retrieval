@@ -124,6 +124,9 @@ class TrainConfig:
     #: stay frozen, matching the pre-training recipe.
     tune_audio_encoder: bool = False
     tune_vision_encoder: bool = False
+    #: Left unset, PEFT applies its Gemma 4 aware defaults, which reach the
+    #: text decoder only. A list of bare names is matched as a suffix against
+    #: every module key in the model, so it reaches the towers as well.
     target_modules: tuple[str, ...] | None = None
 
     max_seq_length: int = 1024

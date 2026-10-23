@@ -107,10 +107,13 @@ def check_dependency_versions(strict: bool = True) -> dict[str, tuple[int, ...]]
       load-bearing state for Gemma 4's KV sharing, not just a decode-time
       optimisation), and removes a spurious ``mm_token_type_ids`` requirement
       that fires on every training step.
-    * ``peft >= 0.19.0`` ships Gemma 4 aware default LoRA target modules.
-      Older releases raise on ``Gemma4ClippableLinear``, and because the type
-      check runs before ``exclude_modules`` filtering there is no way to work
-      around it by listing modules explicitly.
+    * ``peft >= 0.19.0`` ships Gemma 4 aware default LoRA target modules,
+      which match the text decoder by name and leave the towers alone. Older
+      releases have no such map and raise on ``Gemma4ClippableLinear``, the
+      wrapper Gemma 4 puts around every tower projection. PEFT consults
+      ``exclude_modules`` before it checks a module's type, so the towers can
+      be excluded by name, but the default map is the version that knows
+      where the text decoder lives.
     * ``trl >= 1.4.0`` adds chunked cross-entropy, which matters because E2B's
       per-layer embedding tables dominate memory for a model billed as 2B.
     * ``torchvision >= 0.22.1`` is not a modelling dependency, but it is a
