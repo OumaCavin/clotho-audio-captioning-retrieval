@@ -297,6 +297,29 @@ torchvision  >= 0.22.1
 unsatisfied, because a version that is merely "recent" is not sufficient for
 correct fine-tuning.
 
+### The floors are floors, not pins
+
+Nothing in the repository caps a version from above. `transformers>=5.5.2`
+means "5.5.2 or newer", not "5.5.2, and stop there", and the cluster is
+expected to install whatever release is current. That is a deliberate choice:
+a cap would freeze the environment at a version chosen for the sake of one
+field, and would then have to be raised every time a release removed
+something else.
+
+The cost of that choice is that a release can remove a field the repository
+uses. Transformers did exactly that with `TrainingArguments.warmup_ratio`,
+which it deprecated across the 5.x line and removed in 5.15.0, and the
+fine-tune stage died on the cluster with `unexpected keyword argument
+'warmup_ratio'`.
+
+Two things keep that from happening again. The repository's own
+configuration keeps the name that says what the setting is, and translates it
+to the library's name at the boundary, so the YAML files do not have to
+change when a library does. And the training configuration is checked against
+the installed `trl.SFTConfig` before it is built, so a field that a release
+has dropped fails in the first second with a message that names the field,
+the library and the installed version.
+
 ## Hardware
 
 | Stage | Minimum | Comfortable |
@@ -361,6 +384,7 @@ gates. It is one now.
 | The fine-tune stage ends at once, with no loss and no steps | the audio root pointed at a directory that does not exist, so every clip was skipped and the trainer fitted an empty dataset | `collate_split` raises `FileNotFoundError` rather than building a dataset with nothing in it |
 | `AttributeError: 'AudioCaptionCollator' object has no attribute '_tokenizer'` when the fine-tune stage starts | the constructor stored the tokenizer as `self.tokenizer` and then read it back as `self._tokenizer`, and the collator had no test at all | the constructor reads the attribute it stores, and `tests/test_finetune_collator.py` covers the constructor, the marker lookup and the masking |
 | `AttributeError: 'TrainingOutcome' object has no attribute 'final_loss'` after the fine-tune has trained | the summary asked the outcome for `final_loss`, `wall_clock_s` and `cost_usd`, none of which it has, so the crash landed after the training had finished and the adapter was already written | the summary reads `train_loss` and the outcome's own `cost`; the test uses a real outcome object, because a stand-in only knows the names its author thought of |
+| `TypeError: SFTConfig.__init__() got an unexpected keyword argument 'warmup_ratio'` when the fine-tune stage starts | transformers deprecated `TrainingArguments.warmup_ratio` across the 5.x line and removed it in 5.15.0. TRL's `SFTConfig` inherits every `TrainingArguments` field, so it went with it, and the floor has no upper bound | the repository keeps `warmup_ratio` in its own configuration and translates it to `warmup_steps` at the boundary; every field is checked against the installed `SFTConfig` before the configuration is built, so a field a release has dropped fails in a second rather than at the end of the stage |
 | Scores look plausible but the gallery is wrong | Protocol A numbers quoted as Protocol B | the protocol string is recorded in every result file |
 
 The last one produces no error at all. It is the reason every result file carries

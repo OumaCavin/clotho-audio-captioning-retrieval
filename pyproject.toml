@@ -59,6 +59,15 @@ dependencies = [
 #                          without it. The range is the patch line that pairs
 #                          with torch 2.7.1, because every torchvision release
 #                          pins its torch exactly.
+#
+# These are floors, not pins. Nothing above is capped, so the cluster
+# installs whatever release is current, and the code is written against the
+# names that survive the whole range. transformers deprecated
+# `TrainingArguments.warmup_ratio` across the 5.x line and removed it in
+# 5.15.0, so the fine-tune stage translates the repository's own
+# `warmup_ratio` to `warmup_steps` at the boundary and checks every keyword
+# argument against the installed `trl.SFTConfig` before it builds a
+# configuration.
 gpu = [
     "torch>=2.7.0",
     "torchvision>=0.22.1,<0.22.99",

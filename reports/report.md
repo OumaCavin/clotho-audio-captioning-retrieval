@@ -321,6 +321,16 @@ order on a Colab GPU runtime and writes every table in this report. Set
 `FAST_MODE = True` for a roughly 40-minute subset rehearsal before committing
 GPU hours.
 
+The modelling stack comes from the `gpu` extra, and its versions are floors
+rather than pins: `transformers >= 5.5.2`, `peft >= 0.19.0`, `trl >= 1.4.0`
+and `torchvision >= 0.22.1`, with nothing capped from above. The code is
+written against the names that survive the whole 5.x line and translates the
+library-specific ones at the boundary, so a newer release does not need a new
+commit. Transformers removed the deprecated `TrainingArguments.warmup_ratio`
+in 5.15.0, which is why the fine-tune stage passes the warmup fraction as
+`warmup_steps` and checks every keyword argument against the installed
+`trl.SFTConfig` before it builds a configuration.
+
 ## 10. References
 
 - Clotho v2.1, Zenodo record 4783391, DOI 10.5281/zenodo.4783391

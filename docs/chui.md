@@ -955,6 +955,73 @@ the script would have died. The test now builds a real `TrainingOutcome`.
 A stand-in only knows what its author thought of, which is why it hides the
 mismatch it was standing in for.
 
+## The field that the library removed
+
+The next job got much further. The collator was fixed, the model loaded, the
+adapter was wrapped around the text decoder, and then the stage died:
+
+```
+TypeError: SFTConfig.__init__() got an unexpected keyword argument 'warmup_ratio'
+```
+
+Nothing in the repository was wrong this time. Transformers deprecated
+`TrainingArguments.warmup_ratio` across the 5.x line and removed the field in
+5.15.0:
+
+| transformers | `TrainingArguments.warmup_ratio` |
+|---|---|
+| 5.5.2 to 5.14.1 | present, deprecated |
+| 5.15.0 and later | removed |
+
+TRL's `SFTConfig` inherits every `TrainingArguments` field, so the field went
+with it. The repository's floor is `transformers >= 5.5.2` with no upper
+bound, on purpose, so the cluster installed a release that no longer had the
+field.
+
+Two things made the failure expensive rather than obvious:
+
+* the training configuration was built at the very end of the stage, after
+  the 3,839 development clips and the 1,045 validation clips had been
+  decoded into 19,195 and 5,225 training records, and the 1,951 weight
+  tensors had been loaded, so the crash cost seven minutes, and
+* no test in the repository ever handed a keyword argument to `SFTConfig`, so
+  nothing had an opinion about which fields the installed library accepted.
+
+The fix keeps the repository's own name for the setting and translates it at
+the boundary:
+
+```python
+"warmup_steps": train_config.warmup_ratio,
+```
+
+`warmup_steps` carries the same meaning in every 5.x release: a value below 1
+is a fraction of the total number of training steps, and a value of 1 or more
+is an exact number of steps. The YAML files still say `warmup_ratio`,
+because that is the unambiguous name for it and it is what the recorded
+hyperparameters say.
+
+The configuration is also built before the expensive work now:
+
+```python
+sft_config = build_sft_config(
+    train_config,
+    output_dir=output_dir,
+    has_eval=eval_split is not None,
+    bf16=torch.cuda.is_bf16_supported() if torch.cuda.is_available() else False,
+)
+```
+
+and `build_sft_config` compares every keyword argument against the installed
+`trl.SFTConfig` signature before it constructs anything. A field that a
+release has dropped fails in the first second, with a message that names the
+field, the library and the installed version, instead of after seven minutes
+of GPU time.
+
+`tests/test_finetune_config.py` covers it: the removed name is not passed,
+the current name carries the same value, the check rejects a field the
+library does not declare, and the configuration is built before the audio is
+decoded.
+
 ### Nothing has to be reinstalled
 
 ```bash
@@ -968,6 +1035,10 @@ The dataset and the zero-shot captions are already on disk, so the job
 skips those two stages. The fine-tune stage runs again, because the crash
 happened before the adapter was written and
 `runs/gemma4-e2b-lora/adapter_config.json` is not there.
+
+Nothing has to be reinstalled for that one either. The fix is in the
+repository's own code, and the transformers release the cluster already has
+is the one the code now works with.
 
 ## The stages
 
