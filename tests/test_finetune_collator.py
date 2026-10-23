@@ -330,7 +330,13 @@ def test_a_training_record_keeps_the_audio_in_its_own_message() -> None:
 
 
 def test_the_batch_is_requested_padded_and_as_tensors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The collator asks the processor for a padded batch of tensors."""
+    """The collator asks the processor for a padded batch of tensors.
+
+    The padding goes inside ``processor_kwargs`` rather than in the plain
+    keywords. Transformers warns once per call when a processor argument is
+    handed over the wrong way, and on the cluster that warning was printed
+    16,359 times in a single run, which buried every other line of the log.
+    """
     monkeypatch.setitem(sys.modules, "torch", _FakeTorch())
 
     processor = _FakeProcessor(batch={"input_ids": _FakeTensor([_row(1, 2, 3)])})
@@ -339,9 +345,28 @@ def test_the_batch_is_requested_padded_and_as_tensors(monkeypatch: pytest.Monkey
     collator([{"messages": []}])
 
     kwargs = processor.template_calls[0]["kwargs"]
-    assert kwargs["padding"] is True
+    assert kwargs["processor_kwargs"]["padding"] is True
     assert kwargs["return_tensors"] == "pt"
     assert kwargs["tokenize"] is True
+
+
+def test_the_padding_is_not_passed_as_a_plain_keyword(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A plain ``padding`` keyword is the thing the library warns about.
+
+    Transformers moves a stray keyword into the processor arguments and warns
+    while it does so. It still reaches the processor, so the batch is the
+    same either way, but the warning is printed on every single call.
+    """
+    monkeypatch.setitem(sys.modules, "torch", _FakeTorch())
+
+    processor = _FakeProcessor(batch={"input_ids": _FakeTensor([_row(1, 2, 3)])})
+    collator = AudioCaptionCollator(processor)
+
+    collator([{"messages": []}])
+
+    kwargs = processor.template_calls[0]["kwargs"]
+    assert "padding" not in kwargs
+    assert "return_tensors" not in kwargs["processor_kwargs"]
 
 
 def test_the_batch_keeps_the_audio_columns(monkeypatch: pytest.MonkeyPatch) -> None:

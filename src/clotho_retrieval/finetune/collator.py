@@ -238,7 +238,14 @@ class AudioCaptionCollator:
             tokenize=True,
             return_dict=True,
             return_tensors="pt",
-            padding=True,
+            # ``padding`` belongs to the processor, not to the chat template.
+            # Passed as a plain keyword it is moved into the processor
+            # arguments with a warning on every single call, which on the
+            # cluster was 16,359 warnings across one run and buried every
+            # other line of the log. Handed over in ``processor_kwargs`` it
+            # reaches the processor by the route the library asks for, and
+            # the processor is called exactly as it was before.
+            processor_kwargs={"padding": True},
         )
         batch = dict(batch)
 
