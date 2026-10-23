@@ -26,6 +26,13 @@ from ..constants import IGNORE_INDEX
 
 logger = logging.getLogger(__name__)
 
+#: The column that ties an Arrow row back to a record in the in-memory store.
+#:
+#: The trainer is handed an Arrow table rather than the records themselves,
+#: because Arrow cannot hold the audio without copying it once per caption.
+#: The table carries this index and the collator resolves it.
+RECORD_INDEX_COLUMN = "record_index"
+
 
 def build_training_example(
     audio: np.ndarray,
@@ -63,6 +70,13 @@ class AudioCaptionCollator:
     arguments and stored them without ever reading them, which meant a
     caller who set ``mask_prompt=False`` got a masked prompt and no
     warning. The arguments are gone rather than quietly ignored.
+
+    The trainer hands the collator Arrow rows that name a record rather
+    than carrying it, because the audio is too large to keep in Arrow once
+    per caption. The collator therefore holds the records and resolves an
+    index back to the record it stands for. A feature that already carries
+    its messages is used as it is, so the collator also works directly on
+    records.
     """
 
     def __init__(
@@ -71,11 +85,13 @@ class AudioCaptionCollator:
         *,
         max_length: int = 1024,
         label_pad_token_id: int = IGNORE_INDEX,
+        records: Sequence[Mapping[str, Any]] | None = None,
     ) -> None:
         self.processor = processor
         self.tokenizer = getattr(processor, "tokenizer", processor)
         self.max_length = max_length
         self.label_pad_token_id = label_pad_token_id
+        self.records = list(records) if records is not None else None
 
         self.audio_token_id = self._resolve_token_id(("audio_token_id", "audio_token"), default=258881)
         self.bos_audio_id = self._resolve_token_id(("boa_token_id", "bo_audio_token", "begin_of_audio"), default=256000)
@@ -147,9 +163,75 @@ class AudioCaptionCollator:
         return None
 
     # -- collation ----------------------------------------------------------
+    def _resolve(self, feature: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Return the training record a feature refers to.
+
+        The trainer hands over Arrow rows, and a row names the record it
+        stands for rather than carrying it. The record itself is still in
+        the store, because the audio is too large to keep in Arrow once per
+        caption.
+        """
+        if "messages" in feature:
+            return feature
+        index = feature.get(RECORD_INDEX_COLUMN)
+        if index is None:
+            raise KeyError(
+                f"A feature carries neither 'messages' nor '{RECORD_INDEX_COLUMN}', "
+                "so the record it refers to cannot be found."
+            )
+        if self.records is None:
+            raise KeyError(
+                f"A feature carries '{RECORD_INDEX_COLUMN}' but the collator was built "
+                "without the record store, so the record cannot be resolved."
+            )
+        try:
+            return self.records[int(index)]
+        except IndexError as exc:
+            raise KeyError(
+                f"Record index {index} is outside the store of {len(self.records)} records."
+            ) from exc
+
+    def _ensure_attention_mask(self, batch: dict[str, Any]) -> None:
+        """Make sure the batch carries an attention mask.
+
+        TRL's SFT trainer counts the tokens of every batch to report a
+        throughput figure, and since 1.16 it refuses a batch that carries
+        neither an attention mask nor position ids: the run dies at the
+        first step with ``Expected 'attention_mask' or 'position_ids' in
+        inputs``. Gemma's processor emits the mask, so this fires only for a
+        processor that does not, and it says so rather than staying quiet.
+        """
+        if batch.get("attention_mask") is not None:
+            return
+        input_ids = batch.get("input_ids")
+        if input_ids is None:
+            return
+        eos_token_id = getattr(self.tokenizer, "eos_token_id", None)
+        if eos_token_id is not None and self.pad_token_id == eos_token_id:
+            # Padding and a real end-of-sequence token would be the same id,
+            # so a mask built from it would hide tokens that carry signal.
+            raise ValueError(
+                "The processor returned no attention mask, and the padding token is "
+                "the end-of-sequence token, so the padding cannot be told from a "
+                "real end-of-sequence token. Build the mask in the processor "
+                "instead of guessing it here."
+            )
+        import torch
+
+        ids = input_ids.numpy()
+        mask = (ids != self.pad_token_id).astype(ids.dtype)
+        batch["attention_mask"] = torch.as_tensor(
+            mask, dtype=input_ids.dtype, device=input_ids.device
+        )
+        logger.warning(
+            "The processor returned no attention mask; one was built from the padding "
+            "token id %d. Check that the batch is not losing tokens.",
+            self.pad_token_id,
+        )
+
     def __call__(self, features: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         """Collate a list of records into a padded batch with labels."""
-        messages_batch = [feature["messages"] for feature in features]
+        messages_batch = [self._resolve(feature)["messages"] for feature in features]
 
         batch = self.processor.apply_chat_template(
             messages_batch,
@@ -175,6 +257,8 @@ class AudioCaptionCollator:
                     len(input_ids[0]),
                     self.max_length,
                 )
+
+        self._ensure_attention_mask(batch)
 
         # These columns must survive collation. TRL's default
         # remove_unused_columns=True strips anything the model signature does

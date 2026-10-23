@@ -413,6 +413,25 @@ def run_lora_finetune(
         else None
     )
 
+    # TRL will not accept the in-memory record list as a training set: since
+    # 1.10 it requires a ``datasets.Dataset`` or a ``datasets.IterableDataset``
+    # and refuses anything else with ``train_dataset must be a `Dataset` or
+    # `IterableDataset```. The records cannot simply be written into Arrow
+    # either, because each of the five captions of a clip would carry its own
+    # copy of the waveform, turning 5.6 GB of audio into roughly 28 GB.
+    #
+    # So the trainer receives an Arrow table of record indices, and the
+    # collator resolves each index back to the record in this store. The
+    # evaluation rows are numbered after the training rows, so the two
+    # datasets share one store without overlapping.
+    records = list(dataset.records)
+    if eval_dataset is not None:
+        records.extend(eval_dataset.records)
+    trainer_train_dataset = dataset.to_hf_dataset()
+    trainer_eval_dataset = (
+        eval_dataset.to_hf_dataset(offset=len(dataset)) if eval_dataset is not None else None
+    )
+
     model = load_with_hub_guidance(
         lambda: AutoModelForMultimodalLM.from_pretrained(
             model_config.model_id,
@@ -438,13 +457,13 @@ def run_lora_finetune(
         model.gradient_checkpointing_enable()
         model.enable_input_require_grads()
 
-    collator = AudioCaptionCollator(processor, max_length=train_config.max_seq_length)
+    collator = AudioCaptionCollator(processor, max_length=train_config.max_seq_length, records=records)
 
     trainer = SFTTrainer(
         model=model,
         args=sft_config,
-        train_dataset=dataset,
-        eval_dataset=eval_dataset,
+        train_dataset=trainer_train_dataset,
+        eval_dataset=trainer_eval_dataset,
         data_collator=collator,
         processing_class=processor.tokenizer,
     )

@@ -23,7 +23,7 @@ from ..config import DataConfig
 from ..constants import CAPTIONS_PER_CLIP, GEMMA_EXPECTED_SAMPLE_RATE
 from ..data.audio import assert_gemma_compatible, load_audio
 from ..data.clotho import ClothoSplit
-from .collator import build_training_example
+from .collator import RECORD_INDEX_COLUMN, build_training_example
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +31,17 @@ logger = logging.getLogger(__name__)
 class AudioCaptionDataset:
     """A list of chat-format audio-caption records.
 
-    Kept as an in-memory list rather than a Hugging Face ``Dataset`` because
-    audio has to be resampled to 16 kHz on the way in, and the arrow-backed
-    dataset object would either store 44.1 kHz waveforms that the processor
-    then mis-encodes, or require a custom encode/decode pair for no benefit at
-    this scale.
+    The records stay in memory rather than in Arrow because each of the five
+    captions of a clip carries its own reference to the waveform, and Arrow
+    would copy it every time: the development split is about 5.6 GB of audio
+    once, and roughly 28 GB if every caption carries its own copy.
+
+    TRL will not accept an in-memory list as a training set. Since 1.10 it
+    requires a ``datasets.Dataset`` or a ``datasets.IterableDataset`` and
+    refuses anything else with ``train_dataset must be a `Dataset` or
+    `IterableDataset```. :meth:`to_hf_dataset` provides the Arrow view the
+    trainer accepts, and the collator resolves its rows back to these
+    records.
     """
 
     def __init__(self, records: Sequence[dict[str, Any]], captions_per_clip: int = CAPTIONS_PER_CLIP):
@@ -54,6 +60,28 @@ class AudioCaptionDataset:
     @property
     def n_clips(self) -> int:
         return len(self) // max(self.captions_per_clip, 1)
+
+    def to_hf_dataset(self, *, offset: int = 0) -> Any:
+        """The Arrow view of these records that the TRL trainer accepts.
+
+        The rows carry the index of the record rather than the record
+        itself, because the audio is too large to duplicate into Arrow once
+        per caption. The collator holds the records and resolves the index.
+
+        Args:
+            offset: Index of the first record within the shared store. A
+                training and an evaluation dataset that share one collator
+                need disjoint index ranges, and the evaluation rows are
+                numbered after the training rows.
+
+        Returns:
+            A ``datasets.Dataset`` with one row per record.
+        """
+        from datasets import Dataset
+
+        return Dataset.from_dict(
+            {RECORD_INDEX_COLUMN: list(range(offset, offset + len(self.records)))}
+        )
 
 
 def collate_split(
