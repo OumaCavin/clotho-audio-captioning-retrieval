@@ -450,6 +450,93 @@ source ~/scratch/clotho_retrieval/chui_env.sh
 sbatch run_pipeline_chui.sh
 ```
 
+## The resampler overshoots, and a clip that is not damaged still fails
+
+Job 57912 got further than the last one: the attention fix worked, the model
+loaded, all 1,951 weight shards arrived, and the captioning stage ran for
+eighty-six seconds before dying on the first clip:
+
+```
+ValueError: Waveform peak is 1.101; expected values in [-1, 1].
+```
+
+The message names a peak, so it reads like a damaged file. The file is
+innocent, and the arithmetic is the reason.
+
+Clotho is released as 16-bit PCM at 44.1 kHz and the Gemma 4 front-end wants
+16 kHz, so every clip is resampled on the way in. A resampler reconstructs a
+*bandlimited* signal, and the reconstruction of a signal with a discontinuity
+rings. That ringing is Gibbs overshoot, and its height is proportional to the
+size of the **jump**, not to the peak of the clip. The overshoot of an ideal
+sinc is about 9.6% of the jump, and the largest jump a signal bounded in
+[-1, 1] can contain is 2.0, which puts the ceiling near 1.192.
+
+Measured, on real 16-bit files:
+
+| Signal | Peak after resampling |
+|---|---|
+| a clean 1 kHz tone | 1.0000, no overshoot at all |
+| a full-scale click | 1.0649 |
+| a full-scale step | 1.1568 |
+| a full-scale square wave | 1.1923 |
+
+The 1.101 in the log falls between the click and the step, which is what a
+transient in an ordinary recording produces.
+
+The file cannot be responsible, and this is the part worth being certain
+about. A 16-bit PCM sample is an integer in [-32768, 32767] and `soundfile`
+divides it by 32768, so the largest value any 16-bit file can decode to is
+0.99997. Over 200 random 16-bit files the worst peak was exactly 1.000000.
+**Every peak above 1.0 that appears after resampling came from the
+resampler, never from the file.**
+
+Changing the resampler would not have helped either, which is the reason the
+default was left alone. All of them overshoot:
+
+| Resampler | Peak of a full-scale square wave |
+|---|---|
+| `scipy` | 1.1923 |
+| `fft` | 1.1923 |
+| `soxr_vhq` | 1.1903 |
+| `soxr_hq` | 1.1895 |
+| `polyphase` | 1.1862 |
+
+`soxr` overshoots slightly *more* than `scipy`, so the "default resampling
+degrades the captions" note in `constants.py` is about the resampling
+fidelity, not about the range.
+
+### The fix
+
+The loader now brings the waveform back inside the range the model accepts,
+and does it in the way that changes as little as possible. A **clip** touches
+only the handful of samples the ringing pushed out of range; a rescale would
+multiply the whole waveform and change the loudness of the recording, which
+is part of what distinguishes one recording from another. On a full-scale
+click the clip changes exactly one sample out of 48,000, and the RMS moves by
+0.18% against the 6.1% a rescale would cause.
+
+The two failure modes stay separate. An overshoot that a resampler can
+explain is clipped and logged. A peak beyond
+`AUDIO_OVERSHOOT_LIMIT = 1.25` is raised, because that is not an artefact: it
+means the samples were never divided by 32768, and clipping it would hide a
+genuine decoding bug. The limit sits above the worst peak any of the
+resamplers can produce (1.196) and below the smallest peak a decode bug can
+produce (2.0, which is what an int16 array divided by 2**14 looks like).
+
+`assert_gemma_compatible()` keeps its teeth. The loader now guarantees the
+range, so the check is a backstop for audio that reaches the model by another
+route, and it still rejects an out-of-range waveform rather than trusting the
+loader.
+
+Nothing has to be reinstalled and nothing has to be downloaded again:
+
+```bash
+cd ~/clotho_retrieval_workspace
+git pull origin main
+source ~/scratch/clotho_retrieval/chui_env.sh
+sbatch run_pipeline_chui.sh
+```
+
 ## The stages
 
 `run_pipeline_chui.sh` runs these in order. Each one is skipped when its
@@ -854,6 +941,8 @@ possible.
 | The installer exits with status 5 | a file the model needs is not in the source folder | the message names the file; upload it and run the installer again |
 | `LocalEntryNotFoundError` after installing the weights by hand | the reference file and the snapshot directory name do not agree, or the reference file has a trailing newline, so it names a directory that does not exist | install with `scripts/install_model_cache.py`, which writes both from the same string; if the cache was made by hand, write the reference with `printf` and not with `echo` |
 | `FileNotFoundError` for a WAV file in the fine-tune stage | the validation audio is missing, and the dataset stage only checked two splits | fetch the whole dataset on the login node; the stage now checks all three splits |
+| `ValueError: Waveform peak is 1.101; expected values in [-1, 1]` in the captioning stage | the resampler rings at a discontinuity and pushes the waveform past full scale; a 16-bit file cannot exceed 0.99997, so the overshoot is the resampler's | fixed in the loader, which clips the overshoot back into range and logs it; pull the current code and resubmit |
+| `ValueError: ... has a peak of 2.000, past the 1.25 that resampling can explain` | the samples were never divided by 32768, so the file is not 16-bit PCM | this one is a genuine decoding bug and is raised on purpose; check the file and the decoder rather than clipping it |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
 
 ## Working by hand

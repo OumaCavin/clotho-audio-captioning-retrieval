@@ -1,6 +1,12 @@
 """Data acquisition and preprocessing for Clotho v2.1."""
 
-from .audio import AudioStats, load_audio, resample_for_gemma, waveform_stats
+from .audio import (
+    AudioStats,
+    constrain_to_full_scale,
+    load_audio,
+    resample_for_gemma,
+    waveform_stats,
+)
 from .clotho import (
     ClothoItem,
     ClothoSplit,
@@ -18,6 +24,7 @@ __all__ = [
     "ClothoSplit",
     "DownloadReport",
     "caption_frame",
+    "constrain_to_full_scale",
     "dataset_statistics",
     "download_clotho",
     "ensure_metadata",

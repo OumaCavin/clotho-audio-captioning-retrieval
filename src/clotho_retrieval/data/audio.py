@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 
 from ..constants import (
+    AUDIO_OVERSHOOT_LIMIT,
     CLOTHO_MAX_DURATION_S,
     CLOTHO_SAMPLE_RATE,
     GEMMA_EXPECTED_SAMPLE_RATE,
@@ -56,6 +57,10 @@ def load_audio(
 ) -> np.ndarray:
     """Load a WAV file as float32 in [-1, 1] at ``target_sample_rate``.
 
+    The returned waveform is guaranteed to be inside [-1, 1]. Resampling can
+    push the peak past full scale, so the range is enforced here rather than
+    left to the caller; see :func:`constrain_to_full_scale`.
+
     Args:
         path: Path to a WAV file.
         target_sample_rate: Resample to this rate, or ``None`` to keep native.
@@ -70,6 +75,11 @@ def load_audio(
 
     Returns:
         A 1-D float32 array.
+
+    Raises:
+        ValueError: If the clip is longer than ``max_duration_s`` and
+            truncation was not requested, or if the waveform was not decoded
+            correctly.
     """
     import soundfile as sf
 
@@ -96,6 +106,10 @@ def load_audio(
                 )
             audio = audio[:limit]
 
+    # Resampling can push the peak past full scale, so the range is enforced
+    # here rather than left to the caller. See constrain_to_full_scale.
+    audio = constrain_to_full_scale(audio, label=str(path))
+
     return np.ascontiguousarray(audio, dtype=np.float32)
 
 
@@ -116,6 +130,66 @@ def _resample(
     return np.ascontiguousarray(resampled, dtype=np.float32)
 
 
+def constrain_to_full_scale(
+    audio: np.ndarray,
+    *,
+    label: str | None = None,
+) -> np.ndarray:
+    """Bring a waveform back inside the range the model accepts.
+
+    Resampling does not preserve the amplitude range of its input. A
+    resampler reconstructs a bandlimited signal, and the reconstruction of a
+    signal with a discontinuity rings: the Gibbs overshoot of an ideal sinc
+    is about 9.6 percent of the size of the jump. A 16-bit PCM file is
+    bounded by construction at 0.99997, but a full-scale transient in it
+    comes out of the resampler at about 1.065, and a full-scale square wave
+    at about 1.19.
+
+    That is a property of the resampler, not of the recording, and every
+    resampler this project allows does it. The waveform has to be brought
+    back inside [-1, 1] before the model sees it, because the processor
+    treats anything past full scale as out of range.
+
+    The correction is a clip rather than a rescale. A rescale would move the
+    level of the clip, and the level is part of what distinguishes one
+    recording from another. A clip touches only the handful of samples that
+    the ringing pushed out of range and leaves the rest of the waveform bit
+    for bit unchanged.
+
+    A peak beyond what a resampler can produce is not an artefact. It means
+    the samples were never divided by 32768, and clipping that would hide a
+    real decoding bug, so it is raised instead.
+
+    Args:
+        audio: The waveform to constrain.
+        label: What to call the waveform in the log and in the error.
+
+    Returns:
+        A float32 waveform inside [-1, 1].
+
+    Raises:
+        ValueError: If the peak is beyond the overshoot limit, which means
+            the waveform was not decoded correctly.
+    """
+    if audio.size == 0:
+        return audio
+    peak = float(np.abs(audio).max())
+    if peak <= 1.0:
+        return audio
+    if peak > AUDIO_OVERSHOOT_LIMIT:
+        raise ValueError(
+            f"{label or 'The waveform'} has a peak of {peak:.3f}, past the "
+            f"{AUDIO_OVERSHOOT_LIMIT} that resampling can explain. The samples "
+            "were probably never divided by 32768."
+        )
+    logger.warning(
+        "Clipping %s back to full scale: the resampler pushed the peak to %.4f.",
+        label or "a waveform",
+        peak,
+    )
+    return np.ascontiguousarray(np.clip(audio, -1.0, 1.0), dtype=np.float32)
+
+
 def resample_for_gemma(audio: np.ndarray, orig_sr: int = CLOTHO_SAMPLE_RATE) -> np.ndarray:
     """Convert a waveform to exactly what the Gemma 4 processor expects.
 
@@ -123,8 +197,12 @@ def resample_for_gemma(audio: np.ndarray, orig_sr: int = CLOTHO_SAMPLE_RATE) -> 
     example inside a data loader collate function.
     """
     if orig_sr == GEMMA_EXPECTED_SAMPLE_RATE:
-        return np.ascontiguousarray(audio, dtype=np.float32)
-    return _resample(audio, orig_sr, GEMMA_EXPECTED_SAMPLE_RATE, GEMMA_RESAMPLE_TYPE)
+        converted = np.ascontiguousarray(audio, dtype=np.float32)
+    else:
+        converted = _resample(
+            audio, orig_sr, GEMMA_EXPECTED_SAMPLE_RATE, GEMMA_RESAMPLE_TYPE
+        )
+    return constrain_to_full_scale(converted)
 
 
 def waveform_stats(audio: np.ndarray, sample_rate: int) -> AudioStats:
@@ -177,6 +255,10 @@ def summarize_split_audio(audio_dir: Path, limit: int | None = 200) -> dict[str,
     Used as a sanity check that decoding and resampling behaved: durations
     should sit inside the documented 15-30 s band and peaks should be well
     inside full scale.
+
+    ``n_files_at_full_scale`` counts the files that reach full scale, which
+    is where the resampler's overshoot shows up once the waveform has been
+    clipped back into range.
     """
     paths = sorted(Path(audio_dir).glob("*.wav"))
     if limit is not None:
@@ -194,4 +276,5 @@ def summarize_split_audio(audio_dir: Path, limit: int | None = 200) -> dict[str,
         "rms_mean": float(np.mean([s.rms for s in stats])),
         "silence_fraction_mean": float(np.mean([s.silence_fraction for s in stats])),
         "clipped_fraction_max": max(s.clipped_fraction for s in stats),
+        "n_files_at_full_scale": sum(1 for s in stats if s.clipped_fraction > 0.0),
     }

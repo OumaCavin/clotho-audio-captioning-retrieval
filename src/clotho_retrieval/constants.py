@@ -167,6 +167,28 @@ GEMMA_ATTN_SUBCONFIGS: Final[tuple[str, ...]] = (
 #: degrades caption quality.
 GEMMA_RESAMPLE_TYPE: Final[str] = "scipy"
 
+#: The largest peak a resampled waveform may have before its amplitude is
+#: treated as a decoding bug rather than a resampling artefact.
+#:
+#: A resampler reconstructs a bandlimited signal, and the reconstruction of a
+#: signal with a discontinuity rings. The Gibbs overshoot of an ideal sinc is
+#: about 9.6% of the size of the jump, and the largest jump a signal bounded
+#: in [-1, 1] can contain is 2.0, which puts the ceiling near 1.192. Measured
+#: over the three resamplers this project allows, plus soxr_vhq and
+#: polyphase for good measure, and over the most pathological signal that
+#: can be written, the worst peak produced is 1.196.
+#:
+#: Every one of those resamplers overshoots, so switching to a different one
+#: does not avoid the problem. The peak of a full-scale square wave is 1.192
+#: under scipy and 1.190 under soxr_vhq.
+#:
+#: A 16-bit PCM file can never exceed 1.0 on its own: the largest sample it
+#: can hold is 32767, which decodes to 0.99997. So a peak above 1.0 after
+#: resampling came from the resampler, and a peak above this limit did not
+#: come from the resampler at all. It means the samples were never divided
+#: by 32768.
+AUDIO_OVERSHOOT_LIMIT: Final[float] = 1.25
+
 #: E2B supports a 128K context, but a 30 s clip costs only 750 audio tokens
 #: plus a short instruction, so a captioning batch needs far less. This bound
 #: exists to stop a malformed prompt allocating an unbounded sequence.
