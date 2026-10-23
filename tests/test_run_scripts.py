@@ -48,6 +48,11 @@ def finetune_script():
     return _load_script("run_finetune")
 
 
+@pytest.fixture(scope="module")
+def audit_script():
+    return _load_script("audit_audio_range")
+
+
 # -- the fine-tune entry point ----------------------------------------------
 #
 # The fine-tune is the longest stage of the job and the last one that runs
@@ -441,3 +446,112 @@ def test_collect_artefacts_reports_nothing_when_the_directory_is_empty(figures_s
     assert summary is None
     assert captions == {}
     assert failures is None
+
+
+# -- the audio range audit --------------------------------------------------
+
+
+def _write_wav(path, samples, sample_rate, subtype):
+    """Write a WAV file for the audit to measure."""
+    import soundfile as sf
+
+    sf.write(str(path), samples, sample_rate, subtype=subtype)
+
+
+def _full_scale_white(seconds: float = 1.0, seed: int = 20261023):
+    """A signal whose samples sit at plus or minus one."""
+    rng = np.random.default_rng(seed)
+    n = int(seconds * 44100)
+    return rng.choice([-1.0, 1.0], size=n).astype(np.float32)
+
+
+def test_the_audit_separates_the_decoded_peak_from_the_resampled_peak(
+    audit_script, tmp_path
+):
+    """The two peaks are different quantities and must not be merged.
+
+    A resampler reconstructs a bandlimited signal and the reconstruction
+    rings, so the resampled peak of a file whose samples never leave
+    [-1, 1] can be well past it. The audit exists to keep the two apart:
+    the decoded peak is the file's own content and the resampled peak is
+    the converter's, and a threshold applied to the second one cannot tell
+    a resampling artefact from a decoding bug.
+    """
+    _write_wav(
+        tmp_path / "loud.wav",
+        _full_scale_white(),
+        44100,
+        subtype="PCM_16",
+    )
+
+    summary = audit_script.audit_directory(tmp_path)
+
+    assert summary["n_files"] == 1
+    record = summary["files"][0]
+    assert record["decoded_peak"] <= 1.0, "a PCM_16 file cannot decode past full scale"
+    assert record["resampled_peak"] > record["decoded_peak"], (
+        "the reconstruction rings, so the resampled peak is the larger one"
+    )
+    # The decoded distribution and the resampled distribution are reported
+    # separately, so a reader cannot mistake one for the other.
+    assert summary["decoded_peak"]["max"] <= 1.0
+    assert summary["resampled_peak"]["max"] > 1.0
+    assert summary["n_decoded_above"]["1.25"] == 0
+    assert summary["n_resampled_above"]["1.25"] == 1
+
+
+def test_the_audit_flags_the_files_the_pipeline_would_raise_on(audit_script, tmp_path):
+    """A file that cannot have decoded correctly is named, not averaged away.
+
+    A float file whose samples were never divided by 32768 decodes to 32767,
+    which is a broken decode and is raised on by the pipeline. A 16-bit file
+    at full scale is a perfectly good recording and is not. The audit has to
+    tell those two apart the same way the pipeline does.
+    """
+    _write_wav(
+        tmp_path / "good.wav",
+        _full_scale_white(seconds=0.5),
+        44100,
+        subtype="PCM_16",
+    )
+    _write_wav(
+        tmp_path / "broken.wav",
+        np.full(44100, 32767.0, dtype=np.float32),
+        44100,
+        subtype="FLOAT",
+    )
+
+    summary = audit_script.audit_directory(tmp_path)
+
+    by_name = {record["file"]: record for record in summary["files"]}
+    assert by_name["good.wav"]["would_raise"] is False
+    assert by_name["broken.wav"]["would_raise"] is True
+    assert summary["n_would_raise"] == 1
+    assert summary["subtypes"] == {"PCM_16": 1, "FLOAT": 1}
+
+
+def test_the_audit_can_skip_the_resampling(audit_script, tmp_path):
+    """The decoded peaks alone are worth having when the conversion is slow.
+
+    The resampling is the expensive half of the measurement, and the
+    decoded peaks are the ones the pipeline's ceiling is checked against.
+    """
+    _write_wav(
+        tmp_path / "loud.wav",
+        _full_scale_white(seconds=0.5),
+        44100,
+        subtype="PCM_16",
+    )
+
+    summary = audit_script.audit_directory(tmp_path, measure_resampled=False)
+
+    record = summary["files"][0]
+    assert record["decoded_peak"] > 0.9
+    assert record["resampled_peak"] == record["decoded_peak"]
+
+
+def test_the_audit_says_so_when_there_is_no_audio(audit_script, tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    with pytest.raises(FileNotFoundError):
+        audit_script.audit_directory(empty)
