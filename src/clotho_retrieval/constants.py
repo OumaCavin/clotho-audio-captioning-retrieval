@@ -167,27 +167,41 @@ GEMMA_ATTN_SUBCONFIGS: Final[tuple[str, ...]] = (
 #: degrades caption quality.
 GEMMA_RESAMPLE_TYPE: Final[str] = "scipy"
 
-#: The largest peak a resampled waveform may have before its amplitude is
-#: treated as a decoding bug rather than a resampling artefact.
+#: The amplitude range the Gemma 4 audio front-end accepts. It is also the
+#: range a 16-bit PCM file decodes into, so it is the range the model was
+#: trained on.
+AUDIO_FULL_SCALE: Final[float] = 1.0
+
+#: The highest peak a *decoded file* may have before it is treated as a
+#: broken decode rather than as a loud recording.
 #:
-#: A resampler reconstructs a bandlimited signal, and the reconstruction of a
-#: signal with a discontinuity rings. The Gibbs overshoot of an ideal sinc is
-#: about 9.6% of the size of the jump, and the largest jump a signal bounded
-#: in [-1, 1] can contain is 2.0, which puts the ceiling near 1.192. Measured
-#: over the three resamplers this project allows, plus soxr_vhq and
-#: polyphase for good measure, and over the most pathological signal that
-#: can be written, the worst peak produced is 1.196.
+#: The ceiling is on the file and never on a resampled waveform. A resampler
+#: reconstructs a bandlimited signal, and the reconstruction rings, so the
+#: resampled peak of a waveform that never leaves [-1, 1] can be well past
+#: it: measured on the released Clotho audio, 44.1 kHz to 16 kHz reaches
+#: 1.368 under scipy and 1.432 under soxr_hq, and a synthetic full-scale
+#: white signal reaches 1.763. A ceiling on the resampled peak cannot tell a
+#: resampling artefact from a decoding bug, because the two overlap.
 #:
-#: Every one of those resamplers overshoots, so switching to a different one
-#: does not avoid the problem. The peak of a full-scale square wave is 1.192
-#: under scipy and 1.190 under soxr_vhq.
-#:
-#: A 16-bit PCM file can never exceed 1.0 on its own: the largest sample it
-#: can hold is 32767, which decodes to 0.99997. So a peak above 1.0 after
-#: resampling came from the resampler, and a peak above this limit did not
-#: come from the resampler at all. It means the samples were never divided
-#: by 32768.
-AUDIO_OVERSHOOT_LIMIT: Final[float] = 1.25
+#: The two classic decoding bugs are separated from a loud recording here
+#: instead. Samples that were never divided by 32768 decode to 32767, and
+#: samples divided by 2**14 rather than 2**15 decode to exactly 2.0. Both
+#: are at or above this ceiling, and a released recording is not: every
+#: released Clotho file is 16-bit PCM, bounded at 0.99997 by construction.
+AUDIO_DECODE_CEILING: Final[float] = 2.0
+
+#: The soundfile subtypes that hold integer samples. soundfile scales them
+#: into [-1, 1] when it decodes them, so a file with one of these subtypes
+#: cannot decode past full scale however it is read. A peak above full scale
+#: in one of them means the samples were never scaled, which is a broken
+#: decode and is raised rather than clipped.
+INTEGER_AUDIO_SUBTYPES: Final[tuple[str, ...]] = (
+    "PCM_S8",
+    "PCM_U8",
+    "PCM_16",
+    "PCM_24",
+    "PCM_32",
+)
 
 #: Slack allowed on top of the documented clip ceiling before a clip is
 #: treated as a decoding problem rather than as a released one.

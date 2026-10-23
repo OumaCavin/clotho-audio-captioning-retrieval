@@ -2,6 +2,7 @@
 
 from .audio import (
     AudioStats,
+    assert_decoded_in_range,
     constrain_to_full_scale,
     load_audio,
     resample_for_gemma,
@@ -23,6 +24,7 @@ __all__ = [
     "ClothoItem",
     "ClothoSplit",
     "DownloadReport",
+    "assert_decoded_in_range",
     "caption_frame",
     "constrain_to_full_scale",
     "dataset_statistics",

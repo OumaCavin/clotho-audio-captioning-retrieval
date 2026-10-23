@@ -20,12 +20,14 @@ from pathlib import Path
 import numpy as np
 
 from ..constants import (
+    AUDIO_DECODE_CEILING,
     AUDIO_DURATION_TOLERANCE_S,
-    AUDIO_OVERSHOOT_LIMIT,
+    AUDIO_FULL_SCALE,
     CLOTHO_MAX_DURATION_S,
     CLOTHO_SAMPLE_RATE,
     GEMMA_EXPECTED_SAMPLE_RATE,
     GEMMA_RESAMPLE_TYPE,
+    INTEGER_AUDIO_SUBTYPES,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,9 +60,17 @@ def load_audio(
 ) -> np.ndarray:
     """Load a WAV file as float32 in [-1, 1] at ``target_sample_rate``.
 
-    The returned waveform is guaranteed to be inside [-1, 1]. Resampling can
-    push the peak past full scale, so the range is enforced here rather than
-    left to the caller; see :func:`constrain_to_full_scale`.
+    The returned waveform is guaranteed to be inside [-1, 1]. Two different
+    things can push a waveform past that range and they are handled
+    separately, because only one of them is a fault:
+
+    * the file itself. It is checked before anything else touches it, with
+      :func:`assert_decoded_in_range`, and a file that cannot have decoded
+      correctly is raised rather than repaired.
+    * the resampler. Its reconstruction rings, so the resampled peak of a
+      waveform that never left [-1, 1] can be well past it. That is a
+      property of the resampler, so it is clipped and logged; see
+      :func:`constrain_to_full_scale`.
 
     Args:
         path: Path to a WAV file.
@@ -93,9 +103,20 @@ def load_audio(
         waveform = waveform[:, :1]
     audio = np.ascontiguousarray(waveform[:, 0], dtype=np.float32)
 
+    # The file is checked while it is still exactly what was on disk. A peak
+    # above full scale here is the file's own doing, and the subtype says
+    # whether that is possible: an integer file cannot decode past full
+    # scale, so it means the decode is broken.
+    assert_decoded_in_range(audio, label=str(path), subtype=_read_subtype(path))
+    audio = constrain_to_full_scale(audio, label=str(path), cause="recording")
+
     if target_sample_rate is not None and sample_rate != target_sample_rate:
         audio = _resample(audio, sample_rate, target_sample_rate, resample_type)
         sample_rate = target_sample_rate
+        # The reconstruction rings at every discontinuity, so the peak of the
+        # resampled waveform can be well past full scale even though the file
+        # never was. That is the resampler's doing and it is clipped.
+        audio = constrain_to_full_scale(audio, label=str(path), cause="resampler")
 
     if max_duration_s is not None:
         limit = int(round(max_duration_s * sample_rate))
@@ -121,11 +142,22 @@ def load_audio(
                 )
             audio = audio[:limit]
 
-    # Resampling can push the peak past full scale, so the range is enforced
-    # here rather than left to the caller. See constrain_to_full_scale.
-    audio = constrain_to_full_scale(audio, label=str(path))
-
     return np.ascontiguousarray(audio, dtype=np.float32)
+
+
+def _read_subtype(path: Path | str) -> str | None:
+    """The sample subtype of a file, or None if the header cannot be read.
+
+    The subtype is what tells a bounded file from an unbounded one, so it is
+    worth a second header read. A file whose header cannot be read is
+    reported by the decode itself, a moment later and with a better message.
+    """
+    import soundfile as sf
+
+    try:
+        return sf.info(str(path)).subtype
+    except (RuntimeError, OSError, ValueError):
+        return None
 
 
 def _resample(
@@ -145,10 +177,67 @@ def _resample(
     return np.ascontiguousarray(resampled, dtype=np.float32)
 
 
+def assert_decoded_in_range(
+    audio: np.ndarray,
+    *,
+    label: str | None = None,
+    subtype: str | None = None,
+) -> None:
+    """Raise if a decoded waveform is not something a released file can be.
+
+    The check belongs on the *decoded* file, before any resampling, because
+    that is the only point where the file's own content can be told apart
+    from the artefacts of processing it.
+
+    A file with an integer subtype cannot decode past full scale. soundfile
+    divides an integer sample by its scale factor, so the largest value a
+    16-bit file can produce is 32767/32768. A peak above 1.0 in one of them
+    means the samples were never scaled, which is a broken decode, and it is
+    raised rather than clipped because clipping it would hide the fault.
+
+    A floating-point file has no such guarantee. It may hold a recording
+    that was mastered above full scale, which is clipped, or it may hold raw
+    integers that were never scaled, which is a broken decode. The two are
+    separated by ``AUDIO_DECODE_CEILING``, which sits above any recording
+    and at or below the smallest peak either classic bug produces: samples
+    that were never divided by 32768 decode to 32767, and samples divided
+    by 2**14 rather than 2**15 decode to exactly 2.0.
+
+    Args:
+        audio: The decoded waveform.
+        label: What to call the waveform in the error.
+        subtype: The soundfile subtype the waveform was decoded from, if it
+            is known. ``None`` means only the numeric ceiling applies.
+
+    Raises:
+        ValueError: If the waveform could not have come out of a released
+            file.
+    """
+    if audio.size == 0:
+        return
+    peak = float(np.abs(audio).max())
+    if peak <= AUDIO_FULL_SCALE:
+        return
+    name = label or "The waveform"
+    if subtype in INTEGER_AUDIO_SUBTYPES:
+        raise ValueError(
+            f"{name} decoded to a peak of {peak:.3f}, but a {subtype} file "
+            "cannot exceed full scale: its samples were never divided by "
+            "their scale factor."
+        )
+    if peak >= AUDIO_DECODE_CEILING:
+        raise ValueError(
+            f"{name} has a peak of {peak:.3f}, past the {AUDIO_DECODE_CEILING} "
+            "a released recording can reach. The samples were probably never "
+            "divided by 32768."
+        )
+
+
 def constrain_to_full_scale(
     audio: np.ndarray,
     *,
     label: str | None = None,
+    cause: str = "resampler",
 ) -> np.ndarray:
     """Bring a waveform back inside the range the model accepts.
 
@@ -156,9 +245,11 @@ def constrain_to_full_scale(
     resampler reconstructs a bandlimited signal, and the reconstruction of a
     signal with a discontinuity rings: the Gibbs overshoot of an ideal sinc
     is about 9.6 percent of the size of the jump. A 16-bit PCM file is
-    bounded by construction at 0.99997, but a full-scale transient in it
-    comes out of the resampler at about 1.065, and a full-scale square wave
-    at about 1.19.
+    bounded by construction at 0.99997, but the peak of the file says
+    nothing about the peak of the resampled waveform. Measured on the
+    released Clotho audio, a clip whose peak is exactly 1.0 comes out of
+    the 44.1 kHz to 16 kHz conversion at 1.368, and a synthetic full-scale
+    white signal reaches 1.763.
 
     That is a property of the resampler, not of the recording, and every
     resampler this project allows does it. The waveform has to be brought
@@ -171,38 +262,41 @@ def constrain_to_full_scale(
     the ringing pushed out of range and leaves the rest of the waveform bit
     for bit unchanged.
 
-    A peak beyond what a resampler can produce is not an artefact. It means
-    the samples were never divided by 32768, and clipping that would hide a
-    real decoding bug, so it is raised instead.
+    Nothing is raised here. A resampled waveform is the resampler's doing,
+    so the peak of one cannot be used to diagnose the file it came from;
+    the file is checked by :func:`assert_decoded_in_range` instead, before
+    it is resampled.
 
     Args:
         audio: The waveform to constrain.
-        label: What to call the waveform in the log and in the error.
+        label: What to call the waveform in the log.
+        cause: What pushed the waveform past full scale. ``"resampler"``
+            for the ringing of a bandlimited reconstruction, and
+            ``"recording"`` for a file that was mastered above full scale.
 
     Returns:
         A float32 waveform inside [-1, 1].
-
-    Raises:
-        ValueError: If the peak is beyond the overshoot limit, which means
-            the waveform was not decoded correctly.
     """
     if audio.size == 0:
         return audio
     peak = float(np.abs(audio).max())
-    if peak <= 1.0:
+    if peak <= AUDIO_FULL_SCALE:
         return audio
-    if peak > AUDIO_OVERSHOOT_LIMIT:
-        raise ValueError(
-            f"{label or 'The waveform'} has a peak of {peak:.3f}, past the "
-            f"{AUDIO_OVERSHOOT_LIMIT} that resampling can explain. The samples "
-            "were probably never divided by 32768."
+    if cause == "recording":
+        logger.warning(
+            "Clipping %s back to full scale: the recording itself peaks at %.4f.",
+            label or "a waveform",
+            peak,
         )
-    logger.warning(
-        "Clipping %s back to full scale: the resampler pushed the peak to %.4f.",
-        label or "a waveform",
-        peak,
+    else:
+        logger.warning(
+            "Clipping %s back to full scale: the resampler pushed the peak to %.4f.",
+            label or "a waveform",
+            peak,
+        )
+    return np.ascontiguousarray(
+        np.clip(audio, -AUDIO_FULL_SCALE, AUDIO_FULL_SCALE), dtype=np.float32
     )
-    return np.ascontiguousarray(np.clip(audio, -1.0, 1.0), dtype=np.float32)
 
 
 def resample_for_gemma(audio: np.ndarray, orig_sr: int = CLOTHO_SAMPLE_RATE) -> np.ndarray:
@@ -211,13 +305,14 @@ def resample_for_gemma(audio: np.ndarray, orig_sr: int = CLOTHO_SAMPLE_RATE) -> 
     Use this when audio has already been decoded outside this module, for
     example inside a data loader collate function.
     """
+    assert_decoded_in_range(audio)
     if orig_sr == GEMMA_EXPECTED_SAMPLE_RATE:
         converted = np.ascontiguousarray(audio, dtype=np.float32)
     else:
         converted = _resample(
             audio, orig_sr, GEMMA_EXPECTED_SAMPLE_RATE, GEMMA_RESAMPLE_TYPE
         )
-    return constrain_to_full_scale(converted)
+    return constrain_to_full_scale(converted, cause="resampler")
 
 
 def waveform_stats(audio: np.ndarray, sample_rate: int) -> AudioStats:
