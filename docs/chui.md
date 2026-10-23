@@ -52,6 +52,10 @@ squeue -u $USER
 tail -f ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.out
 ```
 
+The `.out` file is the summary log, and it carries the traceback of a failed
+stage, so one paste is enough to diagnose a failure. Each stage also keeps
+its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`.
+
 `setup_chui.sh` takes a few minutes. It creates the conda environment, which
 is the slow part, and it fetches the 7 GiB dataset and the model weights **on
 the login node**, where the route out to the internet is. The batch job then
@@ -118,11 +122,14 @@ VERIFY_PARTITION=gpulong \
   conda_local/pkgs/                     the conda package cache
   data/clotho/                          Clotho v2.1, about 7 GiB
   results/zeroshot/                     the zero-shot captions and metrics
+  results/zeroshot/checkpoints/         the captions of a zero-shot run in progress
   results/finetuned/                    the fine-tuned captions and metrics
+  results/finetuned/checkpoints/        the captions of a fine-tuned run in progress
   results/retrieval_summary.json        the numbers the report quotes
   runs/gemma4-e2b-lora/                 the LoRA adapter and the training outcome
   figures/                              the report figures
   logs/                                 the Slurm logs
+  logs/stage_<name>.log                 the output of one stage, kept on its own
   cache/                                Hugging Face, torch, matplotlib, CoreNLP
   tmp/                                  TMPDIR
   chui_env.sh                           the environment file
@@ -537,6 +544,28 @@ source ~/scratch/clotho_retrieval/chui_env.sh
 sbatch run_pipeline_chui.sh
 ```
 
+### The other edge of the same resampling
+
+The ceiling on a clip's length is applied to the sample count *after* the
+resampling, and a resampler does not return exactly the number of samples the
+ratio implies. A released clip of 30.00002 s at 44.1 kHz becomes 480,001
+samples at 16 kHz: one sample past the limit of 480,000. The message that
+comes out of that reads "is 30.00s, above the 30.0s limit", because the
+duration is rounded to two decimals, so it names a cause one level below
+where it points.
+
+The first length that overshoots is 1,323,001 samples at 44.1 kHz, and the
+overshoot is one sample wide, so a thousand-clip run would fail on a clip
+that is not damaged.
+
+The loader now allows `AUDIO_DURATION_TOLERANCE_S = 0.1` of slack above the
+ceiling, cuts such a clip to the ceiling, and logs it. The model truncates
+the waveform at exactly that limit anyway -- its own feature extractor is
+built with `max_length=480_000` and `truncation=True` -- so cutting it here
+changes nothing the model would not have done itself. A clip that is further
+past the ceiling than the tolerance allows is still a decoding problem and
+is still raised.
+
 ## The stages
 
 `run_pipeline_chui.sh` runs these in order. Each one is skipped when its
@@ -595,6 +624,69 @@ AUTO_RESUBMIT=1 sbatch run_pipeline_chui.sh
 
 The job resubmits itself while the run is incomplete, up to `MAX_RESUBMITS`
 times, and every completed stage is skipped on the next attempt.
+
+### The stage logs
+
+Slurm sends the two streams of a job to two files: stdout to
+`pipeline_<jobid>.out` and stderr to `pipeline_<jobid>.err`. The pipeline's
+own progress lines go to the first, and a Python traceback goes to the
+second. A summary log pasted on its own therefore says that a stage failed
+without saying why, and the reason has to be fetched from a second file
+before the failure can be acted on. That is one extra round trip for every
+failure, and the failures are the ones that cost the most.
+
+Each stage now runs through a helper that tees its combined output into two
+places: the summary log, and a file of its own under
+`~/scratch/clotho_retrieval/logs/`. The last twenty-five lines of that file
+are echoed into the summary log when the stage fails.
+
+```bash
+# the old way: the traceback is in a second file
+tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_57927.err
+
+# the new way: the summary log carries it, and the stage keeps its own
+tail -n 60 ~/scratch/clotho_retrieval/logs/stage_caption_zero.log
+```
+
+The summary log answers both questions on its own now: what happened, and
+why.
+
+### A captioning run resumes where it stopped
+
+The captioning stage is 1,045 clips of GPU work, and it failed several times
+while this project was being built. Before the checkpoint existed, every one
+of those failures threw away the clips that had already been captioned and
+made the next attempt start again at the first clip.
+
+The stage now writes the captions it has produced to a checkpoint file after
+every batch:
+
+```
+results/zeroshot/checkpoints/captions_zero_shot_evaluation.json
+results/finetuned/checkpoints/captions_fine_tuned_evaluation.json
+```
+
+A run that finds a checkpoint whose settings match its own resumes from it
+and captions only the clips that are missing. A checkpoint written under
+different settings -- a different prompt, a different model, a different
+split -- is ignored and every clip is captioned again, because the captions
+in it answer a different question.
+
+The checkpoint is written to a temporary name and moved into place, so a run
+that is killed during the write cannot leave a file that looks complete and
+is not. A checkpoint that cannot be read is ignored rather than trusted: a
+caption set with a hole in it would be scored against a gallery that is
+smaller than the split, and the retrieval numbers would then be measured
+against the wrong number of clips.
+
+The checkpoint sits in a directory of its own rather than next to the final
+artefact, because the figures stage collects the caption files with a glob
+over the output directory and a half-finished run must not be mistaken for a
+finished one.
+
+The cost of the stage accounts for the earlier attempts. A run that was
+started twice spent the time of both attempts on the accelerator, and a cost
+table that only counted the last one would understate it.
 
 ## Resources
 
@@ -943,6 +1035,9 @@ possible.
 | `FileNotFoundError` for a WAV file in the fine-tune stage | the validation audio is missing, and the dataset stage only checked two splits | fetch the whole dataset on the login node; the stage now checks all three splits |
 | `ValueError: Waveform peak is 1.101; expected values in [-1, 1]` in the captioning stage | the resampler rings at a discontinuity and pushes the waveform past full scale; a 16-bit file cannot exceed 0.99997, so the overshoot is the resampler's | fixed in the loader, which clips the overshoot back into range and logs it; pull the current code and resubmit |
 | `ValueError: ... has a peak of 2.000, past the 1.25 that resampling can explain` | the samples were never divided by 32768, so the file is not 16-bit PCM | this one is a genuine decoding bug and is raised on purpose; check the file and the decoder rather than clipping it |
+| `ValueError: ... is 30.00s, above the 30.0s limit` | the limit is applied after resampling, and a resampler does not return exactly the number of samples the ratio implies, so a released clip can land one sample past it | fixed in the loader, which allows `AUDIO_DURATION_TOLERANCE_S` of slack and cuts such a clip to the ceiling, which is where the model truncates it anyway; pull the current code and resubmit |
+| The summary log says a stage FAILED but not why | Slurm sends stdout and stderr to two files, and the traceback was only in the second one | fixed: the summary log now carries the traceback, and each stage keeps its own log under `~/scratch/clotho_retrieval/logs/stage_<name>.log`; for an older job, `tail -n 60 ~/scratch/clotho_retrieval/logs/pipeline_<jobid>.err` |
+| A captioning run started again at the first clip | the stage saved nothing until the end, so a failure near the end of 1,045 clips threw away all of it | fixed: the stage writes a checkpoint after every batch and resumes from it; a checkpoint under different settings is ignored rather than reused |
 | Out of disk on scratch | the dataset, the weights and the results all live there | `du -sh ~/scratch/clotho_retrieval/*` |
 
 ## Working by hand

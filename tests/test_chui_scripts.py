@@ -416,6 +416,47 @@ def test_the_stage_loop_runs_every_stage_through_the_runner() -> None:
     assert '"stage_${stage}"' not in loop.group(0), loop.group(0)
 
 
+def test_the_guide_documents_the_stage_logs() -> None:
+    """The per-stage log has to be findable from the guide.
+
+    The point of the stage log is that the reason a stage failed is in the
+    file the operator is already looking at. A log that exists but is not
+    written down is the same as no log at all.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    assert "The stage logs" in guide
+    assert "stage_<name>.log" in guide
+    # The command that shows the traceback of the job that failed.
+    assert "pipeline_57927.err" in guide
+
+
+def test_the_guide_documents_the_captioning_checkpoint() -> None:
+    """A checkpoint that is not written down is a checkpoint nobody uses.
+
+    The stage writes it on its own, so an operator does not have to know
+    about it for it to work. They do have to know about it to delete it when
+    the prompt or the model changes, because a checkpoint under different
+    settings is ignored and the run starts again.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    assert "A captioning run resumes where it stopped" in guide
+    assert "checkpoints/captions_zero_shot_evaluation.json" in guide
+    assert "checkpoints/captions_fine_tuned_evaluation.json" in guide
+
+
+def test_the_guide_documents_the_duration_tolerance() -> None:
+    """The tolerance is a silent change to what the loader accepts.
+
+    A clip that is a fraction over the ceiling is now cut rather than
+    rejected, and the log line that says so is the only evidence that it
+    happened. The guide has to explain why the ceiling is not simply the
+    ceiling.
+    """
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    assert "The other edge of the same resampling" in guide
+    assert "AUDIO_DURATION_TOLERANCE_S" in guide
+
+
 # ---------------------------------------------------------------------------
 # The artefact paths against the library that writes them
 # ---------------------------------------------------------------------------
