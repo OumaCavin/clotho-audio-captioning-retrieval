@@ -105,7 +105,7 @@ def check_spice_prerequisites() -> tuple[bool, str]:
 
 
 def _prepare_corpus(
-    candidates: Mapping[str, Sequence[str]],
+    candidates: Mapping[str, str],
     references: Mapping[str, Sequence[str]],
 ) -> list[tuple[str, dict[str, list[str]]]]:
     """Build the ``(key, {candidates, references})`` list aac-metrics wants.
@@ -115,7 +115,7 @@ def _prepare_corpus(
     setup; scoring a candidate against only one reference would make the
     numbers incomparable with the published literature.
     """
-    corpus = []
+    corpus: list[tuple[str, dict[str, list[str]]]] = []
     for key, candidate in candidates.items():
         refs = list(references.get(key, []))
         if not refs:
@@ -359,7 +359,7 @@ def per_clip_metrics(
     smoothing = SmoothingFunction().method1
     out: dict[str, dict[str, float]] = {}
     for key, candidate in candidates.items():
-        refs = [list(r) for r in references[key]]
+        refs = list(references[key])
         tokenised_hyp = candidate.lower().split()
         tokenised_refs = [r.lower().split() for r in refs]
         bleu4 = sentence_bleu(tokenised_refs, tokenised_hyp, weights=(0.25,) * 4, smoothing_function=smoothing)
