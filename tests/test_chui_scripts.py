@@ -290,6 +290,133 @@ def test_the_batch_script_skips_a_stage_when_its_output_is_present() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The stage runner
+# ---------------------------------------------------------------------------
+#
+# The stage functions write their progress to stdout and their failures to
+# stderr, and Slurm sends those to two different files. A summary log that
+# is pasted on its own then says that a stage failed without saying why, and
+# the reason has to be fetched from a second file before the failure can be
+# acted on. Every failure of this project so far cost a round trip for
+# exactly that reason.
+
+
+def _run_a_stage(root: Path, *, stage_status: int) -> tuple[int, str, str]:
+    """Run the pipeline's stage runner against a stage that behaves like one.
+
+    The stage prints a progress line on stdout, prints a traceback on
+    stderr and exits with a status, which is what a Python stage does when
+    it raises.
+    """
+    harness = root / "stage_runner.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'SCRATCH_ROOT="{root}"',
+                f'REPO_DIR="{ROOT}"',
+                'cd "${REPO_DIR}"',
+                _shell_function(PIPELINE, "log"),
+                _shell_function(PIPELINE, "run_stage"),
+                "stage_demo() {",
+                '  echo "captioning the split"',
+                '  echo "Traceback (most recent call last):" >&2',
+                '  echo "  ValueError: the waveform is 30.00s" >&2',
+                f"  exit {stage_status}",
+                "}",
+                "run_stage demo",
+                "status=$?",
+                'echo "runner_status=${status}"',
+                'exit "${status}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(root)},
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+def test_the_output_of_a_failing_stage_reaches_the_summary_log() -> None:
+    """One pasted file has to carry both what happened and why.
+
+    The traceback of a Python stage is written to stderr, and Slurm puts
+    stderr in a file of its own. The runner merges the two streams, so the
+    summary log holds the traceback too.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _status, out, _err = _run_a_stage(root, stage_status=1)
+
+    assert "captioning the split" in out, out
+    assert "Traceback (most recent call last):" in out, out
+    assert "ValueError: the waveform is 30.00s" in out, out
+
+
+def test_a_failing_stage_is_reported_with_the_reason_it_failed() -> None:
+    """The failure has to name the status and quote the tail of the log."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, _out, err = _run_a_stage(root, stage_status=1)
+
+    assert status != 0, "the runner hid the failure"
+    assert "stage demo exited with status 1" in err, err
+    assert "the last lines of" in err, err
+    assert "ValueError: the waveform is 30.00s" in err, err
+
+
+def test_a_stage_that_succeeds_leaves_the_runner_succeeding() -> None:
+    """A stage that works must not be reported as a failure."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        status, out, err = _run_a_stage(root, stage_status=0)
+
+    assert status == 0, f"the runner failed a stage that worked:\n{out}\n{err}"
+    assert "exited with status" not in err, err
+
+
+def test_the_output_of_a_stage_is_kept_in_a_file_of_its_own() -> None:
+    """The stage log is where the whole output of a stage is kept.
+
+    It is the file to read when a stage printed something that scrolled past
+    the end of the summary log.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _run_a_stage(root, stage_status=1)
+        stage_log = root / "logs" / "stage_demo.log"
+
+        assert stage_log.exists(), "the stage wrote no log of its own"
+        text = stage_log.read_text(encoding="utf-8")
+
+    assert "captioning the split" in text, text
+    assert "Traceback (most recent call last):" in text, text
+
+
+def test_the_stage_loop_runs_every_stage_through_the_runner() -> None:
+    """A stage run outside the runner keeps its output in a file nobody reads.
+
+    The runner is what puts the output of a stage into the summary log. A
+    stage called directly leaves its traceback in the separate error file,
+    and the summary log goes on saying only that the stage failed.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    loop = re.search(
+        r"^for stage in \$\{ALL_STAGES\}.*?^done", text, re.MULTILINE | re.DOTALL
+    )
+    assert loop, "the stage loop was not found"
+    assert 'run_stage "${stage}"' in loop.group(0), loop.group(0)
+    assert '"stage_${stage}"' not in loop.group(0), loop.group(0)
+
+
+# ---------------------------------------------------------------------------
 # The artefact paths against the library that writes them
 # ---------------------------------------------------------------------------
 

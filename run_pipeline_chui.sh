@@ -136,6 +136,41 @@ should_skip() {
 mark_done() { COMPLETED_STAGES="${COMPLETED_STAGES} $1"; }
 mark_failed() { FAILED_STAGES="${FAILED_STAGES} $1"; }
 
+# Run a stage and keep everything it printed.
+#
+# The stage functions write their progress to stdout and their failures to
+# stderr, and Slurm sends those to two different files. A summary log that
+# is pasted on its own then says that a stage failed without saying why,
+# and the reason has to be fetched from a second file before the failure
+# can be acted on.
+#
+# The output of the stage is therefore teed into the summary log and into a
+# file of its own, and the tail of that file is echoed when the stage
+# fails. One pasted file then answers both questions: what happened, and
+# why.
+#
+# The status of the stage is read from PIPESTATUS rather than from the
+# pipeline, because tee succeeds even when the stage does not.
+run_stage() {
+  local stage="$1"
+  local stage_log="${SCRATCH_ROOT}/logs/stage_${stage}.log"
+  local status=0
+
+  mkdir -p "${SCRATCH_ROOT}/logs"
+  : > "${stage_log}"
+  log "stage ${stage}: running, its output is kept in ${stage_log}"
+  "stage_${stage}" 2>&1 | tee -a "${stage_log}"
+  status="${PIPESTATUS[0]}"
+  if [ "${status}" -ne 0 ]; then
+    fail "stage ${stage} exited with status ${status}"
+    fail "the last lines of ${stage_log}:"
+    tail -n 25 "${stage_log}" 2>/dev/null | while IFS= read -r line; do
+      fail "  ${line}"
+    done
+  fi
+  return "${status}"
+}
+
 # Whether the Clotho audio is already on disk.
 #
 # All three splits are needed, not two. The fine-tune stage trains on the
@@ -512,7 +547,7 @@ for stage in ${ALL_STAGES}; do
     continue
   fi
   log "stage ${stage}: starting"
-  if "stage_${stage}"; then
+  if run_stage "${stage}"; then
     mark_done "${stage}"
     log "stage ${stage}: done"
   else
