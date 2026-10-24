@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 import numpy as np
@@ -42,6 +42,22 @@ class BootstrapResult:
     n_resamples: int
     n_units: int
     unit: str
+    #: The bootstrap replicates, kept as a histogram.
+    #:
+    #: A percentile interval is a statement about a distribution of
+    #: estimates, and the distribution is the more informative object: it
+    #: shows whether the interval is narrow because the estimate is stable
+    #: or because it was cut from a distribution with a long tail. Keeping
+    #: the replicates means the report can show how its interval was
+    #: derived and a reader can check it, instead of taking the two
+    #: numbers on trust.
+    #:
+    #: A histogram rather than the raw replicates, because ten thousand
+    #: floats per interval would make the summary file large enough that
+    #: reading it becomes the problem. For a discrete statistic such as
+    #: recall the distribution is concentrated on a few values, and the
+    #: histogram shows that honestly.
+    replicate_histogram: dict[str, list[float]] = field(default_factory=dict)
 
     @property
     def std_error(self) -> float:
@@ -64,6 +80,38 @@ class BootstrapResult:
         :func:`compare_conditions` for a proper paired test.
         """
         return not (self.ci_high < other.ci_low or other.ci_high < self.ci_low)
+
+
+#: The number of bins in a replicate histogram.
+HISTOGRAM_BINS = 60
+
+
+def _replicate_histogram(replicates: np.ndarray) -> dict[str, list[float]]:
+    """Summarise bootstrap replicates as a histogram of plain lists.
+
+    The number of bins follows the data rather than being fixed. A fixed
+    count asks numpy for bins narrower than the spread of the replicates,
+    and numpy refuses to build them: a bootstrap of a nearly constant
+    statistic produces exactly that, and the ValueError it raises would
+    take the whole evaluation down with the histogram that was only ever
+    meant to be a picture. So the count is halved until numpy can build
+    the bins, and one bin is always possible.
+    """
+    if replicates.size == 0:
+        return {"edges": [], "counts": []}
+    finite = replicates[np.isfinite(replicates)]
+    if finite.size == 0:
+        return {"edges": [], "counts": []}
+    bins = max(1, min(HISTOGRAM_BINS, int(finite.size)))
+    while bins > 1:
+        try:
+            counts, edges = np.histogram(finite, bins=bins)
+        except ValueError:
+            bins = max(1, bins // 2)
+            continue
+        return {"edges": edges.tolist(), "counts": counts.tolist()}
+    counts, edges = np.histogram(finite, bins=1)
+    return {"edges": edges.tolist(), "counts": counts.tolist()}
 
 
 def _group_indices(keys: Sequence[str]) -> dict[str, np.ndarray]:
@@ -138,6 +186,7 @@ def bootstrap_ci(
         n_resamples=n_resamples,
         n_units=n_units,
         unit=unit,
+        replicate_histogram=_replicate_histogram(replicate_estimates),
     )
 
 
@@ -229,6 +278,7 @@ def paired_difference(
         n_resamples=n_resamples,
         n_units=n_units,
         unit="clip",
+        replicate_histogram=_replicate_histogram(replicates),
     )
 
 

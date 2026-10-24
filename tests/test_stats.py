@@ -126,6 +126,33 @@ def test_paired_difference_detects_a_real_improvement() -> None:
     assert significance_of_difference(result).startswith("positive")
 
 
+def test_a_perfectly_paired_difference_still_produces_a_histogram() -> None:
+    """A constant difference must not take the whole evaluation down.
+
+    Every replicate is the same number, so the spread is smaller than the
+    resolution of a float and numpy refuses to build sixty bins across it.
+    The histogram is only ever a picture, and losing it is cheap; the
+    ValueError it used to raise was not.
+    """
+    rng = np.random.default_rng(5)
+    base = rng.random(120)
+    improved = base + 0.08
+    groups = [f"clip{i // 5}" for i in range(120)]
+    result = paired_difference(improved, base, groups, n_resamples=500)
+    histogram = result.replicate_histogram
+    assert histogram["edges"]
+    assert histogram["counts"]
+    assert sum(histogram["counts"]) == 500
+    assert len(histogram["edges"]) == len(histogram["counts"]) + 1
+
+
+def test_a_histogram_of_replicates_that_never_move_is_still_a_histogram() -> None:
+    result = bootstrap_ci([0.5] * 20, n_resamples=200)
+    histogram = result.replicate_histogram
+    assert len(histogram["edges"]) == len(histogram["counts"]) + 1
+    assert sum(histogram["counts"]) == 200
+
+
 def test_paired_difference_detects_no_change() -> None:
     rng = np.random.default_rng(6)
     base = rng.random(120)
