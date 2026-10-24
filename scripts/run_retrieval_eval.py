@@ -28,7 +28,6 @@ import argparse
 import json
 import logging
 import sys
-from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,108 +35,38 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from clotho_retrieval.config import load_config  # noqa: E402
-from clotho_retrieval.metrics.stats import (  # noqa: E402
-    bootstrap_ci,
-    cohen_dz,
-    compare_metric_table,
-    significance_of_difference,
+from clotho_retrieval.analysis.summary import (  # noqa: E402
+    ConditionArtefacts,
+    comparison_rows,
+    rebuild_summary,
+    summary_rows,
 )
+from clotho_retrieval.config import load_config  # noqa: E402
 from clotho_retrieval.pipeline import ExperimentPipeline  # noqa: E402
 
 logger = logging.getLogger("run_retrieval_eval")
 
-#: Metrics bootstrapped per condition, in report order. The names match the
-#: column headers used in the results table.
-METRIC_NAMES = ("R@1", "R@5", "R@10", "mAP@10", "MRR")
 
+def _payload(evaluations: dict[str, Any]) -> dict[str, Any]:
+    """The saved-artefact shape, built from evaluations still in memory.
 
-def per_query_scores(
-    ranks: np.ndarray, recall_at: Sequence[int], map_at: Sequence[int]
-) -> dict[str, np.ndarray]:
-    """Expand 1-based ranks into one score vector per reported metric.
-
-    Each metric has to be bootstrapped from the same per-query quantity that
-    produced the point estimate, otherwise the interval describes a different
-    statistic than the headline number. With one relevant item per query,
-    mAP@10 is ``1/rank`` where the rank is within 10 and 0 elsewhere, which is
-    why mAP@10 and R@10 are not interchangeable.
+    The summary is built from the same payload the artefact file holds, so
+    the summary the evaluation writes and the summary rebuilt from the file
+    on disk are the same summary rather than two that look alike.
     """
-    ranks = np.asarray(ranks, dtype=float)
-    scores: dict[str, np.ndarray] = {}
-    for k in sorted(set(recall_at) | set(map_at)):
-        if k in recall_at:
-            scores[f"R@{k}"] = (ranks <= k).astype(float)
-        if k in map_at:
-            scores[f"mAP@{k}"] = np.where(ranks <= k, 1.0 / ranks, 0.0)
-    scores["MRR"] = 1.0 / ranks
-    return scores
-
-
-def bootstrap_all(
-    scores: dict[str, np.ndarray],
-    groups: Sequence[str],
-    *,
-    n_resamples: int,
-    confidence_level: float,
-    seed: int,
-    label: str,
-) -> dict[str, dict[str, Any]]:
-    """Bootstrap every metric for one system, keyed by metric then condition."""
-    out: dict[str, dict[str, Any]] = {}
-    for metric, values in scores.items():
-        result = bootstrap_ci(
-            values,
-            name=f"{label}:{metric}",
-            groups=groups,
-            n_resamples=n_resamples,
-            confidence_level=confidence_level,
-            seed=seed,
-        )
-        out[metric] = {label: result.to_dict()}
-    return out
-
-
-def compare_pair(
-    scores_a: dict[str, np.ndarray],
-    scores_b: dict[str, np.ndarray],
-    groups: Sequence[str],
-    *,
-    label_a: str,
-    label_b: str,
-    n_resamples: int,
-    confidence_level: float,
-    seed: int,
-) -> dict[str, Any]:
-    """Paired comparison of two conditions across every shared metric."""
-    table = compare_metric_table(
-        scores_a,
-        scores_b,
-        groups,
-        label_a=label_a,
-        label_b=label_b,
-        n_resamples=n_resamples,
-        confidence_level=confidence_level,
-        seed=seed,
-    )
-    payload: dict[str, Any] = {}
-    for metric, results in table.items():
-        delta_key = f"delta_{label_a}_minus_{label_b}"
-        delta = results[delta_key]
-        payload[metric] = {
-            "per_condition": {k: v.to_dict() for k, v in results.items()},
-            "cohen_dz": cohen_dz(scores_a[metric], scores_b[metric]),
-            "verdict": significance_of_difference(delta),
-        }
-    return payload
-
-
-def format_ci(result: dict[str, Any]) -> str:
-    """One cell of the results table: estimate with a bracketed interval."""
-    return (
-        f"{result['estimate']:.4f} "
-        f"[{result['ci_low']:.4f}, {result['ci_high']:.4f}]"
-    )
+    return {
+        "rows": [e.metrics.summary_row() for e in evaluations.values()],
+        "ranks": {
+            e.system: [int(r) for r in np.asarray(e.ranks).tolist()]
+            for e in evaluations.values()
+            if np.asarray(e.ranks).size
+        },
+        "query_clip_ids": {
+            e.system: list(e.query_clip_ids)
+            for e in evaluations.values()
+            if e.query_clip_ids
+        },
+    }
 
 
 def main() -> int:
@@ -211,23 +140,7 @@ def main() -> int:
             + "\nRun scripts/run_captioning.py for each condition first."
         )
 
-    summary: dict[str, Any] = {
-        "protocol": config.retrieval.gallery_split,
-        "split": config.retrieval.gallery_split,
-        "recall_at": list(config.retrieval.recall_at),
-        "map_at": list(config.retrieval.map_at),
-        "bootstrap": {
-            "n_resamples": stats.bootstrap_samples,
-            "confidence_level": stats.confidence_level,
-            "unit_of_resampling": stats.unit_of_resampling,
-            "seed": stats.seed,
-        },
-        "conditions": {},
-    }
-
-    per_condition_scores: dict[str, dict[str, np.ndarray]] = {}
-    query_groups: dict[str, list[str]] = {}
-
+    artefacts: list[ConditionArtefacts] = []
     for condition, caption_file in zip(args.conditions, caption_files, strict=False):
         logger.info("Evaluating condition %s from %s", condition, caption_file)
         path, evaluations = pipeline.retrieve(
@@ -245,47 +158,28 @@ def main() -> int:
                 f"Condition {condition} produced systems "
                 f"{sorted(evaluations)}; expected {system_name!r}."
             )
-        evaluation = evaluations[system_name]
 
-        scores = per_query_scores(
-            evaluation.ranks, config.retrieval.recall_at, config.retrieval.map_at
+        artefacts.append(
+            ConditionArtefacts(
+                condition=condition,
+                retrieval_file=path,
+                payload=_payload(evaluations),
+                caption_file=str(caption_file),
+            )
         )
-        per_condition_scores[condition] = scores
-        query_groups[condition] = list(evaluation.query_clip_ids)
 
-        summary["conditions"][condition] = {
-            "caption_file": str(caption_file),
-            "retrieval_file": str(path),
-            "systems": [e.metrics.summary_row() for e in evaluations.values()],
-            "intervals": bootstrap_all(
-                scores,
-                evaluation.query_clip_ids,
-                n_resamples=stats.bootstrap_samples,
-                confidence_level=stats.confidence_level,
-                seed=stats.seed,
-                label=condition,
-            ),
-        }
-
-    # Only a comparison between two conditions is meaningful, so the paired
-    # block is emitted exactly when the caller asked for both arms.
-    if len(args.conditions) == 2:
-        label_a, label_b = args.conditions
-        logger.info("Paired bootstrap: %s minus %s", label_a, label_b)
-        summary["comparison"] = {
-            "system": args.system,
-            "design": "paired percentile bootstrap over clips",
-            "metrics": compare_pair(
-                per_condition_scores[label_a],
-                per_condition_scores[label_b],
-                query_groups[label_a],
-                label_a=label_a,
-                label_b=label_b,
-                n_resamples=stats.bootstrap_samples,
-                confidence_level=stats.confidence_level,
-                seed=stats.seed,
-            ),
-        }
+    summary = rebuild_summary(
+        artefacts,
+        system=args.system,
+        recall_at=config.retrieval.recall_at,
+        map_at=config.retrieval.map_at,
+        n_resamples=stats.bootstrap_samples,
+        confidence_level=stats.confidence_level,
+        seed=stats.seed,
+        unit=stats.unit_of_resampling,
+        protocol=config.retrieval.gallery_split,
+        split=config.retrieval.gallery_split,
+    )
 
     out = args.out or (pipeline.output_dir / "retrieval_summary.json")
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -294,27 +188,14 @@ def main() -> int:
     print(f"\nRetrieval summary written to {out}")
     level = stats.confidence_level
     print(f"\n### Retrieval scores with {level:.0%} confidence intervals")
-    print("| Condition | Metric | Score [CI] |")
-    print("|---|---|---:|")
-    for condition, block in summary["conditions"].items():
-        for metric, per_label in block["intervals"].items():
-            if metric in METRIC_NAMES:
-                print(f"| {condition} | {metric} | {format_ci(per_label[condition])} |")
+    for line in summary_rows(summary):
+        print(line)
 
     if "comparison" in summary:
         label_a, label_b = args.conditions
-        delta_key = f"delta_{label_a}_minus_{label_b}"
         print(f"\n### Paired difference ({label_a} minus {label_b})")
-        print("| Metric | Difference [95% CI] | Cohen's dz | Verdict |")
-        print("|---|---:|---:|---|")
-        for metric, entry in summary["comparison"]["metrics"].items():
-            if metric not in METRIC_NAMES:
-                continue
-            delta = entry["per_condition"][delta_key]
-            print(
-                f"| {metric} | {format_ci(delta)} | {entry['cohen_dz']:.3f} | "
-                f"{entry['verdict']} |"
-            )
+        for line in comparison_rows(summary):
+            print(line)
 
     cost_path = pipeline.write_cost_report(extra={"retrieval_summary": str(out)})
     print(f"\nCost report written to {cost_path}")

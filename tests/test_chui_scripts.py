@@ -258,22 +258,39 @@ def test_the_batch_script_passes_both_conditions_to_one_retrieval_run() -> None:
     comparison would have no paired resampling, and the interval on the
     difference would be the much narrower one that ignores the correlation
     between a clip's five captions.
+
+    The conditions reach the script as a shell array rather than as two
+    words on the command line, so the assertion is about the array and the
+    invocation together: the array has to hold both conditions when both
+    caption files are there, and the single evaluation has to be handed the
+    whole array. The caption files travel the same way, in an array that
+    carries the flag itself.
     """
+    text = PIPELINE.read_text(encoding="utf-8")
+    assert re.search(r"conditions=\(zero_shot\s+fine_tuned\)", text), (
+        "the two conditions are never put in one array"
+    )
+    assert re.search(r"caption_args=\(--captions", text), (
+        "the caption files are not passed with their flag"
+    )
+
     invocations = [
         invocation
         for invocation in _python_invocations(PIPELINE)
         if invocation[0].endswith("run_retrieval_eval.py")
     ]
-    paired = [
-        invocation
-        for invocation in invocations
-        if "zero_shot" in invocation and "fine_tuned" in invocation
-    ]
-    assert paired, "no retrieval invocation carries both conditions"
-    for invocation in paired:
-        used = _flags_used(invocation)
-        assert "--conditions" in used
-        assert "--captions" in used
+    assert len(invocations) == 1, (
+        f"the retrieval is evaluated {len(invocations)} times; the two "
+        "conditions have to go into one run"
+    )
+    invocation = invocations[0]
+    assert "--conditions" in _flags_used(invocation)
+    assert "${conditions[@]}" in invocation, (
+        "the evaluation is not handed the whole conditions array"
+    )
+    assert "${caption_args[@]}" in invocation, (
+        "the evaluation is not handed the whole caption files array"
+    )
 
 
 def test_the_batch_script_skips_a_stage_when_its_output_is_present() -> None:
@@ -2472,6 +2489,19 @@ def test_the_setup_script_fetches_each_java_artefact_on_its_own() -> None:
     flags = [" ".join(extra.split()) for _, extra in calls]
     assert "--ptb_tokenizer true --meteor false --spice false" in flags[0]
     assert "--ptb_tokenizer false --meteor true --spice false" in flags[1]
+    # SPICE comes from its own script, and it is a command of its own rather
+    # than one of the downloader's calls, so one failing does not take the
+    # other down.
+    spice_commands = [
+        tokens
+        for tokens in _logical_commands(SETUP)
+        if any("install_spice.py" in token for token in tokens)
+    ]
+    assert spice_commands, "the SPICE parser is never installed"
+    for tokens in spice_commands:
+        assert not any("fetch_a_metric" in token for token in tokens), (
+            "the SPICE install shares a command with a jar fetch"
+        )
 
 
 def test_the_setup_script_does_not_fetch_the_models_this_project_does_not_report() -> None:

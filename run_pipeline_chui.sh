@@ -104,6 +104,8 @@ CAPTIONS_FT="results/finetuned/captions_fine_tuned_evaluation.json"
 ADAPTER_MARKER="runs/gemma4-e2b-lora/adapter_config.json"
 FINETUNE_MARKER="runs/gemma4-e2b-lora/training_outcome.json"
 SUMMARY="results/retrieval_summary.json"
+RETRIEVAL_ZERO="results/retrieval_zero_shot_evaluation.json"
+RETRIEVAL_FT="results/retrieval_fine_tuned_evaluation.json"
 CAPTION_METRICS_ZERO="results/caption_metrics_zero_shot_evaluation.json"
 CAPTION_METRICS_FT="results/caption_metrics_fine_tuned_evaluation.json"
 FAILURES_ZERO="results/failures_gemma4_e2b_zero_shot_dense.json"
@@ -134,6 +136,22 @@ should_skip() {
     return 1
   fi
   [ -e "${artefact}" ]
+}
+
+# Whether a saved evaluation still describes the captions it was computed
+# from.
+#
+# "The file exists" is not enough. An evaluation older than its captions
+# describes the previous captions, and reusing it would report the previous
+# run's numbers under the current run's name, which is worse than not having
+# a number at all.
+evaluation_is_current() {
+  local captions="$1" evaluations="$2"
+  [ -e "${evaluations}" ] || return 1
+  if [ -e "${captions}" ] && [ "${captions}" -nt "${evaluations}" ]; then
+    return 1
+  fi
+  return 0
 }
 
 mark_done() { COMPLETED_STAGES="${COMPLETED_STAGES} $1"; }
@@ -514,25 +532,64 @@ stage_score() {
 }
 
 stage_retrieve() {
-  if should_skip "${SUMMARY}"; then
-    log "retrieve: ${SUMMARY} exists, skipping"
-    return 0
-  fi
-  log "retrieve: evaluating both conditions and the paired comparison"
-  # Both conditions go into one run, because the zero-shot versus fine-tuned
-  # contrast is a paired bootstrap over clips and needs both caption sets in
-  # the same process.
+  # The retrieval stage produces two things. The evaluations are the per-query
+  # ranks of every query under every system, and they need the encoder and the
+  # whole gallery. The summary is derived from those ranks and costs a
+  # bootstrap instead of a forward pass.
+  #
+  # The stage therefore checks the evaluations and not the summary. A stage
+  # that skips because its own output exists keeps whatever the last run
+  # wrote, written by whatever code ran then, and the figures read the
+  # summary: that is how a summary written before the bootstrap histograms
+  # existed survived a later run of the figures stage, which then had no
+  # histograms to draw.
+  local conditions=()
+  local caption_args=()
   if [ -e "${CAPTIONS_ZERO}" ] && [ -e "${CAPTIONS_FT}" ]; then
-    python scripts/run_retrieval_eval.py --config configs/default.yaml \
-      --conditions zero_shot fine_tuned \
-      --captions "${CAPTIONS_ZERO}" "${CAPTIONS_FT}"
+    conditions=(zero_shot fine_tuned)
+    caption_args=(--captions "${CAPTIONS_ZERO}" "${CAPTIONS_FT}")
   elif [ -e "${CAPTIONS_ZERO}" ]; then
-    python scripts/run_retrieval_eval.py --config configs/default.yaml \
-      --conditions zero_shot --captions "${CAPTIONS_ZERO}"
+    conditions=(zero_shot)
+    caption_args=(--captions "${CAPTIONS_ZERO}")
+  elif [ -e "${CAPTIONS_FT}" ]; then
+    conditions=(fine_tuned)
+    caption_args=(--captions "${CAPTIONS_FT}")
   else
     fail "retrieve: no caption files to evaluate"
     return 1
   fi
+
+  # An evaluation that is older than the captions it was computed from does
+  # not describe them any more, and reusing it would report the previous
+  # run's numbers.
+  local current=1
+  if [ "${FORCE}" = "1" ]; then
+    current=0
+  fi
+  for condition in "${conditions[@]}"; do
+    case "${condition}" in
+      zero_shot)
+        evaluation_is_current "${CAPTIONS_ZERO}" "${RETRIEVAL_ZERO}" || current=0
+        ;;
+      fine_tuned)
+        evaluation_is_current "${CAPTIONS_FT}" "${RETRIEVAL_FT}" || current=0
+        ;;
+    esac
+  done
+
+  if [ "${current}" -eq 1 ]; then
+    log "retrieve: the evaluations are on disk, rebuilding the summary from them"
+    python scripts/rebuild_retrieval_summary.py --config configs/default.yaml \
+      --conditions "${conditions[@]}"
+    return $?
+  fi
+
+  log "retrieve: evaluating ${conditions[*]} and the paired comparison"
+  # Both conditions go into one run, because the zero-shot versus fine-tuned
+  # contrast is a paired bootstrap over clips and needs both caption sets in
+  # the same process.
+  python scripts/run_retrieval_eval.py --config configs/default.yaml \
+    --conditions "${conditions[@]}" "${caption_args[@]}"
 }
 
 stage_failures() {
@@ -597,6 +654,7 @@ fi
 
 log "artefacts:"
 for artefact in "${CAPTIONS_ZERO}" "${CAPTIONS_FT}" "${ADAPTER_MARKER}" "${FINETUNE_MARKER}" "${SUMMARY}" \
+                 "${RETRIEVAL_ZERO}" "${RETRIEVAL_FT}" \
                  "${CAPTION_METRICS_ZERO}" "${CAPTION_METRICS_FT}" \
                  "${FAILURES_ZERO}" "${FAILURES_FT}"; do
   if [ -e "${artefact}" ]; then

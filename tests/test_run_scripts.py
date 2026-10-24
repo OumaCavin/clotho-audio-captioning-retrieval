@@ -219,112 +219,6 @@ def test_the_finetune_entry_point_can_skip_the_evaluation(
     assert recorded["kwargs"]["eval_split"] is None
 
 
-# -- per-query scores -------------------------------------------------------
-
-
-def test_per_query_scores_agree_with_the_metrics_module(eval_script):
-    """The bootstrapped vector must be the same statistic as the headline.
-
-    If these diverge the confidence interval describes a different quantity
-    from the point estimate, which is the one mistake a results table can hide
-    completely.
-    """
-    from clotho_retrieval.metrics.retrieval_metrics import compute_retrieval_metrics
-
-    ranks = np.array([1, 2, 5, 10, 11, 400])
-    scores = eval_script.per_query_scores(ranks, recall_at=(1, 5, 10), map_at=(10,))
-
-    assert set(scores) == {"R@1", "R@5", "R@10", "mAP@10", "MRR"}
-    assert scores["R@1"].tolist() == [1, 0, 0, 0, 0, 0]
-    assert scores["R@5"].tolist() == [1, 1, 1, 0, 0, 0]
-    assert scores["R@10"].tolist() == [1, 1, 1, 1, 0, 0]
-    # AP@10 is 1/rank inside the cut-off and 0 outside it.
-    assert scores["mAP@10"].tolist() == [1.0, 0.5, 0.2, 0.1, 0.0, 0.0]
-    assert scores["MRR"].tolist() == [1.0, 0.5, 0.2, 0.1, 1 / 11, 1 / 400]
-
-    metrics = compute_retrieval_metrics(
-        ranks, clip_ids=[f"c{i}" for i in range(6)],
-        query_clip_ids=[f"c{i}" for i in range(6)],
-        recall_at=(1, 5, 10), map_at=(10,), report_file_level=False,
-    )
-    assert float(scores["R@1"].mean()) == metrics.recall_at_k[1]
-    assert float(scores["mAP@10"].mean()) == metrics.map_at_k[10]
-
-
-def test_per_query_scores_respects_the_requested_k_values(eval_script):
-    scores = eval_script.per_query_scores(
-        np.array([3]), recall_at=(1, 3), map_at=(5,)
-    )
-    assert "R@3" in scores and "mAP@5" in scores
-    assert "R@10" not in scores
-
-
-# -- intervals --------------------------------------------------------------
-
-
-def test_bootstrap_all_is_keyed_by_metric_then_condition(eval_script):
-    scores = {"R@1": np.array([1.0, 0.0, 1.0, 1.0])}
-    groups = ["a", "a", "b", "b"]
-
-    out = eval_script.bootstrap_all(
-        scores, groups, n_resamples=200, confidence_level=0.95,
-        seed=3407, label="zero_shot",
-    )
-
-    assert set(out) == {"R@1"}
-    entry = out["R@1"]["zero_shot"]
-    assert entry["estimate"] == pytest.approx(0.75)
-    assert entry["ci_low"] <= entry["estimate"] <= entry["ci_high"]
-    # The interval must be reported over clips, not over queries.
-    assert entry["n_units"] == 2
-    assert entry["unit"] == "clip"
-
-
-def test_compare_pair_reports_a_paired_delta_with_an_effect_size(eval_script):
-    # Six clips of two queries each, with fine-tuned strictly better on every
-    # clip. A fixture in which some clips do not move would let the cluster
-    # bootstrap draw an all-zero replicate, and the lower bound would sit on
-    # zero for want of clusters rather than for want of effect.
-    groups = ["a", "a", "b", "b", "c", "c", "d", "d", "e", "e", "f", "f"]
-    a = {"R@1": np.ones(12)}
-    b = {"R@1": np.array([1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0], dtype=float)}
-
-    out = eval_script.compare_pair(
-        a, b, groups, label_a="fine_tuned", label_b="zero_shot",
-        n_resamples=200, confidence_level=0.95, seed=3407,
-    )
-
-    entry = out["R@1"]
-    assert entry["per_condition"]["fine_tuned"]["estimate"] == pytest.approx(1.0)
-    assert entry["per_condition"]["zero_shot"]["estimate"] == pytest.approx(1 / 3)
-    delta = entry["per_condition"]["delta_fine_tuned_minus_zero_shot"]
-    assert delta["estimate"] == pytest.approx(2 / 3)
-    # Every clip improved, so no resample can pull the mean below 0.5.
-    assert delta["ci_low"] >= 0.5
-    assert "excludes zero" in entry["verdict"]
-    assert entry["cohen_dz"] > 0.0
-
-
-def test_compare_pair_reports_no_difference_when_conditions_are_identical(eval_script):
-    groups = ["a", "a", "b", "b"]
-    scores = {"R@1": np.array([1.0, 0.0, 1.0, 1.0])}
-
-    entry = eval_script.compare_pair(
-        scores, scores, groups, label_a="fine_tuned", label_b="zero_shot",
-        n_resamples=200, confidence_level=0.95, seed=3407,
-    )["R@1"]
-
-    delta = entry["per_condition"]["delta_fine_tuned_minus_zero_shot"]
-    assert delta["estimate"] == pytest.approx(0.0)
-    assert "not distinguishable from zero" in entry["verdict"]
-    assert entry["cohen_dz"] == pytest.approx(0.0)
-
-
-def test_format_ci_renders_estimate_and_both_limits(eval_script):
-    text = eval_script.format_ci({"estimate": 0.1234, "ci_low": 0.1, "ci_high": 0.2})
-    assert text == "0.1234 [0.1000, 0.2000]"
-
-
 # -- figures ----------------------------------------------------------------
 #
 # The renderers themselves are covered in tests/test_figures.py. What is
@@ -487,6 +381,31 @@ def _write_artefacts(results, training) -> None:
                 for index in range(10)
             ],
             "final": {"train_loss": 1.7, "eval_loss": 1.8},
+        },
+    )
+    # The fine-tune stage writes both of these into the run directory, and the
+    # outcome is the only place the training cost is written down.
+    _write_json(
+        training / "training_outcome.json",
+        {
+            "run_name": "gemma4-e2b-clotho-lora",
+            "train_loss": 1.7,
+            "eval_loss": 1.8,
+            "train_runtime_s": 420.0,
+            "peak_gpu_gb": 28.0,
+            "n_train_records": 10,
+            "n_eval_records": 2,
+            "cost": {
+                "stage": "finetune",
+                "wall_clock_s": 420.0,
+                "wall_clock_h": 420.0 / 3600.0,
+                "n_items": 10,
+                "peak_gpu_gb": 28.0,
+                "gpu_name": "NVIDIA L40S",
+                "gpu_hourly_usd": 0.98,
+                "cost_usd": 0.11433333333333334,
+                "notes": "LoRA fine-tuning, gemma4-e2b-clotho-lora",
+            },
         },
     )
 
