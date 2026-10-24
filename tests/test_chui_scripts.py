@@ -2253,3 +2253,150 @@ def test_the_guide_uses_one_checkout_path() -> None:
     }
     assert checkouts, "the guide names no checkout"
     assert len(checkouts) == 1, f"the guide names more than one checkout: {checkouts}"
+
+
+# ---------------------------------------------------------------------------
+# The verdict at the end of the job
+# ---------------------------------------------------------------------------
+#
+# The job that produced the first half of this report came back with an empty
+# error file and a zero exit status. The captioning metrics had failed for
+# both conditions, so half of the deliverable was missing, and neither the
+# log nor the queue said so. The tests below run the script's own verdict
+# against a set of artefacts, so what they check is the text that is in the
+# repository rather than a restatement of it.
+
+#: The artefacts the verdict looks for, and the constant that names each.
+DELIVERABLE_ARTEFACTS = {
+    "CAPTIONS_ZERO": "results/captions_zero_shot_evaluation.json",
+    "CAPTIONS_FT": "results/finetuned/captions_fine_tuned_evaluation.json",
+    "SUMMARY": "results/retrieval_summary.json",
+    "CAPTION_METRICS_ZERO": "results/caption_metrics_zero_shot_evaluation.json",
+    "CAPTION_METRICS_FT": "results/caption_metrics_fine_tuned_evaluation.json",
+}
+
+
+def _run_the_verdict(root: Path, present: set[str]) -> subprocess.CompletedProcess:
+    """Run the script's own verdict against the artefacts that exist.
+
+    The verdict is the block at the end of the batch script that decides
+    whether the run produced the whole deliverable, and the exit status it
+    leaves behind. It is copied out of the script and run here, so what is
+    exercised is the text that is in the repository.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    block = text[text.index('MISSING_ARTEFACTS=""') :]
+    lines = [
+        "set -uo pipefail",
+        f'cd "{root}"',
+        "AUTO_RESUBMIT=0",
+        "MAX_RESUBMITS=0",
+        'FAILED_STAGES=""',
+        'COMPLETED_STAGES="score figures"',
+        f'SCRATCH_ROOT="{root}"',
+        'STAGES=""',
+        "LIMIT=0",
+        "FORCE=0",
+        'CONDA_ENV_PATH=""',
+        f'SCRIPT_PATH="{PIPELINE}"',
+    ]
+    for name, relative in DELIVERABLE_ARTEFACTS.items():
+        lines.append(f'{name}="{relative}"')
+        if name in present:
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}", encoding="utf-8")
+    lines.append(_shell_function(PIPELINE, "log"))
+    lines.append(_shell_function(PIPELINE, "fail"))
+    lines.append(block)
+    harness = root / "verdict.sh"
+    harness.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return subprocess.run(
+        ["bash", str(harness)], capture_output=True, text=True, cwd=root
+    )
+
+
+def test_the_job_fails_when_the_captioning_scores_are_missing(tmp_path: Path) -> None:
+    """A report without the captioning scores is half a report.
+
+    The captioning table is one of the two halves of the deliverable. A run
+    that scored the retrieval and never scored the captions has to be told
+    that it did not finish, and the queue has to be told as well, because
+    an exit status of zero says the opposite.
+    """
+    present = set(DELIVERABLE_ARTEFACTS) - {
+        "CAPTION_METRICS_ZERO",
+        "CAPTION_METRICS_FT",
+    }
+    result = _run_the_verdict(tmp_path, present)
+    assert result.returncode == 1, result.stdout + result.stderr
+    # The log names the file that is missing, so the reader of the log knows
+    # which half of the report to go and look for.
+    assert "caption_metrics_zero_shot_evaluation.json" in result.stdout
+    assert "did not produce a complete deliverable" in result.stderr
+
+
+def test_the_job_succeeds_when_the_whole_deliverable_is_on_disk(tmp_path: Path) -> None:
+    """The verdict has to be able to pass, or it means nothing.
+
+    A check that always fails is as useless as no check at all: the run that
+    produced the whole report has to come back clean.
+    """
+    result = _run_the_verdict(tmp_path, set(DELIVERABLE_ARTEFACTS))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "both conditions are evaluated and scored" in result.stdout
+
+
+def test_the_score_stage_fails_when_the_captioning_metrics_fail(tmp_path: Path) -> None:
+    """The score stage used to report success after its metric had failed.
+
+    It called ``fail`` and then returned 0, so the job carried on and
+    finished with a zero exit status while the captioning scores were never
+    written. The stage now returns the status of the scoring it did, and a
+    failed metric costs one score rather than the whole run.
+    """
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    calls = tmp_path / "calls.log"
+    python = fakebin / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+
+    (tmp_path / "captions_zero.json").write_text("{}", encoding="utf-8")
+    (tmp_path / "captions_ft.json").write_text("{}", encoding="utf-8")
+
+    harness = tmp_path / "score_stage.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'cd "{tmp_path}"',
+                f'export PATH="{fakebin}:$PATH"',
+                'CAPTIONS_ZERO="captions_zero.json"',
+                'CAPTIONS_FT="captions_ft.json"',
+                _shell_function(PIPELINE, "log"),
+                _shell_function(PIPELINE, "fail"),
+                _shell_function(PIPELINE, "stage_score"),
+                "stage_score",
+                "status=$?",
+                'echo "stage_status=${status}"',
+                'exit "${status}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", str(harness)], capture_output=True, text=True, cwd=tmp_path
+    )
+    assert "stage_status=0" not in result.stdout, result.stdout
+    assert result.returncode != 0, result.stdout + result.stderr
+    # Both conditions were attempted, so the failure was in the metric and
+    # not in the stage giving up after the first one.
+    assert "score --condition zero_shot" in calls.read_text(encoding="utf-8")
+    assert "score --condition fine_tuned" in calls.read_text(encoding="utf-8")

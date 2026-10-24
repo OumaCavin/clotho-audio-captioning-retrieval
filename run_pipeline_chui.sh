@@ -104,6 +104,8 @@ CAPTIONS_FT="results/finetuned/captions_fine_tuned_evaluation.json"
 ADAPTER_MARKER="runs/gemma4-e2b-lora/adapter_config.json"
 FINETUNE_MARKER="runs/gemma4-e2b-lora/training_outcome.json"
 SUMMARY="results/retrieval_summary.json"
+CAPTION_METRICS_ZERO="results/caption_metrics_zero_shot_evaluation.json"
+CAPTION_METRICS_FT="results/caption_metrics_fine_tuned_evaluation.json"
 FAILURES_ZERO="results/failures_gemma4_e2b_zero_shot_dense.json"
 FAILURES_FT="results/failures_gemma4_e2b_fine_tuned_dense.json"
 FIGURES_DIR="figures"
@@ -490,15 +492,25 @@ stage_score() {
   log "score: captioning metrics for both conditions"
   # The caption file is passed explicitly because the two conditions live in
   # different output directories, one per config.
+  #
+  # The exit status is collected rather than swallowed. The captioning scores
+  # are half of what the report claims, and a run that scores one condition
+  # and fails on the other has to say so. A stage that reported success while
+  # its metric had failed is how a whole job came back with an empty error
+  # file and half a deliverable missing.
+  local status=0
   if [ -e "${CAPTIONS_ZERO}" ]; then
     python -m clotho_retrieval.cli --config configs/default.yaml score \
-      --condition zero_shot --captions "${CAPTIONS_ZERO}" || fail "score: zero_shot failed"
+      --condition zero_shot --captions "${CAPTIONS_ZERO}" || status=1
   fi
   if [ -e "${CAPTIONS_FT}" ]; then
     python -m clotho_retrieval.cli --config configs/default.yaml score \
-      --condition fine_tuned --captions "${CAPTIONS_FT}" || fail "score: fine_tuned failed"
+      --condition fine_tuned --captions "${CAPTIONS_FT}" || status=1
   fi
-  return 0
+  if [ "${status}" -ne 0 ]; then
+    fail "score: the captioning metrics failed for at least one condition"
+  fi
+  return "${status}"
 }
 
 stage_retrieve() {
@@ -525,25 +537,30 @@ stage_retrieve() {
 
 stage_failures() {
   log "failures: categorising the retrieval failures"
+  local status=0
   if [ -e "${CAPTIONS_ZERO}" ]; then
     python scripts/run_failure_analysis.py --config configs/default.yaml \
-      --condition zero_shot --captions "${CAPTIONS_ZERO}" || fail "failures: zero_shot failed"
+      --condition zero_shot --captions "${CAPTIONS_ZERO}" || status=1
   fi
   if [ -e "${CAPTIONS_FT}" ]; then
     python scripts/run_failure_analysis.py --config configs/default.yaml \
-      --condition fine_tuned --captions "${CAPTIONS_FT}" || fail "failures: fine_tuned failed"
+      --condition fine_tuned --captions "${CAPTIONS_FT}" || status=1
   fi
-  return 0
+  if [ "${status}" -ne 0 ]; then
+    fail "failures: the failure analysis failed for at least one condition"
+  fi
+  return "${status}"
 }
 
 stage_figures() {
   log "figures: rendering the report figures"
-  # The figures come from the JSON on disk, so this stage never needs a GPU
-  # and a missing panel is skipped rather than fatal.
+  # The figures come from the JSON on disk, so this stage never needs a GPU.
+  # The script skips a panel whose input is missing and exits non-zero only
+  # when it could not render anything at all, which is what this stage
+  # reports.
   python scripts/make_figures.py \
     --results results results/zeroshot results/finetuned \
-    --out "${FIGURES_DIR}" || fail "figures: nothing could be rendered"
-  return 0
+    --out "${FIGURES_DIR}"
 }
 
 # --------------------------------------------------------------------------
@@ -580,6 +597,7 @@ fi
 
 log "artefacts:"
 for artefact in "${CAPTIONS_ZERO}" "${CAPTIONS_FT}" "${ADAPTER_MARKER}" "${FINETUNE_MARKER}" "${SUMMARY}" \
+                 "${CAPTION_METRICS_ZERO}" "${CAPTION_METRICS_FT}" \
                  "${FAILURES_ZERO}" "${FAILURES_FT}"; do
   if [ -e "${artefact}" ]; then
     log "  present  ${artefact}"
@@ -590,10 +608,23 @@ done
 
 # The report is the point of the run, so say plainly whether it can be
 # written from what is on disk.
-if [ -e "${SUMMARY}" ] && [ -e "${CAPTIONS_ZERO}" ] && [ -e "${CAPTIONS_FT}" ]; then
-  log "both conditions are evaluated, the report tables can be written from results/retrieval_summary.json"
+#
+# The captioning scores are checked as well as the retrieval ones. A report
+# that carries the retrieval table and no captioning table is half a
+# deliverable, and the reader of the log has to be told which half is
+# missing rather than being left to notice an absent row.
+MISSING_ARTEFACTS=""
+for artefact in "${CAPTIONS_ZERO}" "${CAPTIONS_FT}" "${SUMMARY}" \
+                 "${CAPTION_METRICS_ZERO}" "${CAPTION_METRICS_FT}"; do
+  if [ ! -e "${artefact}" ]; then
+    MISSING_ARTEFACTS="${MISSING_ARTEFACTS} ${artefact}"
+  fi
+done
+
+if [ -z "${MISSING_ARTEFACTS}" ]; then
+  log "both conditions are evaluated and scored, the report tables can be written from results/retrieval_summary.json"
 else
-  log "the report is not complete yet, one of the two conditions is still missing"
+  log "the report is not complete, these are still missing:${MISSING_ARTEFACTS}"
 fi
 
 # --------------------------------------------------------------------------
@@ -607,7 +638,7 @@ if [ "${AUTO_RESUBMIT}" = "1" ] && [ -z "${FAILED_STAGES}" ]; then
     COUNT="$(cat "${RESUBMIT_COUNT_FILE}")"
   fi
   if [ "${COUNT}" -lt "${MAX_RESUBMITS}" ] && [ -n "${COMPLETED_STAGES}" ]; then
-    if [ ! -e "${SUMMARY}" ] || [ ! -e "${CAPTIONS_FT}" ]; then
+    if [ -n "${MISSING_ARTEFACTS}" ]; then
       COUNT=$((COUNT + 1))
       echo "${COUNT}" > "${RESUBMIT_COUNT_FILE}"
       log "the run is incomplete, resubmitting (attempt ${COUNT} of ${MAX_RESUBMITS})"
@@ -622,4 +653,12 @@ CONDA_ENV_PATH="${CONDA_ENV_PATH}" "${SCRIPT_PATH}"
 fi
 
 log "job finished"
+# The exit status tells Slurm, and anyone watching the queue, whether the run
+# produced a complete deliverable. A job that finished with a failed stage
+# used to exit 0, so the queue said the run was fine while half of the
+# report was missing.
+if [ -n "${FAILED_STAGES}" ] || [ -n "${MISSING_ARTEFACTS}" ]; then
+  fail "the run did not produce a complete deliverable"
+  exit 1
+fi
 exit 0
