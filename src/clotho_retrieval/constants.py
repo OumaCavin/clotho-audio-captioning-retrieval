@@ -255,6 +255,17 @@ RETRIEVAL_TEXT_ENCODER: Final[str] = "sentence-transformers/all-MiniLM-L6-v2"
 #: retrieval stage. It embeds the waveform directly and never sees a caption.
 RETRIEVAL_AUDIO_TEXT_MODEL: Final[str] = "laion/clap-htsat-unfused"
 
+#: The name the dedicated audio-text evaluation is recorded under.
+#:
+#: The report reserves a row for this system, and the name the evaluation
+#: writes and the name the report reads have to be the same name. They were not:
+#: the evaluation wrote ``clap_clap-htsat-unfused`` while the report looked for
+#: ``clap_dense``. The row the reader was promised stayed empty, the numbers
+#: appeared under a second name, and the report stated the system had not been
+#: run when it had. One constant, used by both sides, is what stops the two
+#: names from drifting apart again.
+CLAP_SYSTEM_NAME: Final[str] = "clap_dense"
+
 #: The checkpoint BERTScore scores with. Raw BERTScore sits in 0.85-0.95 on
 #: Clotho for every model, so the report rescales it against the baseline.
 BERTSCORE_MODEL: Final[str] = "microsoft/deberta-xlarge-mnli"

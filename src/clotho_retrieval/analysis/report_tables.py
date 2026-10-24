@@ -30,6 +30,7 @@ from typing import Any
 
 import numpy as np
 
+from ..constants import CLAP_SYSTEM_NAME
 from ..metrics.stats import BootstrapResult, bootstrap_ci
 from .artefacts import Artefacts, condition_of_system
 from .summary import compare_pair, per_query_scores
@@ -60,13 +61,18 @@ PUBLISHED_BANDS = {
 }
 
 #: The retrieval systems the results table reports, in report order.
+#:
+#: The dedicated audio-text system is named by a constant rather than written
+#: out here, because the evaluation writes the name and this table reads it.
+#: Two spellings of one system produce an empty row and a duplicate one, and
+#: the duplicate is the kind of thing a reader does not notice.
 REPORTED_SYSTEMS = (
     "gemma4_e2b_zero_shot_dense",
     "gemma4_e2b_fine_tuned_dense",
     "gemma4_e2b_zero_shot_bm25",
     "gemma4_e2b_fine_tuned_bm25",
     "oracle_human_captions",
-    "clap_dense",
+    CLAP_SYSTEM_NAME,
 )
 
 #: The retrieval metrics the results table shows.
@@ -258,6 +264,59 @@ def _reported_systems(artefacts: Artefacts) -> list[str]:
             if system not in systems:
                 systems.append(str(system))
     return systems
+
+
+def _measured_systems(artefacts: Artefacts) -> set[str]:
+    """The reported systems this run actually scored.
+
+    The criterion is the one the table itself uses, so a system that carries
+    numbers in the table is never described as unmeasured and the other way
+    round.
+    """
+    measured: set[str] = set()
+    for system in _reported_systems(artefacts):
+        scores, _ = _system_scores(artefacts, system)
+        if scores is not None:
+            measured.add(system)
+    return measured
+
+
+def retrieval_notes(artefacts: Artefacts) -> list[str]:
+    """Which rows this run did not measure, and what the reference row is.
+
+    Whether a row holds numbers is a fact about the run, not about the
+    method, so it is read from the artefacts and written under the table
+    rather than stated in the prose. Prose that says "this was not run" is
+    true until the model is measured and false afterwards, and a report that
+    says something false about its own results is worse than one that says
+    nothing.
+    """
+    notes: list[str] = []
+    measured = _measured_systems(artefacts)
+    for system in _reported_systems(artefacts):
+        if system in measured:
+            continue
+        if system == CLAP_SYSTEM_NAME:
+            notes.append(
+                f"- `{system}` was not measured in this run. It is the "
+                "dedicated audio-text model: it embeds the waveform directly "
+                "and never sees a caption, so it is measured only when the run "
+                "asks for it (`WITH_CLAP=1` in `run_pipeline_chui.sh`, "
+                "`--with-clap` in `scripts/run_retrieval_eval.py`) and its "
+                "weights are on the machine. The row is left in place and "
+                "marked rather than removed, so the comparison a reader would "
+                "want is on the record as missing."
+            )
+        else:
+            notes.append(f"- `{system}` was not measured in this run.")
+    if CLAP_SYSTEM_NAME in measured:
+        notes.append(
+            f"- `{CLAP_SYSTEM_NAME}` is the dedicated audio-text model: it "
+            "embeds the waveform directly and never sees a caption, so it is "
+            "the reference point the caption-based rows are read against. It "
+            "does not depend on the condition and was measured once."
+        )
+    return notes
 
 
 def retrieval_intervals(
@@ -648,9 +707,11 @@ def build_blocks(
     failure_notes_lines = failure_notes(artefacts)
     cost = cost_table(artefacts)
     cost_notes_lines = cost_notes(artefacts)
+    retrieval = retrieval_table(artefacts, settings)
+    retrieval_notes_lines = retrieval_notes(artefacts)
     return {
         "captioning": captioning + ([""] + notes if notes else []),
-        "retrieval": retrieval_table(artefacts, settings),
+        "retrieval": retrieval + ([""] + retrieval_notes_lines if retrieval_notes_lines else []),
         "contrast": contrast_table(artefacts, settings),
         "cost": cost + ([""] + cost_notes_lines if cost_notes_lines else []),
         "failures": failures + ([""] + failure_notes_lines if failure_notes_lines else []),

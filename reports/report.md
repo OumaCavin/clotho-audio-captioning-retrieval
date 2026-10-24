@@ -222,13 +222,19 @@ intervals over clips.
 | `gemma4_e2b_fine_tuned_bm25` | 0.0111 [0.0073, 0.0153] | 0.0392 [0.0314, 0.0475] | 0.0754 [0.0645, 0.0869] |
 | `oracle_human_captions` | 0.7411 [0.7267, 0.7552] | 0.9007 [0.8905, 0.9106] | 0.9388 [0.9307, 0.9468] |
 | `clap_dense` | not run | not run | not run |
+
+- `clap_dense` was not measured in this run. It is the dedicated audio-text model: it embeds the waveform directly and never sees a caption, so it is measured only when the run asks for it (`WITH_CLAP=1` in `run_pipeline_chui.sh`, `--with-clap` in `scripts/run_retrieval_eval.py`) and its weights are on the machine. The row is left in place and marked rather than removed, so the comparison a reader would want is on the record as missing.
 <!-- END GENERATED: retrieval -->
 
-The CLAP row was not run: the `laion/clap-htsat-unfused` weights are not on the
-cluster and the compute nodes have no route out to the internet to fetch them. The
-row is left in place and marked rather than removed, so the comparison a reader
-would want is on the record as missing. `--with-clap` on
-`scripts/run_retrieval_eval.py` runs it wherever the weights are available.
+The last row is the dedicated audio-text model, `laion/clap-htsat-unfused`. It
+embeds the waveform directly and never sees a caption, so it is the reference
+point the caption-based rows above are read against: it bounds what a caption
+pipeline could reach if the caption were lossless. It does not depend on the
+condition, so it is measured once rather than once per arm. Whether it was
+measured in this run is stated under the table, because that is a fact about the
+run and not about the method: it is the one part of the stage that reads the
+audio gallery rather than the captions, so it is measured only when the run asks
+for it and its weights are on the machine.
 
 Published references on this split under Protocol B, for scale:
 
@@ -445,19 +451,19 @@ from next to it, so a panel can be checked without re-running the pipeline.
 if any do, so a stale report fails a gate rather than being read.
 
 Two steps are optional and their absence is visible in the report rather than
-hidden. `--with-clap` needs the `laion/clap-htsat-unfused` weights, and the row
-says `not run` when they are not there. Three files the metric suite needs do
-not arrive with the Python package, and they are fetched in two steps, because
-asking the library's own downloader for all three at once is what fails: it
-takes the Stanford CoreNLP distribution from Stanford's server, which a cluster
-with no route out to the internet cannot reach, and the whole fetch is discarded
-when that one part does not arrive. So `aac-metrics-download` is asked for the
-METEOR jar and the Stanford PTB tokenizer, which come from a different host and
-succeed on their own, and `scripts/install_spice.py` fetches the SPICE parser
-and its CoreNLP jars from Maven Central instead, one at a time. The installer
-also has a `--selftest` that scores one caption with the parser, so a machine
-that has the files can still be a machine the parser cannot run on, and that
-says so.
+hidden. `--with-clap` needs the `laion/clap-htsat-unfused` weights on the
+machine, and the row says `not run` when the model was not measured. Three files
+the metric suite needs do not arrive with the Python package, and they are
+fetched in two steps, because asking the library's own downloader for all three
+at once is what fails: it takes the Stanford CoreNLP distribution from Stanford's
+server, which a cluster with no route out to the internet cannot reach, and the
+whole fetch is discarded when that one part does not arrive. So
+`aac-metrics-download` is asked for the METEOR jar and the Stanford PTB
+tokenizer, which come from a different host and succeed on their own, and
+`scripts/install_spice.py` fetches the SPICE parser and its CoreNLP jars from
+Maven Central instead, one at a time. The installer also has a `--selftest` that
+scores one caption with the parser, so a machine that has the files can still be
+a machine the parser cannot run on, and that says so.
 
 `notebooks/clotho_audio_captioning_retrieval.ipynb` runs the same pipeline in
 order on a Colab GPU runtime and writes every table in this report. Set

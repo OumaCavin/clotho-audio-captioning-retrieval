@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 
 from ..analysis.compute_cost import StageCost
-from ..constants import RETRIEVAL_AUDIO_TEXT_MODEL
+from ..constants import CLAP_SYSTEM_NAME, RETRIEVAL_AUDIO_TEXT_MODEL
 from ..data.clotho import ClothoSplit, iter_query_caption_pairs
 from ..metrics.retrieval_metrics import (
     RetrievalMetrics,
@@ -233,7 +233,14 @@ def evaluate_clap(
     recall_at: Sequence[int] = (1, 5, 10),
     map_at: Sequence[int] = (10,),
 ) -> RetrievalEvaluation:
-    """Score with a dedicated audio-text model, the practical reference point."""
+    """Score with a dedicated audio-text model, the practical reference point.
+
+    The result is recorded under :data:`~clotho_retrieval.constants.CLAP_SYSTEM_NAME`
+    whatever checkpoint was used, because the report reserves one row for the
+    dedicated audio-text system and reads it by that name. Deriving the name
+    from the model identifier instead produced ``clap_clap-htsat-unfused``,
+    which no row in the report was reading.
+    """
     from ..analysis.compute_cost import Stopwatch
 
     query_clips, query_texts, targets = _targets(split)
@@ -254,7 +261,7 @@ def evaluate_clap(
         ranks,
         clip_ids=split.file_names,
         query_clip_ids=query_clips,
-        system=f"clap_{model_name.split('/')[-1]}",
+        system=CLAP_SYSTEM_NAME,
         recall_at=recall_at,
         map_at=map_at,
     )

@@ -31,6 +31,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -291,6 +292,203 @@ def test_the_batch_script_passes_both_conditions_to_one_retrieval_run() -> None:
     assert "${caption_args[@]}" in invocation, (
         "the evaluation is not handed the whole caption files array"
     )
+
+
+# ---------------------------------------------------------------------------
+# The dedicated audio-text reference
+# ---------------------------------------------------------------------------
+#
+# The report reserves a row for the dedicated audio-text model. Whether that
+# row holds numbers is decided by the batch script, and it is decided by one
+# environment variable. The two ways it can go wrong are the two that cost a
+# two-day job: the variable is not passed on, so the row stays empty after a
+# run that was supposed to fill it; or the variable is passed on and the
+# stage then skips, because the evaluation on disk is newer than the captions
+# but was written without the model in it.
+
+
+def _bash_function(name: str) -> str:
+    """The source of one bash function from the pipeline script.
+
+    The script cannot be sourced, because sourcing it would run the job. The
+    function is therefore cut out of the text and run on its own, which is
+    enough for the helpers that do not depend on the rest of the script.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    match = re.search(
+        rf"^{re.escape(name)}\(\) \{{\n.*?^\}}",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert match, f"the pipeline script has no function {name}"
+    return match.group(0)
+
+
+def _bash_environment(tmp_path: Path) -> dict[str, str]:
+    """An environment in which ``python`` is the interpreter running the tests.
+
+    The script calls ``python`` by name. Putting a shim of that name on the
+    path is what lets the test exercise the real helper on a machine where
+    the interpreter has a different name or a different path.
+    """
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim = shim_dir / "python"
+    shim.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+    shim.chmod(0o755)
+    environment = dict(os.environ)
+    environment["PATH"] = f"{shim_dir}{os.pathsep}{environment.get('PATH', '')}"
+    environment["PYTHONPATH"] = str(ROOT / "src")
+    return environment
+
+
+def _run_bash(script: str, environment: dict[str, str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=environment,
+    )
+
+
+def test_the_audio_text_model_is_off_unless_it_is_asked_for() -> None:
+    """The model costs a gallery encode and a GPU, so it is not the default.
+
+    The default has to be off rather than on, because the weight of the
+    reference row is not worth paying for a run that does not quote it. The
+    way it is switched on has to be an environment variable the operator can
+    see, and it has to survive the resubmission of a failed job.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    assert 'WITH_CLAP="${WITH_CLAP:-0}"' in text, (
+        "the dedicated audio-text model has no default, so a run that does "
+        "not mention it cannot be told apart from one that asked for it"
+    )
+    assert re.search(r'if \[ "\$\{WITH_CLAP\}" = "1" \]; then', text), (
+        "the variable is never tested"
+    )
+    assert "clap_args=(--with-clap)" in text, (
+        "the flag is never put in the array that carries it to the evaluation"
+    )
+    assert re.search(r'WITH_CLAP="\$\{WITH_CLAP\}"', text), (
+        "a resubmitted job does not carry the request, so the reference row "
+        "would be empty in the run that finally completes"
+    )
+
+
+def test_the_flag_the_batch_script_passes_is_accepted_by_the_evaluation() -> None:
+    """A flag in an array is not seen by the check that reads the invocation.
+
+    The flag reaches the evaluation through an array expansion rather than
+    being written into the command line, so the existing check that compares
+    every flag in an invocation against the flags its target declares does
+    not see it. A typo there is invisible to every other check in this file,
+    and it costs the whole reference row.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    assignments = re.findall(r"clap_args=\(([^)]*)\)", text)
+    assert assignments, "the flags for the dedicated audio-text model are not in an array"
+    used = {
+        token
+        for assignment in assignments
+        for token in assignment.split()
+        if token.startswith("--")
+    }
+    assert used, "the array for the dedicated audio-text model is empty"
+
+    allowed: set[str] = set()
+    for parser_flags in _declared_flags(SCRIPTS / "run_retrieval_eval.py").values():
+        allowed |= parser_flags
+    unknown = used - allowed
+    assert not unknown, f"run_retrieval_eval.py does not accept {sorted(unknown)}"
+
+
+def test_the_stage_runs_again_when_the_saved_evaluation_has_no_model() -> None:
+    """A stage that skips cannot notice what its output is missing.
+
+    The evaluation on disk can be newer than the captions it was computed
+    from and still not hold the reference row, because it was written by a
+    run that did not ask for the model. The stage that reuses such an
+    evaluation rebuilds the summary from it and the row stays empty, so the
+    check for the model has to be made before the skip is taken.
+    """
+    text = PIPELINE.read_text(encoding="utf-8")
+    assert "evaluation_has_clap" in text, (
+        "the stage does not look for the dedicated audio-text model in the "
+        "evaluation it is about to reuse"
+    )
+    assert re.search(
+        r"evaluation_has_clap \"\$\{RETRIEVAL_ZERO\}\" \|\| current=0", text
+    ), "the zero-shot evaluation is not checked"
+    assert re.search(
+        r"evaluation_has_clap \"\$\{RETRIEVAL_FT\}\" \|\| current=0", text
+    ), "the fine-tuned evaluation is not checked"
+    # The check has to come before the skip, not after it.
+    assert text.index("evaluation_has_clap") < text.index(
+        "rebuilding the summary from them"
+    ), "the check happens after the stage has already decided to skip"
+
+
+def test_the_script_reads_the_system_name_from_the_package(tmp_path) -> None:
+    """The script and the report have to name the system the same way.
+
+    The name is read from the package constant, so the two cannot drift
+    apart the way the checkpoint identifier and the report's row did.
+    """
+    from clotho_retrieval.constants import CLAP_SYSTEM_NAME
+
+    function = _bash_function("clap_system_name")
+    result = _run_bash(
+        f"{function}\nclap_system_name", _bash_environment(tmp_path)
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == CLAP_SYSTEM_NAME, result.stdout
+
+
+def test_the_check_for_the_model_reads_the_saved_evaluation(tmp_path) -> None:
+    """The check has to tell a run with the model from a run without it.
+
+    The artefact is the only place the answer is recorded, so the check
+    reads it and looks for the system by name. A check that always passed
+    would leave the row empty after every run; one that always failed would
+    make the stage re-run on every job.
+    """
+    environment = _bash_environment(tmp_path)
+    # The check reads the name through the helper that asks the package for
+    # it, so both functions have to be in the shell for it to run.
+    function = "\n".join(
+        [
+            _bash_function("clap_system_name"),
+            _bash_function("evaluation_has_clap"),
+        ]
+    )
+
+    with_model = tmp_path / "with_model.json"
+    with_model.write_text(
+        '{"ranks": {"clap_dense": [1, 2, 3]}, "query_clip_ids": {}}',
+        encoding="utf-8",
+    )
+    without_model = tmp_path / "without_model.json"
+    without_model.write_text(
+        '{"ranks": {"gemma4_e2b_zero_shot_dense": [1, 2, 3]}, '
+        '"query_clip_ids": {}}',
+        encoding="utf-8",
+    )
+    missing = tmp_path / "not_there.json"
+
+    for artefact, expected in (
+        (with_model, 0),
+        (without_model, 1),
+        (missing, 1),
+    ):
+        result = _run_bash(
+            f"{function}\nevaluation_has_clap \"{artefact}\"", environment
+        )
+        assert result.returncode == expected, (
+            f"{artefact.name}: the check returned {result.returncode}, "
+            f"expected {expected}"
+        )
 
 
 def test_the_batch_script_skips_a_stage_when_its_output_is_present() -> None:

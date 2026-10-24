@@ -141,14 +141,31 @@ def main() -> int:
         )
 
     artefacts: list[ConditionArtefacts] = []
-    for condition, caption_file in zip(args.conditions, caption_files, strict=False):
+    for index, (condition, caption_file) in enumerate(
+        zip(args.conditions, caption_files, strict=False)
+    ):
         logger.info("Evaluating condition %s from %s", condition, caption_file)
+
+        # The dedicated audio-text reference does not depend on the condition:
+        # it reads the waveform and never sees a caption, so the same number
+        # would come out of every arm. It is measured once, on the first
+        # condition, and the cost is paid once. Measuring it per condition
+        # would encode the whole gallery once per arm and bill the stage
+        # once per arm for the same result.
+        include_clap = args.with_clap and index == 0
+        if args.with_clap and not include_clap:
+            logger.info(
+                "Skipping the dedicated audio-text model for %s: it does not "
+                "depend on the condition and was measured once already",
+                condition,
+            )
+
         path, evaluations = pipeline.retrieve(
             caption_file,
             condition=condition,
             include_oracle=not args.no_oracle,
             include_bm25=True,
-            include_clap=args.with_clap,
+            include_clap=include_clap,
         )
         logger.info("Retrieval results written to %s", path)
 

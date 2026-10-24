@@ -20,6 +20,7 @@
 #   sbatch run_pipeline_chui.sh
 #   STAGES="caption_zero score" sbatch run_pipeline_chui.sh
 #   LIMIT=50 sbatch run_pipeline_chui.sh
+#   WITH_CLAP=1 STAGES="retrieve" sbatch run_pipeline_chui.sh
 #
 # Environment variables:
 #   STAGES         space separated list of stages to run (default: all)
@@ -27,6 +28,8 @@
 #   FORCE          set to 1 to redo stages whose output already exists
 #   AUTO_RESUBMIT  set to 1 to resubmit the job if the run is incomplete
 #   MAX_RESUBMITS  how many times to resubmit (default 3)
+#   WITH_CLAP      set to 1 to also measure the dedicated audio-text model
+#                  (default 0)
 #
 # The GPU partitions of this cluster have different wall clock limits: gpu1
 # allows one day, gpulong four days and cpulong eight. The pipeline needs up
@@ -73,6 +76,20 @@ LIMIT="${LIMIT:-}"
 FORCE="${FORCE:-0}"
 AUTO_RESUBMIT="${AUTO_RESUBMIT:-0}"
 MAX_RESUBMITS="${MAX_RESUBMITS:-3}"
+
+# Whether the retrieval stage also measures the dedicated audio-text model.
+#
+# The report reserves a row for that system, because it is the reference point
+# the caption-based rows are read against: it embeds the waveform directly and
+# never sees a caption, so it bounds what a caption pipeline can reach. The
+# row is empty unless this is set to 1, because the model reads the audio
+# gallery rather than the captions and is the one part of the stage that needs
+# the audio-text checkpoint to be on the cluster.
+#
+# It is measured once per run, not once per condition: it does not depend on
+# the condition, so measuring it twice would encode the whole gallery twice
+# and bill the stage twice for the same number.
+WITH_CLAP="${WITH_CLAP:-0}"
 
 if [ -f "${ENV_FILE}" ]; then
   # shellcheck disable=SC1090
@@ -175,6 +192,41 @@ failure_report_is_current() {
 
 mark_done() { COMPLETED_STAGES="${COMPLETED_STAGES} $1"; }
 mark_failed() { FAILED_STAGES="${FAILED_STAGES} $1"; }
+
+# Whether a saved retrieval evaluation already holds the dedicated audio-text
+# system.
+#
+# "The evaluation is on disk" is not the same as "the evaluation holds every
+# system the report has a row for". A stage that skips because its output
+# exists cannot notice that its output is missing a row the reader was
+# promised, so the check is made here: when the dedicated audio-text model was
+# asked for and the saved evaluation does not hold it, the evaluation is
+# re-run rather than reused.
+#
+# The name the system is recorded under is read from the package, so the
+# script and the report cannot disagree about it. The literal is the
+# fallback for the case where the package cannot be imported, which is the
+# only case where the answer does not matter much anyway.
+clap_system_name() {
+  python -c 'from clotho_retrieval.constants import CLAP_SYSTEM_NAME; print(CLAP_SYSTEM_NAME)' \
+    2>/dev/null || printf '%s\n' "clap_dense"
+}
+
+evaluation_has_clap() {
+  local evaluations="$1"
+  local system
+  [ -e "${evaluations}" ] || return 1
+  system="$(clap_system_name)"
+  python -c '
+import json, sys
+path, system = sys.argv[1], sys.argv[2]
+try:
+    payload = json.loads(open(path, encoding="utf-8").read())
+except (OSError, ValueError):
+    raise SystemExit(1)
+raise SystemExit(0 if system in (payload.get("ranks") or {}) else 1)
+' "${evaluations}" "${system}" 2>/dev/null
+}
 
 # Run a stage and keep everything it printed.
 #
@@ -596,6 +648,31 @@ stage_retrieve() {
     esac
   done
 
+  # The dedicated audio-text model is asked for explicitly, so an evaluation
+  # that does not hold it is not the evaluation that was asked for, whatever
+  # its timestamps say. The stage is then run again instead of rebuilding a
+  # summary from an evaluation that is missing the row the reader was
+  # promised.
+  local clap_args=()
+  if [ "${WITH_CLAP}" = "1" ]; then
+    clap_args=(--with-clap)
+    if [ "${current}" -eq 1 ]; then
+      for condition in "${conditions[@]}"; do
+        case "${condition}" in
+          zero_shot)
+            evaluation_has_clap "${RETRIEVAL_ZERO}" || current=0
+            ;;
+          fine_tuned)
+            evaluation_has_clap "${RETRIEVAL_FT}" || current=0
+            ;;
+        esac
+      done
+      if [ "${current}" -eq 0 ]; then
+        log "retrieve: the saved evaluation has no dedicated audio-text system, so the stage runs again"
+      fi
+    fi
+  fi
+
   if [ "${current}" -eq 1 ]; then
     log "retrieve: the evaluations are on disk, rebuilding the summary from them"
     python scripts/rebuild_retrieval_summary.py --config configs/default.yaml \
@@ -608,7 +685,7 @@ stage_retrieve() {
   # contrast is a paired bootstrap over clips and needs both caption sets in
   # the same process.
   python scripts/run_retrieval_eval.py --config configs/default.yaml \
-    --conditions "${conditions[@]}" "${caption_args[@]}"
+    --conditions "${conditions[@]}" "${caption_args[@]}" ${clap_args[@]+"${clap_args[@]}"}
 }
 
 stage_failures() {
@@ -746,7 +823,7 @@ if [ "${AUTO_RESUBMIT}" = "1" ] && [ -z "${FAILED_STAGES}" ]; then
       sleep 30
       sbatch --export=ALL,STAGES="${STAGES}",LIMIT="${LIMIT}",FORCE="${FORCE}",\
 AUTO_RESUBMIT=1,MAX_RESUBMITS="${MAX_RESUBMITS}",SCRATCH_ROOT="${SCRATCH_ROOT}",\
-CONDA_ENV_PATH="${CONDA_ENV_PATH}" "${SCRIPT_PATH}"
+WITH_CLAP="${WITH_CLAP}",CONDA_ENV_PATH="${CONDA_ENV_PATH}" "${SCRIPT_PATH}"
     else
       log "everything is present, no resubmission needed"
     fi

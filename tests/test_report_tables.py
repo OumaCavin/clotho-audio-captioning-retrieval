@@ -11,6 +11,7 @@ run, a stage whose cost was never recorded.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import sys
@@ -37,6 +38,7 @@ from clotho_retrieval.analysis.report_tables import (  # noqa: E402
     retrieval_table,
     stale_blocks,
 )
+from clotho_retrieval.constants import CLAP_SYSTEM_NAME  # noqa: E402
 
 #: The number of clips in the synthetic split.
 N_CLIPS = 20
@@ -333,7 +335,7 @@ def test_the_retrieval_table_shows_an_interval_for_every_system_it_ran(
 
 
 def test_a_system_that_did_not_run_says_not_run(artefacts, settings):
-    """CLAP was not run on this cluster, and the table says so.
+    """The reference model was not measured in this run, and the table says so.
 
     Dropping the row would hide the comparison a reader most wants to see;
     printing a number for it would be a fabrication.
@@ -341,6 +343,83 @@ def test_a_system_that_did_not_run_says_not_run(artefacts, settings):
     lines = retrieval_table(artefacts, settings)
     clap = next(line for line in lines if "clap_dense" in line)
     assert clap.count("not run") == 3
+
+
+# -- the note under the retrieval table --------------------------------------
+#
+# Whether the reference row holds numbers is a fact about the run and not
+# about the method, so it is read from the artefacts and written under the
+# table. Prose that says "this was not run" is true until the model is
+# measured and false afterwards.
+
+
+def _with_the_reference_model(artefacts):
+    """The same artefacts, with the dedicated audio-text model measured."""
+    measured = copy.deepcopy(artefacts)
+    run = measured.retrieval_runs["zero_shot"]
+    run["ranks"][CLAP_SYSTEM_NAME] = _ranks(best=2, worst=20)
+    run["query_clip_ids"][CLAP_SYSTEM_NAME] = list(QUERY_CLIPS)
+    return measured
+
+
+def test_the_note_says_the_reference_row_was_not_measured(artefacts):
+    """A reader has to be told which rows the run filled and which it did not."""
+    blocks = build_blocks(artefacts, BootstrapSettings(n_resamples=100))
+    notes = [line for line in blocks["retrieval"] if line.startswith("- ")]
+    assert any(
+        CLAP_SYSTEM_NAME in line and "not measured" in line for line in notes
+    ), notes
+    # The note has to say how the row is filled, or it only states a fact
+    # the reader cannot act on.
+    note = next(line for line in notes if CLAP_SYSTEM_NAME in line)
+    assert "WITH_CLAP=1" in note
+    assert "--with-clap" in note
+
+
+def test_the_note_describes_the_model_as_the_reference_when_it_was_measured(artefacts):
+    """Once the row holds numbers, it is the reference the other rows are read against.
+
+    The note that said it was missing has to change, because a report that
+    still says a measured row was not measured is wrong about its own
+    results, and the wrongness is in the sentence a reader is most likely to
+    quote.
+    """
+    measured = _with_the_reference_model(artefacts)
+    blocks = build_blocks(measured, BootstrapSettings(n_resamples=100))
+    notes = [line for line in blocks["retrieval"] if line.startswith("- ")]
+    note = next(line for line in notes if CLAP_SYSTEM_NAME in line)
+    assert "not measured" not in note, note
+    assert "reference point" in note
+
+
+def test_the_reference_row_carries_numbers_when_the_run_measured_the_model(artefacts):
+    """The row the reader was promised is the row the run fills."""
+    measured = _with_the_reference_model(artefacts)
+    lines = retrieval_table(measured, BootstrapSettings(n_resamples=100))
+    clap = [line for line in lines if CLAP_SYSTEM_NAME in line]
+    assert len(clap) == 1, clap
+    assert clap[0].count("[") == 3, clap[0]
+    assert "not run" not in clap[0]
+
+
+def test_the_note_and_the_table_agree_on_every_row(artefacts):
+    """A row that is called missing must not carry numbers, and the other way round.
+
+    The note and the table are two renderings of the same question, and they
+    read the artefacts the same way, so they cannot disagree. If they could,
+    a reader would be left choosing which of them to believe.
+    """
+    for artefacts_under_test in (artefacts, _with_the_reference_model(artefacts)):
+        blocks = build_blocks(artefacts_under_test, BootstrapSettings(n_resamples=100))
+        notes = [line for line in blocks["retrieval"] if line.startswith("- ")]
+        for line in retrieval_table(artefacts_under_test, BootstrapSettings(n_resamples=100)):
+            if not line.startswith("| `"):
+                continue
+            system = line.split("`")[1]
+            called_missing = any(
+                system in note and "not measured" in note for note in notes
+            )
+            assert called_missing == ("not run" in line), (system, line, notes)
 
 
 # -- the contrast table -----------------------------------------------------
