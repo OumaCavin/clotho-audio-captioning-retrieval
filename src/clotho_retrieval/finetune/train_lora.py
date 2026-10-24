@@ -57,6 +57,7 @@ from ..analysis.compute_cost import StageCost, Stopwatch, environment_fingerprin
 from ..config import CaptionConfig, DataConfig, ModelConfig, TrainConfig, json_safe
 from ..hub import load_with_hub_guidance, offline_is_enabled
 from .data import collate_split, estimate_audio_tokens, mean_clip_duration
+from .history import LivePlotCallback, write_training_history
 
 logger = logging.getLogger(__name__)
 
@@ -649,6 +650,12 @@ def run_lora_finetune(
 
     collator = AudioCaptionCollator(processor, max_length=train_config.max_seq_length, records=records)
 
+    # The curve is drawn while the run is going, not only at the end of it.
+    # On a cluster with no display the picture on disk is the only way to
+    # see the loss move, and a run that is killed by the scheduler leaves
+    # its curve behind rather than nothing at all.
+    live_plot = LivePlotCallback(output_dir, run_name=train_config.run_name)
+
     trainer = SFTTrainer(
         model=model,
         args=sft_config,
@@ -656,6 +663,7 @@ def run_lora_finetune(
         eval_dataset=trainer_eval_dataset,
         data_collator=collator,
         processing_class=processor.tokenizer,
+        callbacks=[live_plot],
     )
 
     torch.manual_seed(train_config.seed)
@@ -729,6 +737,23 @@ def run_lora_finetune(
         expected_audio_tokens_per_record=expected_audio_tokens,
     )
     outcome.save(output_dir / "training_outcome.json")
+    # The whole log is written once more at the end, so the persisted
+    # history is the trainer's own record rather than the callback's view
+    # of it. The callback only sees the events it was told about; the
+    # trainer's log is the authoritative list.
+    write_training_history(
+        trainer.state.log_history,
+        output_dir,
+        run_name=train_config.run_name,
+        final={
+            "train_loss": outcome.train_loss,
+            "eval_loss": outcome.eval_loss,
+            "train_runtime_s": outcome.train_runtime_s,
+            "peak_gpu_gb": outcome.peak_gpu_gb,
+            "n_train_records": outcome.n_train_records,
+            "effective_batch_size": outcome.effective_batch_size,
+        },
+    )
 
     logger.info(
         "Fine-tuning finished in %.1f min; adapter written to %s",
