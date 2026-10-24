@@ -275,22 +275,22 @@ same wall clock differs by about 7x between a T4 and an H100.
 | `finetune` | not measured in this run | - | - | - |
 | `caption_fine_tuned` | 7.5 min | L40S | 9.64 GB | 0.1225 |
 | `retrieval_*` | 0.3 min | L40S | - | 0.0048 |
-| **Total** | 16.5 min | L40S | 9.64 GB | **0.2689** |
+| **Total** | 16.5 min | L40S | 9.64 GB | **0.2689** (floor) |
 | *failure-analysis re-run (not in the total)* | 0.2 min | - | - | 0.0034 |
 
 - L40S at $0.98 per accelerator-hour.
+- The training run's own record was not found, so the `finetune` row is marked not measured and the total is a floor on the compute this study spent.
 - The failure-analysis re-run (3 stages, $0.0034) is listed but kept out of the total, because it repeats retrieval the evaluation stage had already paid for.
 <!-- END GENERATED: cost -->
 
-Two honest caveats:
+Three honest caveats:
 
-- The `finetune` row is marked *not measured in this run*. The fine-tune stage
-  writes its cost into `runs/gemma4-e2b-lora/training_outcome.json`, and that
-  artefact was not in the results tree this table was built from, so the row says
-  so instead of carrying a number from anywhere else. The total is therefore a
-  floor on the compute the study spent, not the whole of it, and it understates
-  the cost by exactly one training run. Pointing `make_report_tables.py` at the
-  run directory fills the row.
+- The `finetune` row is not read from a cost report. The fine-tune stage writes
+  its own record, `runs/gemma4-e2b-lora/training_outcome.json`, and that record
+  is what fills the row, so the training run is counted once and only once. The
+  note under the table says which state the row is in: priced, measured but not
+  priced, or not measured, because that decides whether the total is the whole
+  bill or a floor on it.
 - Failure analysis needs the query embeddings, which are not persisted, so that
   stage re-runs retrieval from scratch. It is a second bill for work the
   evaluation stage already paid for. The reported total reads only the

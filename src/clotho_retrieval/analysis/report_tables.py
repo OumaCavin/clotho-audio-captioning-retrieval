@@ -403,12 +403,24 @@ def _cost_rows(artefacts: Artefacts) -> tuple[dict[str, dict[str, Any]], dict[st
     # the same run would be counted twice.
     outcome = artefacts.training_outcome or {}
     stage_cost = outcome.get("cost")
-    if isinstance(stage_cost, Mapping) and "finetune" not in rows:
+    if "finetune" not in rows and isinstance(stage_cost, Mapping):
         rows["finetune"] = {
             "wall_clock_s": float(stage_cost.get("wall_clock_s") or 0.0),
             "cost_usd": float(stage_cost.get("cost_usd") or 0.0),
             "peak_gpu_gb": float(stage_cost.get("peak_gpu_gb") or 0.0),
             "gpu": str(stage_cost.get("gpu_name") or "-"),
+            "stages": 1,
+        }
+    elif "finetune" not in rows and float(outcome.get("train_runtime_s") or 0.0):
+        # The run was recorded but not priced, because the accelerator it ran
+        # on was not named. Its hours were measured, so the row shows them and
+        # the price cell says it is not priced. A zero would read as a stage
+        # that cost nothing, which is not what happened.
+        rows["finetune"] = {
+            "wall_clock_s": float(outcome.get("train_runtime_s") or 0.0),
+            "cost_usd": None,
+            "peak_gpu_gb": float(outcome.get("peak_gpu_gb") or 0.0),
+            "gpu": "not named",
             "stages": 1,
         }
     return rows, excluded
@@ -420,11 +432,12 @@ def _cost_cell(row: Mapping[str, Any] | None) -> tuple[str, str, str, str]:
         return ("not measured in this run", "-", "-", "-")
     minutes = row["wall_clock_s"] / 60.0
     peak = row["peak_gpu_gb"]
+    cost = row["cost_usd"]
     return (
         f"{minutes:.1f} min",
         str(row["gpu"]),
         f"{peak:.2f} GB" if peak else "-",
-        f"{row['cost_usd']:.4f}",
+        "not priced" if cost is None else f"{cost:.4f}",
     )
 
 
@@ -448,6 +461,7 @@ def cost_table(artefacts: Artefacts) -> list[str]:
     total_cost = 0.0
     total_peak = 0.0
     total_gpu = "-"
+    unpriced = 0
     for role in roles:
         row = rows.get(role)
         wall, gpu, peak, cost = _cost_cell(row)
@@ -455,13 +469,22 @@ def cost_table(artefacts: Artefacts) -> list[str]:
         if row is None:
             continue
         total_wall += row["wall_clock_s"]
-        total_cost += row["cost_usd"]
+        if row["cost_usd"] is None:
+            unpriced += 1
+        else:
+            total_cost += row["cost_usd"]
         total_peak = max(total_peak, row["peak_gpu_gb"])
         if total_gpu == "-" and str(row["gpu"]) != "-":
             total_gpu = str(row["gpu"])
+    # The total is a floor when the training run's cost is not in it: either
+    # the run's own record was not found, or it was found but could not be
+    # priced because the accelerator it ran on was not named. A row that was
+    # measured but not priced is in the total's hours and not in its dollars.
+    finetune = rows.get("finetune")
+    floor = " (floor)" if unpriced or finetune is None else ""
     lines.append(
         f"| **Total** | {total_wall / 60.0:.1f} min | {total_gpu} | "
-        f"{total_peak:.2f} GB | **{total_cost:.4f}** |"
+        f"{total_peak:.2f} GB | **{total_cost:.4f}**{floor} |"
     )
     if excluded["stages"]:
         wall, gpu, peak, cost = _cost_cell(excluded)
@@ -486,7 +509,30 @@ def cost_notes(artefacts: Artefacts) -> list[str]:
                 rates[gpu] = float(rate)
     for gpu, rate in sorted(rates.items()):
         notes.append(f"- {gpu} at ${rate:.2f} per accelerator-hour.")
-    _, excluded = _cost_rows(artefacts)
+    rows, excluded = _cost_rows(artefacts)
+    # Where the fine-tune row came from is a fact about the artefacts, and it
+    # decides whether the total is the whole bill or a floor, so it is written
+    # here rather than in the prose, where it would go stale the moment the
+    # training record was found.
+    finetune = rows.get("finetune")
+    if finetune is None:
+        notes.append(
+            "- The training run's own record was not found, so the `finetune` "
+            "row is marked not measured and the total is a floor on the "
+            "compute this study spent."
+        )
+    elif finetune["cost_usd"] is None:
+        notes.append(
+            "- The `finetune` row carries the hours the training run took, but "
+            "they are not priced: the accelerator it ran on was not named, so "
+            "the total is a floor on the compute this study spent."
+        )
+    else:
+        notes.append(
+            "- The `finetune` row is the training run's own record, read from "
+            "its `training_outcome.json`, so the training run is counted once "
+            "and only once."
+        )
     if excluded["stages"]:
         notes.append(
             f"- The failure-analysis re-run ({excluded['stages']} stages, "

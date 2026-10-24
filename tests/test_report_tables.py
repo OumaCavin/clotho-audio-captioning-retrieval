@@ -29,6 +29,7 @@ from clotho_retrieval.analysis.report_tables import (  # noqa: E402
     BootstrapSettings,
     build_blocks,
     captioning_table,
+    cost_notes,
     cost_table,
     failure_table,
     markers,
@@ -431,6 +432,81 @@ def test_a_cost_report_that_already_carries_the_finetune_stage_is_not_counted_tw
     total = next(line for line in lines if line.startswith("| **Total** |"))
     cost = float(total.split("|")[5].replace("**", ""))
     assert cost == pytest.approx(0.16 + 0.11 + 0.0033 + 0.0033 + 0.245, abs=0.0002)
+
+
+# -- a run that was measured but not priced ---------------------------------
+def test_the_hours_of_a_run_that_could_not_be_priced_are_still_shown(artefacts_tree):
+    """A run that spent the hours still spent the hours.
+
+    The training run's record can be rebuilt from the log it printed, but the
+    accelerator it ran on is only known if the operator names it. When it is
+    not named the hours are known and the price is not, and the row has to say
+    exactly that: a zero would read as a stage that cost nothing.
+    """
+    results, training = artefacts_tree
+    _write_json(
+        training / "training_outcome.json",
+        {"run_name": "test", "train_runtime_s": 900.0, "peak_gpu_gb": 28.0},
+    )
+    collected = collect_artefacts([results], [training])
+    row = next(
+        line for line in cost_table(collected) if line.startswith("| `finetune` |")
+    )
+    assert "15.0 min" in row
+    assert "28.00 GB" in row
+    assert "not priced" in row
+
+
+def test_a_total_that_leaves_out_a_price_is_marked_as_a_floor(artefacts_tree):
+    """The total is a lower bound when a stage's price is missing from it.
+
+    A total that reads as the whole bill while a stage's cost is missing from
+    it is a claim the table cannot back.
+    """
+    results, training = artefacts_tree
+    _write_json(
+        training / "training_outcome.json",
+        {"run_name": "test", "train_runtime_s": 900.0, "peak_gpu_gb": 28.0},
+    )
+    collected = collect_artefacts([results], [training])
+    total = next(
+        line for line in cost_table(collected) if line.startswith("| **Total** |")
+    )
+    assert "(floor)" in total
+
+
+def test_a_total_of_priced_stages_is_not_marked_as_a_floor(artefacts):
+    """The marker is a claim about the total, so it is only made when it holds."""
+    total = next(
+        line for line in cost_table(artefacts) if line.startswith("| **Total** |")
+    )
+    assert "(floor)" not in total
+
+
+def test_the_note_under_the_table_says_where_the_finetune_row_came_from(
+    artefacts, artefacts_tree
+):
+    """The note follows the artefacts, because the prose cannot.
+
+    The row is filled from the training run's own record when that record is
+    found, and the note says so. When the record is missing, or when it was
+    found but could not be priced, the note says that instead, so the reader
+    knows whether the total is the whole bill or a floor on it.
+    """
+    results, training = artefacts_tree
+    priced = cost_notes(artefacts)
+    assert any("own record" in note for note in priced), priced
+
+    _write_json(
+        training / "training_outcome.json",
+        {"run_name": "test", "train_runtime_s": 900.0, "peak_gpu_gb": 28.0},
+    )
+    unpriced = cost_notes(collect_artefacts([results], [training]))
+    assert any("not priced" in note for note in unpriced), unpriced
+
+    (training / "training_outcome.json").unlink()
+    absent = cost_notes(collect_artefacts([results], [training]))
+    assert any("not found" in note for note in absent), absent
 
 
 # -- the failure table ------------------------------------------------------
