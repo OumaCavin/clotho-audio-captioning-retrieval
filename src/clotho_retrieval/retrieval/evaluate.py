@@ -325,6 +325,14 @@ def metrics_to_rows(evaluations: Sequence[RetrievalEvaluation]) -> list[dict[str
 def save_evaluations(
     path: Path | str, evaluations: Sequence[RetrievalEvaluation]
 ) -> Path:
+    """Write every evaluated system to one JSON file.
+
+    The per-query ranks are written alongside the summary rows. A recall
+    figure tells the reader how many queries were retrieved; the ranks tell
+    them how the misses were distributed, which is a different question and
+    the one the failure analysis turns on. Without the ranks the file holds
+    the headline numbers and nothing that can be checked against them.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -333,6 +341,16 @@ def save_evaluations(
         "costs": [
             e.cost.to_dict() for e in evaluations if e.cost is not None
         ],
+        "ranks": {
+            e.system: [int(r) for r in np.asarray(e.ranks).tolist()]
+            for e in evaluations
+            if np.asarray(e.ranks).size
+        },
+        "query_clip_ids": {
+            e.system: list(e.query_clip_ids)
+            for e in evaluations
+            if e.query_clip_ids
+        },
     }
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     logger.info("Wrote %d retrieval systems to %s", len(evaluations), path)
