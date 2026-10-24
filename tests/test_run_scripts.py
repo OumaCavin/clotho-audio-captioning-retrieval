@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import json
 import sys
 from pathlib import Path
 
@@ -325,133 +326,354 @@ def test_format_ci_renders_estimate_and_both_limits(eval_script):
 
 
 # -- figures ----------------------------------------------------------------
+#
+# The renderers themselves are covered in tests/test_figures.py. What is
+# tested here is the driver: that it finds the artefacts the pipeline writes,
+# that every figure it draws comes with the numbers it was drawn from, and
+# that the manifest says which figures exist, which were considered and not
+# produced, and which inputs were looked for and not found.
+
+CLIPS = [f"clip_{index:03d}" for index in range(12)]
+SYSTEMS = ["gemma4_e2b_zero_shot_dense", "gemma4_e2b_fine_tuned_dense"]
 
 
-def _summary_payload() -> dict:
-    """A retrieval summary shaped exactly like the one the script writes."""
+def _interval() -> dict:
     return {
-        "systems": [
-            {"system": "gemma4_e2b_zero_shot_dense", "R@1": 0.08, "R@5": 0.20, "R@10": 0.30},
-            {"system": "oracle_human_captions", "R@1": 0.30, "R@5": 0.55, "R@10": 0.70},
-        ],
-        "comparison": {
-            "system": "dense",
-            "design": "paired percentile bootstrap over clips",
-            "metrics": {
-                metric: {
-                    "per_condition": {
-                        "fine_tuned": {"estimate": 0.10, "ci_low": 0.05, "ci_high": 0.15},
-                        "zero_shot": {"estimate": 0.08, "ci_low": 0.03, "ci_high": 0.13},
-                        "delta_fine_tuned_minus_zero_shot": {
-                            "estimate": 0.02, "ci_low": -0.01, "ci_high": 0.05,
-                        },
-                    },
-                    "cohen_dz": 0.2,
-                    "verdict": "not distinguishable from zero (interval contains zero)",
-                }
-                for metric in ("R@1", "R@5", "R@10", "mAP@10")
-            },
+        "estimate": 0.25,
+        "ci_low": 0.15,
+        "ci_high": 0.35,
+        "confidence_level": 0.95,
+        "n_resamples": 200,
+        "n_units": 12,
+        "unit": "clip",
+        "replicate_histogram": {
+            "edges": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5],
+            "counts": [5, 30, 100, 55, 10],
         },
     }
 
 
-def test_every_figure_renders_a_non_empty_file(figures_script, tmp_path):
-    pytest.importorskip("matplotlib")
-
-    summary = _summary_payload()
-    failures = {
-        "category_counts": {"caption_too_generic": 120, "gallery_confusion": 80,
-                            "caption_omits_detail": 20},
-        "category_shares": {},
-    }
-    captions = {
-        "zero_shot": {"captions": [{"caption": "Birds chirping in a quiet garden"},
-                                   {"caption": "Some background noise is heard"}]},
-        "fine_tuned": {"captions": [{"caption": "A lawnmower cuts grass near a hedge"}]},
+def _system_row(system: str, r1: float) -> dict:
+    return {
+        "system": system,
+        "R@1": r1,
+        "R@5": r1 * 2,
+        "R@10": r1 * 3,
+        "mAP@10": r1,
+        "median_rank": 12,
+        "mean_rank": 40.5,
+        "n_queries": 60,
+        "gallery_size": 12,
     }
 
-    cases = [
-        (figures_script.figure_retrieval_comparison, (summary,), "retrieval.png"),
-        (figures_script.figure_condition_gap, (summary,), "gap.png"),
-        (figures_script.figure_failure_modes, (failures,), "failures.png"),
-        (figures_script.figure_caption_examples, (captions,), "captions.png"),
-    ]
-    for function, args, name in cases:
-        out = tmp_path / name
-        assert function(*args, out) is True
-        assert out.exists() and out.stat().st_size > 1000, f"{function.__name__} wrote nothing"
+
+def _write_json(path, payload) -> None:
+    path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def test_retrieval_figure_skips_rows_missing_a_recall_value(figures_script, tmp_path):
-    pytest.importorskip("matplotlib")
+def _write_artefacts(results, training) -> None:
+    """Write one of every artefact the pipeline writes, in its own shape."""
+    results.mkdir(parents=True, exist_ok=True)
+    training.mkdir(parents=True, exist_ok=True)
 
-    payload = {
-        "systems": [
-            {"system": "complete", "R@1": 0.1, "R@5": 0.2, "R@10": 0.3},
-            {"system": "no_r@5", "R@1": 0.1},
-        ]
-    }
-    assert figures_script.figure_retrieval_comparison(payload, tmp_path / "r.png") is True
-    # Nothing at all to plot means an explicit False, not an empty PNG.
-    assert figures_script.figure_retrieval_comparison(
-        {"systems": []}, tmp_path / "empty.png"
-    ) is False
-
-
-def test_failure_figure_normalises_to_shares(figures_script, tmp_path):
-    pytest.importorskip("matplotlib")
-
-    out = tmp_path / "f.png"
-    assert figures_script.figure_failure_modes(
-        {"category_counts": {"a": 3, "b": 1}}, out
-    ) is True
-    assert out.exists()
-
-
-def test_figures_recover_the_condition_labels_from_the_delta_key(figures_script, tmp_path):
-    """The label pair is encoded in the key, so no order may be assumed."""
-    pytest.importorskip("matplotlib")
-
-    payload = {
-        "comparison": {
-            "metrics": {
-                "R@1": {
-                    "per_condition": {
-                        "zero_shot": {"estimate": 0.1, "ci_low": 0.05, "ci_high": 0.15},
-                        "fine_tuned": {"estimate": 0.2, "ci_low": 0.15, "ci_high": 0.25},
-                        "delta_zero_shot_minus_fine_tuned": {
-                            "estimate": -0.1, "ci_low": -0.15, "ci_high": -0.05,
+    _write_json(
+        results / "retrieval_summary.json",
+        {
+            "conditions": {
+                "zero_shot": {
+                    "systems": [_system_row(SYSTEMS[0], 0.05)],
+                    "intervals": {"R@1": {"zero_shot": _interval()}},
+                },
+                "fine_tuned": {
+                    "systems": [_system_row(SYSTEMS[1], 0.20)],
+                    "intervals": {"R@1": {"fine_tuned": _interval()}},
+                },
+            },
+            "comparison": {
+                "system": "gemma4_e2b_dense",
+                "design": "paired percentile bootstrap over clips",
+                "metrics": {
+                    metric: {
+                        "per_condition": {
+                            "zero_shot": _interval(),
+                            "fine_tuned": _interval(),
+                            "delta_fine_tuned_minus_zero_shot": _interval(),
                         },
+                        "cohen_dz": 0.9,
+                        "verdict": "fine_tuned is better",
                     }
-                }
-            }
-        }
-    }
-    assert figures_script.figure_condition_gap(payload, tmp_path / "g.png") is True
-
-
-def test_collect_artefacts_picks_up_every_expected_file(figures_script, tmp_path):
-    (tmp_path / "retrieval_summary.json").write_text(
-        '{"systems": []}', encoding="utf-8"
+                    for metric in ("R@1", "R@5", "R@10", "mAP@10")
+                },
+            },
+        },
     )
-    (tmp_path / "captions_zero_shot_evaluation.json").write_text(
-        '{"captions": []}', encoding="utf-8"
+    for condition in ("zero_shot", "fine_tuned"):
+        _write_json(
+            results / f"captions_{condition}_evaluation.json",
+            {
+                "condition": condition,
+                "captions": [
+                    {"file_name": clip, "caption": f"A person is doing something with {index}"}
+                    for index, clip in enumerate(CLIPS)
+                ],
+            },
+        )
+        _write_json(
+            results / f"caption_metrics_{condition}_evaluation.json",
+            {
+                "condition": condition,
+                "metrics": {"BLEU1": 0.31, "BLEU4": 0.08, "ROUGE_L": 0.22, "CIDEr": 0.44},
+                "skipped": {"SPICE": "the spice jar is missing"},
+                "implementations": {"tokenisation": "whitespace"},
+                "per_clip": {
+                    clip: {"caption_words": 7.0 + index, "BLEU4": 0.05 + index * 0.01}
+                    for index, clip in enumerate(CLIPS)
+                },
+            },
+        )
+    _write_json(
+        results / f"failures_{SYSTEMS[1]}.json",
+        {
+            "system": SYSTEMS[1],
+            "n_queries": 60,
+            "n_failures": 45,
+            "category_counts": {
+                "caption_omits_detail": 30,
+                "ambiguous_gallery": 10,
+                "lexical_mismatch": 5,
+            },
+            "category_shares": {
+                "caption_omits_detail": 0.67,
+                "ambiguous_gallery": 0.22,
+                "lexical_mismatch": 0.11,
+            },
+            "mean_rank_by_category": {
+                "caption_omits_detail": 257.6,
+                "ambiguous_gallery": 58.5,
+                "lexical_mismatch": 43.5,
+            },
+            "mean_margin_failures": 0.29,
+            "mean_margin_successes": 0.07,
+        },
     )
-    (tmp_path / "failures_gemma4_e2b_zero_shot_dense.json").write_text(
-        '{"category_counts": {}}', encoding="utf-8"
+    _write_json(
+        results / "retrieval_zero_shot_evaluation.json",
+        {
+            "systems": [],
+            "rows": [],
+            "ranks": {system: [index % 12 + 1 for index in range(60)] for system in SYSTEMS},
+            "query_clip_ids": {
+                system: [CLIPS[index % 12] for index in range(60)] for system in SYSTEMS
+            },
+        },
+    )
+    _write_json(
+        results / "compute_cost.json",
+        {
+            "stages": [
+                {"stage": "caption_zero_shot", "wall_clock_s": 820.0, "peak_gpu_gb": 12.5},
+                {"stage": "finetune", "wall_clock_s": 420.0, "peak_gpu_gb": 28.0},
+            ],
+            "total": {"wall_clock_s": 1240.0},
+        },
+    )
+    _write_json(
+        training / "training_history.json",
+        {
+            "run_name": "gemma4-e2b-clotho-lora",
+            "n_records": 10,
+            "records": [
+                {"loss": 6.7 - index * 0.4, "learning_rate": 2e-4, "epoch": index / 4, "step": index * 10}
+                for index in range(10)
+            ],
+            "final": {"train_loss": 1.7, "eval_loss": 1.8},
+        },
     )
 
-    summary, captions, failures = figures_script.collect_artefacts([tmp_path])
-    assert summary is not None
-    assert set(captions) == {"zero_shot"}
-    assert failures is not None
+
+def test_the_driver_finds_every_artefact_it_can_build_a_figure_from(
+    figures_script, tmp_path
+):
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+
+    artefacts = figures_script.collect_artefacts([results], [training])
+    assert artefacts.summary is not None
+    assert set(artefacts.caption_payloads) == {"zero_shot", "fine_tuned"}
+    assert set(artefacts.caption_metrics) == {"zero_shot", "fine_tuned"}
+    assert artefacts.failure_reports
+    assert artefacts.retrieval_runs
+    assert artefacts.cost_reports
+    assert artefacts.training_history is not None
 
 
-def test_collect_artefacts_reports_nothing_when_the_directory_is_empty(figures_script, tmp_path):
-    summary, captions, failures = figures_script.collect_artefacts([tmp_path])
-    assert summary is None
-    assert captions == {}
-    assert failures is None
+def test_the_driver_reports_nothing_when_the_directory_is_empty(figures_script, tmp_path):
+    artefacts = figures_script.collect_artefacts([tmp_path], [])
+    assert artefacts.summary is None
+    assert artefacts.caption_payloads == {}
+    assert artefacts.caption_metrics == {}
+    assert artefacts.failure_reports == {}
+    assert artefacts.training_history is None
+
+
+def test_the_driver_writes_a_dataset_for_every_figure(figures_script, tmp_path):
+    """A figure that cannot be checked against its own numbers is a claim.
+
+    Every picture the driver draws has to come with the JSON it was drawn
+    from, so a reader never has to re-run the pipeline to find out what a
+    panel means.
+    """
+    pytest.importorskip("matplotlib")
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+    out = tmp_path / "figures"
+
+    artefacts = figures_script.collect_artefacts([results], [training])
+    written = figures_script.build_figures(artefacts, out)
+
+    assert written, "the artefacts support a set of figures"
+    for name in written:
+        figure = out / name
+        assert figure.exists() and figure.stat().st_size > 1000, name
+        dataset = out / "data" / f"{Path(name).stem}.json"
+        assert dataset.exists(), f"{name} has no dataset"
+        payload = json.loads(dataset.read_text(encoding="utf-8"))
+        assert payload, f"the dataset for {name} is empty"
+
+
+def test_the_manifest_names_the_figures_and_their_datasets(figures_script, tmp_path):
+    pytest.importorskip("matplotlib")
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+    out = tmp_path / "figures"
+
+    artefacts = figures_script.collect_artefacts([results], [training])
+    written = figures_script.build_figures(artefacts, out)
+    manifest = figures_script.build_manifest(artefacts, written)
+
+    assert {entry["figure"] for entry in manifest["figures"]} == set(written)
+    for entry in manifest["figures"]:
+        assert (out / entry["dataset"]).exists()
+    assert manifest["artefacts_read"]
+    assert manifest["conditions"]["captions"] == ["fine_tuned", "zero_shot"]
+
+
+def test_the_manifest_records_the_figures_that_were_considered_and_not_produced(
+    figures_script, tmp_path,
+):
+    """An omission that is on the record is a decision; one that is not is a gap."""
+    pytest.importorskip("matplotlib")
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+    out = tmp_path / "figures"
+
+    artefacts = figures_script.collect_artefacts([results], [training])
+    written = figures_script.build_figures(artefacts, out)
+    manifest = figures_script.build_manifest(artefacts, written)
+
+    assert manifest["rejected_figures"]
+    for name, reason in manifest["rejected_figures"].items():
+        assert reason, name
+    produced = {entry["figure"] for entry in manifest["figures"]}
+    assert not produced & set(manifest["rejected_figures"])
+
+
+def test_the_manifest_records_the_artefacts_it_looked_for_and_did_not_find(
+    figures_script, tmp_path,
+):
+    """A directory that was searched but holds nothing is named in the manifest.
+
+    The manifest is the record of what the figures were built from, so the
+    artefacts that were looked for and not found belong in it as much as
+    the ones that were read.
+    """
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+    # A directory that was searched but holds nothing.
+    empty = tmp_path / "empty"
+    empty.mkdir()
+
+    artefacts = figures_script.collect_artefacts([results, empty], [training])
+    manifest = figures_script.build_manifest(artefacts, [])
+    missing = manifest["artefacts_missing"]
+    assert missing == [str(empty / "retrieval_summary.json")]
+    # Everything that was found is named as a source.
+    assert str(results / "retrieval_summary.json") in manifest["artefacts_read"]
+
+
+def test_the_condition_is_read_from_the_artefact_file_name(figures_script):
+    """The artefacts are named ``<prefix>_<condition>_<split>.json``."""
+    assert figures_script._condition_of("captions_zero_shot_evaluation", "captions_") == (
+        "zero_shot"
+    )
+    assert figures_script._condition_of(
+        "caption_metrics_fine_tuned_evaluation", "caption_metrics_"
+    ) == "fine_tuned"
+    # A name with no split keeps all of itself: the split is recognised by
+    # name, so a condition that contains an underscore is not cut in half.
+    assert figures_script._condition_of("failures_gemma4_e2b_dense", "failures_") == (
+        "gemma4_e2b_dense"
+    )
+    assert figures_script._condition_of("retrieval_zero_shot", "retrieval_") == (
+        "zero_shot"
+    )
+
+
+def test_the_driver_exits_non_zero_when_there_is_nothing_to_draw(
+    figures_script, tmp_path, monkeypatch
+):
+    """A stage that drew nothing has to say so through its exit status.
+
+    A job that finished with a failed stage used to exit 0, so the queue
+    said the run was fine while half of the report was missing.
+    """
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "make_figures.py",
+            "--results",
+            str(tmp_path),
+            "--training",
+            str(tmp_path / "no-such-directory"),
+            "--out",
+            str(tmp_path / "figures"),
+        ],
+    )
+    assert figures_script.main() == 1
+    # The manifest is still written, so the reason is on the record.
+    manifest = json.loads((tmp_path / "figures" / "eda_report.json").read_text())
+    assert manifest["figures"] == []
+
+
+def test_the_driver_exits_zero_when_it_drew_something(
+    figures_script, tmp_path, monkeypatch
+):
+    pytest.importorskip("matplotlib")
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "make_figures.py",
+            "--results",
+            str(results),
+            "--training",
+            str(training),
+            "--out",
+            str(tmp_path / "figures"),
+        ],
+    )
+    assert figures_script.main() == 0
+    manifest = json.loads((tmp_path / "figures" / "eda_report.json").read_text())
+    assert manifest["figures"]
 
 
 # -- the audio range audit --------------------------------------------------
