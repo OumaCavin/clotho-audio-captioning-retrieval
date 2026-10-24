@@ -281,6 +281,7 @@ def compute_caption_metrics(
     bertscore_model: str = BERTSCORE_MODEL,
     bertscore_rescale_with_baseline: bool = True,
     bertscore_batch_size: int = 32,
+    bertscore_lang: str = "en",
     skip_spice: bool = False,
     spice_cache_path: str | None = None,
     spice_tmp_path: str | None = None,
@@ -300,6 +301,8 @@ def compute_caption_metrics(
         bertscore_model: Checkpoint for BERTScore.
         bertscore_rescale_with_baseline: Subtract the baseline rescale.
         bertscore_batch_size: BERTScore batch size.
+        bertscore_lang: Language of the captions, which is how bert-score
+            finds the baseline file it rescales against.
         skip_spice: Force SPICE and SPIDEr off.
         spice_cache_path: Where the metric jars live. Defaults to the
             ``AAC_METRICS_CACHE_PATH`` the reference suite reads.
@@ -347,6 +350,7 @@ def compute_caption_metrics(
         model=bertscore_model,
         rescale=bertscore_rescale_with_baseline,
         batch_size=bertscore_batch_size,
+        lang=bertscore_lang,
     )
     _derive_spider(result)
     result.per_clip = _per_clip_metric_rows(candidates, references)
@@ -480,6 +484,7 @@ def _add_bertscore(
     model: str,
     rescale: bool,
     batch_size: int,
+    lang: str = "en",
 ) -> None:
     """Add BERTScore F1 with the Clotho-appropriate settings."""
     try:
@@ -494,15 +499,25 @@ def _add_bertscore(
         # aac-metrics style: score against all five references and take the
         # best-matching one, which is the convention used on Clotho.
         refs: list[list[str]] = [list(references[k]) for k in keys]
+        # The language is not optional. bert-score finds the baseline it
+        # rescales against by language, and without one it raises rather than
+        # scoring, so the metric dropped out of the report for a reason that
+        # had nothing to do with the captions.
         _, _, f1 = load_with_hub_guidance(
             lambda: bert_score.score(
-                hyp, refs, model_type=model, rescale_with_baseline=rescale, batch_size=batch_size
+                hyp,
+                refs,
+                model_type=model,
+                rescale_with_baseline=rescale,
+                batch_size=batch_size,
+                lang=lang,
             ),
             model_id=model,
         )
         result.metrics["BERTScore_F1"] = float(f1.mean().item())
         result.implementations["BERTScore_model"] = model
         result.implementations["BERTScore_rescaled"] = str(rescale)
+        result.implementations["BERTScore_lang"] = lang
     except ModelUnavailable:
         # A checkpoint that cannot be loaded is not a metric that is
         # unavailable, and recording it as one would quietly change the

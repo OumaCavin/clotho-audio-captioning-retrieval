@@ -250,6 +250,7 @@ class ExperimentPipeline:
             bertscore_model=self.config.metrics.bertscore_model,
             bertscore_rescale_with_baseline=self.config.metrics.bertscore_rescale_with_baseline,
             bertscore_batch_size=self.config.metrics.bertscore_batch_size,
+            bertscore_lang=self.config.metrics.bertscore_lang,
         )
 
         flags = flag_out_of_range(metrics.metrics)

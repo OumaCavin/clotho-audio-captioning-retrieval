@@ -2453,20 +2453,25 @@ def test_the_setup_script_asks_the_library_which_runtime_is_usable() -> None:
     )
 
 
-def test_the_setup_script_fetches_each_of_the_three_jars_on_its_own() -> None:
+def test_the_setup_script_fetches_each_java_artefact_on_its_own() -> None:
     """One download that fails costs one metric and not the other two.
 
     The metric stage already asks for the metrics one at a time, so that a
     missing SPICE jar does not take the CIDEr-D score with it. The setup
     script fetches the jars the same way, for the same reason.
+
+    SPICE is no longer fetched by the package's downloader, because that
+    downloader wants the Stanford CoreNLP jars as well and only commits the
+    install once both have arrived, which a cluster with no route to
+    Stanford's server can never manage. It is fetched by a command of its
+    own, which fails on its own and leaves the other two alone.
     """
     block = _the_java_block()
     calls = re.findall(r'fetch_a_metric\s+"([^"]+)"([^\n]*)', block)
-    assert len(calls) == 3, f"the setup script fetches {len(calls)} jars, not three"
+    assert len(calls) == 2, f"the setup script fetches {len(calls)} jars, not two"
     flags = [" ".join(extra.split()) for _, extra in calls]
     assert "--ptb_tokenizer true --meteor false --spice false" in flags[0]
     assert "--ptb_tokenizer false --meteor true --spice false" in flags[1]
-    assert "--ptb_tokenizer false --meteor false --spice true" in flags[2]
 
 
 def test_the_setup_script_does_not_fetch_the_models_this_project_does_not_report() -> None:

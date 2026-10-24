@@ -234,6 +234,13 @@ export HUGGINGFACE_HUB_CACHE="${HUGGINGFACE_HUB_CACHE:-${SCRATCH_ROOT}/cache/hug
 export TORCH_HOME="${TORCH_HOME:-${SCRATCH_ROOT}/cache/torch}"
 export MPLCONFIGDIR="${MPLCONFIGDIR:-${SCRATCH_ROOT}/cache/matplotlib}"
 export AAC_METRICS_CACHE_PATH="${AAC_METRICS_CACHE_PATH:-${SCRATCH_ROOT}/cache/aac_metrics}"
+# The metric library's temporary directory is a separate variable from its
+# cache, and it has to be set here as well as in the job environment file. The
+# downloader creates the directory it is given, and an empty one is not a
+# directory: the fetch of the PTB tokeniser and the METEOR jar fails on the
+# empty path before it downloads anything, and the metric stage then finds
+# neither jar and says nothing about why.
+export AAC_METRICS_TMP_PATH="${AAC_METRICS_TMP_PATH:-${SCRATCH_ROOT}/tmp}"
 export NLTK_DATA="${NLTK_DATA:-${SCRATCH_ROOT}/cache/nltk}"
 export PIP_CACHE_DIR="${PIP_CACHE_DIR:-${SCRATCH_ROOT}/cache/pip}"
 export CONDA_PKGS_DIRS="${CONDA_PKGS_DIRS:-${SCRATCH_ROOT}/conda_local/pkgs}"
@@ -245,7 +252,8 @@ export TOKENIZERS_PARALLELISM=false
 export HF_HUB_DISABLE_TELEMETRY=1
 
 mkdir -p "${XDG_CACHE_HOME}" "${HF_HOME}" "${HUGGINGFACE_HUB_CACHE}" "${TORCH_HOME}" \
-         "${MPLCONFIGDIR}" "${AAC_METRICS_CACHE_PATH}" "${NLTK_DATA}" "${PIP_CACHE_DIR}" \
+         "${MPLCONFIGDIR}" "${AAC_METRICS_CACHE_PATH}" "${AAC_METRICS_TMP_PATH}" \
+         "${NLTK_DATA}" "${PIP_CACHE_DIR}" \
          "${CONDA_PKGS_DIRS}" "${TMPDIR}"
 
 # The redirection above only governs what this run writes. A cache left in the
@@ -640,9 +648,21 @@ print_step "Fetching the PTB tokenizer, the METEOR jar and the SPICE parser"
 # the downloader that ships with the package fetches them into its cache
 # directory, which the setup script has already pointed at scratch.
 #
-# They are fetched one at a time on purpose. A download that fails costs the
-# metric it belongs to and not the other two, which is the rule the metric
-# stage follows when it calls the metrics one at a time.
+# The PTB tokeniser and the METEOR jar are fetched with the package's own
+# downloader. They are fetched one at a time on purpose. Each of them is one
+# file with one source, so a download that fails costs the metric it belongs
+# to and not the other one, which is the rule the metric stage follows when
+# it calls the metrics one at a time.
+#
+# SPICE is fetched by scripts/install_spice.py instead, and the reason it is
+# not in the calls below is worth stating where the call is made. The package's
+# downloader wants the SPICE distribution and the Stanford CoreNLP jars in one
+# go and only moves the files into place once both have arrived, and the
+# CoreNLP jars come from Stanford's own web server. A cluster whose compute
+# nodes have no route out to the internet cannot reach that server, so the
+# whole install fails and the distribution that did download is thrown away
+# with it. The script fetches the two parts from sources that include Maven
+# Central, and it judges the result with the library's own check.
 #
 # The model downloads are turned off. The FENSE, BERTScore and CLAP models
 # are gigabytes of weights for metrics this project does not report, and the
@@ -672,12 +692,20 @@ if [ -z "${DOWNLOADER}" ]; then
 else
   fetch_a_metric "the PTB tokenizer" --ptb_tokenizer true --meteor false --spice false
   fetch_a_metric "the METEOR jar" --ptb_tokenizer false --meteor true --spice false
-  fetch_a_metric "the SPICE parser" --ptb_tokenizer false --meteor false --spice true
+fi
+
+if python "${REPO_DIR}/scripts/install_spice.py" \
+     --cache-path "${AAC_METRICS_CACHE_PATH}" \
+     --tmp-path "${AAC_METRICS_TMP_PATH}"; then
+  print_success "installed the SPICE parser"
+else
+  print_warning "the SPICE parser could not be installed; SPICE and SPIDEr will be skipped"
+  print_info "the reasons are printed above, and the same command installs it once the network allows"
 fi
 
 print_step "Checking what the metric suite can now compute"
-# The three paths are the ones the library itself uses, so a check here and
-# a lookup at run time cannot disagree about where a jar belongs.
+# The paths are the ones the library itself uses, so a check here and a
+# lookup at run time cannot disagree about where a jar belongs.
 check_a_jar() {
   local what="$1"
   local path="$2"
@@ -691,8 +719,53 @@ check_a_jar "the PTB tokenizer" \
   "${AAC_METRICS_CACHE_PATH}/aac-metrics/stanford_nlp/stanford-corenlp-3.4.1.jar"
 check_a_jar "the METEOR jar" \
   "${AAC_METRICS_CACHE_PATH}/aac-metrics/meteor/meteor-1.5.jar"
-check_a_jar "the SPICE parser" \
-  "${AAC_METRICS_CACHE_PATH}/aac-metrics/spice/spice-1.0.jar"
+
+# SPICE is checked by the library's own check rather than by the presence of
+# one file. The library needs the parser, a lib directory holding every jar on
+# its classpath, and a cache directory for the parser's own scratch files, and
+# the check that decides all three is the one the metric stage calls.
+if python "${REPO_DIR}/scripts/install_spice.py" \
+     --cache-path "${AAC_METRICS_CACHE_PATH}" --check-only; then
+  print_success "the SPICE parser is installed where the metric library looks for it"
+else
+  print_warning "the SPICE parser is not installed, so SPICE and SPIDEr will be skipped"
+fi
+
+# The parser can be installed and still be unable to run, because what it needs
+# from the Java runtime is not written down anywhere: it was written for Java 8,
+# and on a newer runtime it stops with a stack trace that says little. So it is
+# run here, on one caption, and the score it produces is read back.
+#
+# The runtime itself is tried first and is the answer when it works. Only when
+# it fails, and only on a runtime with a module system, is a launcher written
+# that opens the packages the parser needs and tried in its place.
+#
+# The program that worked is what the job is given, so the job runs the parser
+# the way the setup just proved it runs. A runtime that can score nothing is
+# reported here rather than in the score stage, where the answer would arrive
+# only after the captions had been generated.
+METRICS_JAVA="${RESOLVED_JAVA}"
+if [ -n "${RESOLVED_JAVA}" ] && \
+   [ -f "${AAC_METRICS_CACHE_PATH}/aac-metrics/spice/spice-1.0.jar" ]; then
+  CHOOSE_LOG="${SCRATCH_ROOT}/logs/choose_metrics_java.log"
+  mkdir -p "$(dirname "${CHOOSE_LOG}")"
+  chosen="$(python "${REPO_DIR}/scripts/choose_metrics_java.py" \
+      --java "${RESOLVED_JAVA}" \
+      --cache-path "${AAC_METRICS_CACHE_PATH}" \
+      --tmp-path "${AAC_METRICS_TMP_PATH}" \
+      --launcher-dir "${SCRATCH_ROOT}/bin" 2>"${CHOOSE_LOG}")" || true
+  if [ -n "${chosen}" ]; then
+    METRICS_JAVA="${chosen}"
+    print_success "the SPICE parser scored a test caption with ${METRICS_JAVA}"
+    print_info "the run is in ${CHOOSE_LOG}"
+  else
+    print_warning "the SPICE parser could not score a test caption"
+    print_info "the reason is in ${CHOOSE_LOG}"
+    print_info "SPICE and SPIDEr will be recorded as skipped"
+    print_info "the parser was written for Java 8, and Java 8 is the runtime to install"
+    print_info "if this node has one: conda install -c conda-forge openjdk=8"
+  fi
+fi
 
 print_step "Verifying the environment"
 # pip check compares the declared requirements of the installed packages with
@@ -766,12 +839,17 @@ fi
 # would score the captions on a different tokenisation from the one the
 # setup reported.
 #
+# What is carried is the program that was proved able to score a caption, not
+# the runtime that was merely found. They are the same program unless the
+# runtime needed a launcher to run the SPICE parser, in which case the
+# launcher is what the job has to use.
+#
 # An empty value is not written out. aac-metrics reads the variable and
 # treats an empty string as a path, so exporting an empty one would be
 # worse than exporting nothing.
 JAVA_EXPORTS=""
-if [ -n "${RESOLVED_JAVA}" ]; then
-  printf -v java_quoted '%q' "${RESOLVED_JAVA}"
+if [ -n "${METRICS_JAVA}" ]; then
+  printf -v java_quoted '%q' "${METRICS_JAVA}"
   JAVA_EXPORTS="export AAC_METRICS_JAVA_PATH=${java_quoted}
 "
   if [ -n "${RESOLVED_JAVA_HOME}" ]; then

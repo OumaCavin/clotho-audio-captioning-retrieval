@@ -112,6 +112,9 @@ metrics:
   bertscore_model: microsoft/deberta-xlarge-mnli
   bertscore_rescale_with_baseline: true
   bertscore_batch_size: 32
+  # bert-score finds the baseline it rescales against by language, and refuses
+  # to rescale without one.
+  bertscore_lang: en
 
 stats:
   # Clotho supplies five captions per clip, so the 5,225 evaluation queries

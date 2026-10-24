@@ -193,6 +193,11 @@ class MetricsConfig:
     #: captions share vocabulary, so it carries almost no signal unscaled.
     bertscore_rescale_with_baseline: bool = True
     bertscore_batch_size: int = 32
+    #: The language of the captions, which is how bert-score finds the
+    #: baseline file it rescales against. Without it the rescaled variant
+    #: raises rather than scoring, so the metric is silently dropped from
+    #: the report.
+    bertscore_lang: str = "en"
 
 
 @dataclass(frozen=True)
