@@ -1393,6 +1393,32 @@ AUTO_RESUBMIT=1 sbatch run_pipeline_chui.sh
 The job resubmits itself while the run is incomplete, up to `MAX_RESUBMITS`
 times, and every completed stage is skipped on the next attempt.
 
+### The audio-text reference row
+
+```bash
+WITH_CLAP=1 STAGES="retrieve" sbatch run_pipeline_chui.sh
+```
+
+The report reserves a row for the dedicated audio-text model,
+`laion/clap-htsat-unfused`. It embeds the waveform directly and never sees a
+caption, so it is the reference point the caption-based rows are read against:
+it bounds what a caption pipeline could reach if the caption were lossless.
+The row says `not run` unless the model was measured, so a run that wants the
+comparison asks for it explicitly with `WITH_CLAP=1`. It is off by default,
+because it reads the audio gallery rather than the captions and is the one
+part of the retrieval stage that needs the audio-text checkpoint on the
+machine.
+
+Two things are worth knowing about it. It does not depend on the condition,
+so it is measured once per run rather than once per arm: the gallery is
+encoded once and the stage is billed once for the same number. The report
+therefore shows one row for it, not a row under each arm.
+
+If the run asks for the model and the evaluation already on disk does not
+hold it, the retrieval stage runs again rather than rebuilding the summary
+from an evaluation that is missing the row. `FORCE=1` is therefore not needed
+to fill the row.
+
 ### The stage logs
 
 Slurm sends the two streams of a job to two files: stdout to
