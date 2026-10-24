@@ -33,6 +33,8 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+import pytest
+
 from clotho_retrieval.config import TrainConfig
 from clotho_retrieval.finetune.train_lora import TrainingOutcome
 
@@ -183,3 +185,63 @@ def test_an_outcome_without_a_measurement_still_writes(tmp_path: Path) -> None:
 
     assert payload["measured_tokens_per_record"] is None
     assert payload["warnings"] == []
+
+
+# -- the price of the run -----------------------------------------------------
+def test_the_cost_is_priced_on_the_card_the_run_names() -> None:
+    """A dollar figure is only comparable with another one when both were
+    priced on the same card.
+
+    The captioning and retrieval stages were priced on the L40S at $0.98 an
+    hour. The fine-tune left the name out, so it fell back to the default
+    $1.29, and the report's total was a sum of dollars that were never
+    comparable with one another.
+    """
+    outcome = TrainingOutcome(
+        run_name="run",
+        output_dir="runs/gemma4-e2b-lora",
+        adapter_path="runs/gemma4-e2b-lora",
+        train_runtime_s=3600.0,
+        gpu_name="L40S",
+    )
+
+    cost = outcome.cost
+
+    assert cost.gpu_name == "L40S"
+    assert cost.gpu_hourly_usd == pytest.approx(0.98)
+    assert cost.cost_usd == pytest.approx(0.98)
+
+
+def test_the_rate_the_run_gives_is_used_over_the_built_in_one() -> None:
+    """A card the rate table does not carry can still be priced."""
+    outcome = TrainingOutcome(
+        run_name="run",
+        output_dir="runs/gemma4-e2b-lora",
+        adapter_path="runs/gemma4-e2b-lora",
+        train_runtime_s=3600.0,
+        gpu_name="SomeOtherCard",
+        gpu_hourly_usd=0.42,
+    )
+
+    assert outcome.cost.gpu_hourly_usd == pytest.approx(0.42)
+    assert outcome.cost.cost_usd == pytest.approx(0.42)
+
+
+def test_the_cost_block_can_be_left_out(tmp_path: Path) -> None:
+    """A run whose card is not known has no rate to apply to its hours.
+
+    The report would then price the stage at a rate nothing else was priced
+    at, and the total would look like a measurement when it was a guess.
+    """
+    outcome = TrainingOutcome(
+        run_name="run",
+        output_dir="runs/gemma4-e2b-lora",
+        adapter_path="runs/gemma4-e2b-lora",
+        train_runtime_s=3600.0,
+    )
+
+    path = outcome.save(tmp_path / "training_outcome.json", include_cost=False)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+
+    assert "cost" not in payload
+    assert payload["train_runtime_s"] == 3600.0

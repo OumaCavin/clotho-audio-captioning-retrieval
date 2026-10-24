@@ -53,11 +53,16 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
-from ..analysis.compute_cost import StageCost, Stopwatch, environment_fingerprint
+from ..analysis.compute_cost import (
+    StageCost,
+    Stopwatch,
+    detect_gpu_name,
+    environment_fingerprint,
+)
 from ..config import CaptionConfig, DataConfig, ModelConfig, TrainConfig, json_safe
 from ..hub import load_with_hub_guidance, offline_is_enabled
 from .data import collate_split, estimate_audio_tokens, mean_clip_duration
-from .history import LivePlotCallback, write_training_history
+from .history import LivePlotCallback, parse_trainer_log, write_training_history
 
 logger = logging.getLogger(__name__)
 
@@ -126,6 +131,8 @@ class TrainingOutcome:
     n_train_records: int = 0
     n_eval_records: int = 0
     effective_batch_size: int = 0
+    gpu_name: str = "unknown"
+    gpu_hourly_usd: float | None = None
     hyperparams: dict[str, Any] = field(default_factory=dict)
     environment: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
@@ -140,16 +147,26 @@ class TrainingOutcome:
         come from the same place whether it is written to the outcome file
         or printed to the console. Building it once here keeps the two
         numbers identical.
+
+        The accelerator is named rather than assumed. A dollar figure is
+        only comparable with another one when both were priced on the same
+        card, and the run knows which card it was given: the training
+        process can ask. Leaving the name out would price these hours at
+        the default rate, which is a different rate from the one the
+        captioning and retrieval stages were priced at, and the report
+        would then be adding dollars that were never comparable.
         """
         return StageCost(
             stage="finetune",
             wall_clock_s=self.train_runtime_s,
             n_items=self.n_train_records,
             peak_gpu_gb=self.peak_gpu_gb,
+            gpu_name=self.gpu_name,
+            gpu_hourly_usd=self.gpu_hourly_usd,
             notes=f"LoRA fine-tuning, {self.run_name}",
         )
 
-    def save(self, path: Path | str) -> Path:
+    def save(self, path: Path | str, *, include_cost: bool = True) -> Path:
         """Write the outcome as JSON.
 
         The payload is made JSON-safe first. ``hyperparams`` is a copy of the
@@ -166,6 +183,11 @@ class TrainingOutcome:
 
         Args:
             path: Where to write the JSON document.
+            include_cost: Whether to write the cost block. A run whose
+                accelerator is not known has no rate to apply to its hours,
+                and a cost with a guessed rate is worse than no cost: the
+                report would price the stage at a rate nothing else was
+                priced at.
 
         Returns:
             The path that was written.
@@ -173,9 +195,97 @@ class TrainingOutcome:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = json_safe(asdict(self))
-        payload["cost"] = self.cost.to_dict()
+        if include_cost:
+            payload["cost"] = self.cost.to_dict()
         path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         return path
+
+
+def recover_training_outcome(
+    log_path: Path | str,
+    output_dir: Path | str,
+    *,
+    run_name: str,
+    gpu_name: str | None = None,
+    gpu_hourly_usd: float | None = None,
+) -> Path | None:
+    """Rebuild the record of a run from the log the run printed.
+
+    A fine-tuning run that was started before the stage wrote its outcome
+    leaves no record of what it cost, and the report then says that the
+    stage was not measured. The stage printed its own summary when it
+    finished, and that summary is enough to rebuild the record: the wall
+    clock, the peak memory and the loss are all in it.
+
+    The accelerator is not in the stage's log. The batch script is what
+    names the card, so the operator has to say which one the run was on,
+    because the dollar figure depends on it and a guessed rate would be a
+    figure the report could not stand behind. Without a name the record is
+    still written, with the hours in it and no cost, and the report says
+    the stage was not priced rather than pricing it at a rate nothing else
+    was priced at.
+
+    A run that already has an outcome keeps it. The file the run wrote is
+    better evidence than a log parsed after the fact.
+
+    Args:
+        log_path: The printed log of the run.
+        output_dir: The run directory to write the record into.
+        run_name: The name the run is filed under.
+        gpu_name: The accelerator the run was on, when it is known.
+        gpu_hourly_usd: The hourly rate, when it is not the built-in one.
+
+    Returns:
+        The path that was written, or ``None`` when the log does not say
+        how long the run took.
+    """
+    output_dir = Path(output_dir)
+    text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    final = parse_trainer_log(text).final
+
+    path = output_dir / "training_outcome.json"
+    if path.exists():
+        logger.info("%s is already there, so the run's own record stands.", path)
+        return path
+
+    wall_clock_s = final.get("stage_wall_clock_s") or final.get("train_runtime_s")
+    if wall_clock_s is None:
+        logger.warning("The log does not say how long the run took.")
+        return None
+
+    gpu = gpu_name or final.get("gpu_name")
+    notes = [f"Recovered from the printed log {log_path}, not written by the run."]
+    if final.get("stage_wall_clock_s") is None:
+        notes.append(
+            "The wall clock is the trainer's training loop, so it leaves out the "
+            "evaluation passes the accelerator was busy with."
+        )
+    if gpu is None:
+        notes.append(
+            "The accelerator was not named, so the hours are recorded without a cost."
+        )
+
+    outcome = TrainingOutcome(
+        run_name=run_name,
+        output_dir=str(output_dir),
+        adapter_path=str(output_dir),
+        train_loss=final.get("train_loss"),
+        eval_loss=final.get("eval_loss"),
+        train_runtime_s=float(wall_clock_s),
+        samples_per_second=float(final.get("samples_per_second") or 0.0),
+        peak_gpu_gb=float(final.get("peak_gpu_gb") or 0.0),
+        n_train_records=int(final.get("n_train_records") or 0),
+        n_eval_records=int(final.get("n_eval_records") or 0),
+        effective_batch_size=int(final.get("effective_batch_size") or 0),
+        gpu_name=str(gpu) if gpu else "unknown",
+        gpu_hourly_usd=gpu_hourly_usd,
+        warnings=notes,
+    )
+    written = outcome.save(path, include_cost=bool(gpu))
+    logger.info(
+        "Wrote %s (%.2f h on %s).", written, outcome.train_runtime_s / 3600.0, outcome.gpu_name
+    )
+    return written
 
 
 def _build_lora_config(train_config: TrainConfig) -> Any:
@@ -730,6 +840,7 @@ def run_lora_finetune(
         n_train_records=len(dataset),
         n_eval_records=len(eval_dataset) if eval_dataset else 0,
         effective_batch_size=train_config.per_device_train_batch_size * train_config.gradient_accumulation_steps,
+        gpu_name=detect_gpu_name(),
         hyperparams=asdict(train_config) | {"prompt_id": caption_config.prompt_id, "model_id": model_config.model_id},
         environment=environment_fingerprint(),
         warnings=warnings,

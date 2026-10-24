@@ -318,6 +318,17 @@ _SUMMARY_KEYS = (
     "train_steps_per_second",
 )
 
+#: The stage prints its own summary when it finishes, and that summary is the
+#: only record of the stage's wall clock and peak memory. The trainer's
+#: ``train_runtime`` is the training loop alone, so it leaves out the
+#: evaluation passes the accelerator was busy with.
+_WALL_CLOCK_RE = re.compile(r"^Wall clock:\s*([0-9]*\.?[0-9]+)\s*h\s*$", re.MULTILINE)
+_PEAK_VRAM_RE = re.compile(r"^Peak VRAM:\s*([0-9]*\.?[0-9]+)\s*GB\s*$", re.MULTILINE)
+
+#: The batch script names the accelerator it is on. The line holds the name
+#: and the memory, so only the name is taken.
+_GPU_RE = re.compile(r"^GPU:\s*(.+?)\s*$", re.MULTILINE)
+
 #: The numbers the run's own outcome file holds, and that the history
 #: records as well.
 _OUTCOME_KEYS = (
@@ -393,6 +404,31 @@ def _to_float(value: Any) -> float | None:
     return number
 
 
+def _first_group(pattern: re.Pattern[str], text: str) -> str | None:
+    """The first capture group of the first match, or ``None``."""
+    match = pattern.search(text)
+    return match.group(1) if match else None
+
+
+def gpu_name_in_log(text: str) -> str | None:
+    """The accelerator the log says the run was on.
+
+    The batch script names the card it was given: ``GPU: NVIDIA L40S,
+    46068 MiB``. Only the name is the accelerator, and it is returned the way
+    the cost table writes it, without the vendor's prefix, so that the hourly
+    rate can be looked up by name.
+
+    The stage's own log does not carry this line, because it is the batch
+    script that prints it. A run recovered from a stage log therefore has to
+    be told which card it was on, rather than being given one by guesswork.
+    """
+    raw = _first_group(_GPU_RE, text)
+    if raw is None:
+        return None
+    name = raw.split(",")[0].strip().replace("NVIDIA", "").strip()
+    return name or None
+
+
 def _most_common(values: Sequence[int]) -> int | None:
     """The value that appears most often, and the larger one on a tie."""
     counts: dict[int, int] = {}
@@ -419,7 +455,8 @@ def _step_source(sources: set[str]) -> str:
 def parse_trainer_log(text: str) -> ParsedTrainerLog:
     """Recover the trainer's records from a printed training log.
 
-    Two things have to be recovered rather than read.
+    Two things have to be recovered rather than read, and one more has to be
+    read from the summary the stage printed when it finished.
 
     The values
         The trainer prints its numbers as strings, because it writes the
@@ -445,6 +482,13 @@ def parse_trainer_log(text: str) -> ParsedTrainerLog:
         count of log events rather than a count of steps. The history says
         which of the three it used, so a reader is never left guessing
         what the axis means.
+
+    The stage's own summary
+        The stage prints its wall clock and its peak memory when it
+        finishes, and those are the numbers the report prices the stage
+        with. Its wall clock covers the whole stage, evaluation passes
+        included; the trainer's ``train_runtime`` covers the training loop
+        alone. Both are kept, and they are not confused.
     """
     events = _literal_dicts(text)
     counters = _progress_counters(text)
@@ -560,6 +604,20 @@ def parse_trainer_log(text: str) -> ParsedTrainerLog:
     if total_steps is not None:
         final["total_steps"] = total_steps
     final["step_source"] = step_source
+
+    # The stage's own summary. Its wall clock is the accelerator-resident time
+    # of the whole stage, evaluation passes included, which is the number the
+    # report prices the stage with. The trainer's ``train_runtime`` is the
+    # training loop alone, so it is kept as well and the two are not confused.
+    stage_hours = _to_float(_first_group(_WALL_CLOCK_RE, text))
+    if stage_hours is not None:
+        final["stage_wall_clock_s"] = stage_hours * 3600.0
+    peak_gb = _to_float(_first_group(_PEAK_VRAM_RE, text))
+    if peak_gb is not None:
+        final["peak_gpu_gb"] = peak_gb
+    gpu = gpu_name_in_log(text)
+    if gpu:
+        final["gpu_name"] = gpu
 
     logger.info(
         "Recovered %d records from the printed log (%d training, %d evaluation).",

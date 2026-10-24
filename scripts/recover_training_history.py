@@ -19,6 +19,20 @@ Three files are written into the run directory:
 The last of the three is the point. A figure that cannot be checked
 against its own numbers is a claim rather than a result.
 
+A fourth file is written when the run did not write it itself:
+
+    training_outcome.json    The record of what the run cost. A run that
+                             was started before the stage wrote its
+                             outcome leaves the report with no cost for
+                             the stage that took the most time, and the
+                             stage's own printed summary is enough to
+                             rebuild it.
+
+The cost needs the accelerator the run was on, because the hourly rate
+depends on it. The stage's log does not name it, so it is given on the
+command line; without it the hours are recorded and the cost is left out,
+rather than priced at a rate no other stage was priced at.
+
 The step is recovered, not read. The trainer does not log the step, so the
 progress bar is read instead: the counter printed immediately before a
 record is the step the run had reached when that record was logged. The
@@ -29,6 +43,8 @@ Examples:
     python scripts/recover_training_history.py --log logs/stage_finetune.log
     python scripts/recover_training_history.py --log logs/stage_finetune.log \
         --out runs/gemma4-e2b-lora --run-name gemma4-e2b-clotho-lora
+    python scripts/recover_training_history.py --log logs/stage_finetune.log \
+        --gpu-name L40S
 """
 from __future__ import annotations
 
@@ -43,6 +59,7 @@ from clotho_retrieval.finetune.history import (  # noqa: E402
     parse_trainer_log,
     recover_training_history,
 )
+from clotho_retrieval.finetune.train_lora import recover_training_outcome  # noqa: E402
 
 logger = logging.getLogger("recover_training_history")
 
@@ -65,6 +82,21 @@ def main() -> int:
         "--run-name",
         default="gemma4-e2b-clotho-lora",
         help="The name the recovered history is filed under.",
+    )
+    parser.add_argument(
+        "--gpu-name",
+        default=None,
+        help=(
+            "The accelerator the run was on, such as L40S. The hourly rate "
+            "comes from it, so the cost of the run is only written when it is "
+            "named."
+        ),
+    )
+    parser.add_argument(
+        "--gpu-hourly-usd",
+        type=float,
+        default=None,
+        help="The hourly rate of that accelerator, when it is not the built-in one.",
     )
     args = parser.parse_args()
 
@@ -90,6 +122,14 @@ def main() -> int:
     )
     logger.info("Wrote %s (%d records).", path, len(parsed.records))
 
+    outcome_path = recover_training_outcome(
+        args.log,
+        args.out,
+        run_name=args.run_name,
+        gpu_name=args.gpu_name,
+        gpu_hourly_usd=args.gpu_hourly_usd,
+    )
+
     final = json.loads(path.read_text(encoding="utf-8")).get("final", {})
     training = [r for r in parsed.records if "loss" in r]
     evaluation = [r for r in parsed.records if "eval_loss" in r]
@@ -105,6 +145,22 @@ def main() -> int:
         if final.get(key) is not None:
             print(f"  {key}: {final[key]}")
     print(f"  history: {path}")
+    if outcome_path is None:
+        print("  cost: not recovered, the log does not say how long the run took")
+    else:
+        outcome = json.loads(outcome_path.read_text(encoding="utf-8"))
+        cost = outcome.get("cost")
+        if cost is None:
+            print(
+                "  cost: not written, the accelerator was not named; "
+                "give --gpu-name to price the run"
+            )
+        else:
+            print(
+                f"  cost: {cost['wall_clock_s'] / 3600.0:.2f} h on {cost['gpu_name']} "
+                f"for ${cost['cost_usd']:.4f}"
+            )
+        print(f"  outcome: {outcome_path}")
     return 0
 
 

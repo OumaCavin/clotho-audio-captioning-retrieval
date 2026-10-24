@@ -21,6 +21,7 @@ from clotho_retrieval.analysis.figures import _running_mean
 from clotho_retrieval.finetune.history import (
     HISTORY_FIGURE_FILENAME,
     HISTORY_FILENAME,
+    gpu_name_in_log,
     parse_trainer_log,
     recover_training_history,
 )
@@ -229,6 +230,62 @@ def test_the_history_says_where_the_step_axis_came_from() -> None:
     parsed = parse_trainer_log(_log())
     assert parsed.final["step_source"] == "progress bar"
     assert parsed.final["total_steps"] == TOTAL_STEPS
+
+
+# -- the stage's own summary -------------------------------------------------
+#: What the stage prints when it finishes, and what the batch script prints
+#: above it: the card the job was given.
+STAGE_SUMMARY = (
+    "Wall clock: 2.91 h\n"
+    "Peak VRAM: 41.2 GB\n"
+    "GPU: NVIDIA L40S, 46068 MiB\n"
+)
+
+
+def test_the_wall_clock_the_stage_printed_is_read_from_the_log() -> None:
+    """The stage's own wall clock covers the evaluation passes as well.
+
+    The trainer's ``train_runtime`` is the training loop alone, so it leaves
+    out the passes the accelerator was busy with at the end of each epoch.
+    The two are different numbers and the record has to say which one it
+    took, rather than letting the two be confused.
+    """
+    parsed = parse_trainer_log(_log() + STAGE_SUMMARY)
+    assert parsed.final["stage_wall_clock_s"] == pytest.approx(2.91 * 3600.0)
+    assert parsed.final["train_runtime_s"] == pytest.approx(10390.0)
+    assert parsed.final["stage_wall_clock_s"] != parsed.final["train_runtime_s"]
+
+
+def test_the_peak_memory_the_stage_printed_is_read_from_the_log() -> None:
+    parsed = parse_trainer_log(_log() + STAGE_SUMMARY)
+    assert parsed.final["peak_gpu_gb"] == pytest.approx(41.2)
+
+
+def test_the_accelerator_the_batch_script_named_is_read_from_the_log() -> None:
+    """Only the name is the accelerator; the memory beside it is not."""
+    parsed = parse_trainer_log(_log() + STAGE_SUMMARY)
+    assert parsed.final["gpu_name"] == "L40S"
+
+
+def test_a_log_without_the_summary_leaves_the_wall_clock_unsaid() -> None:
+    """A number that was not measured is not invented."""
+    parsed = parse_trainer_log(_log())
+    assert "stage_wall_clock_s" not in parsed.final
+    assert "gpu_name" not in parsed.final
+
+
+def test_the_accelerator_is_read_without_the_vendor_prefix() -> None:
+    """The rate table is keyed on the card, not on the card and its vendor."""
+    assert gpu_name_in_log("GPU: NVIDIA L40S, 46068 MiB") == "L40S"
+    assert gpu_name_in_log("GPU: NVIDIA A100-SXM4-80GB\n") == "A100-SXM4-80GB"
+    assert gpu_name_in_log("nothing here") is None
+
+
+def test_the_summary_lines_are_not_records_of_the_curve() -> None:
+    """The summary is the run's totals, not points on the curve."""
+    parsed = parse_trainer_log(_log() + STAGE_SUMMARY)
+    assert len([r for r in parsed.records if "loss" in r]) == 6
+    assert all("Wall clock" not in str(record) for record in parsed.records)
 
 
 # -- the recovery ------------------------------------------------------------
