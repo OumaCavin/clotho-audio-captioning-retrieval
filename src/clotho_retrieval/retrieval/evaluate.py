@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-from ..analysis.compute_cost import StageCost
+from ..analysis.compute_cost import StageCost, peak_gpu_memory_gb, reset_gpu_peak
 from ..constants import CLAP_SYSTEM_NAME, RETRIEVAL_AUDIO_TEXT_MODEL
 from ..data.clotho import ClothoSplit, iter_query_caption_pairs
 from ..metrics.retrieval_metrics import (
@@ -114,6 +114,10 @@ def evaluate_caption_retrieval(
         raise ValueError("scoring='hybrid' requires a bm25_index.")
 
     stopwatch = Stopwatch(stage=f"retrieval_{system}").start()
+    reset_gpu_peak()
+    # Lexical scoring never touches the accelerator, so reporting the resident
+    # model memory for it would overstate what that stage actually used.
+    uses_gpu = scoring != "bm25"
 
     if scoring == "bm25":
         index = bm25_index or CaptionIndex.from_captions(
@@ -155,6 +159,7 @@ def evaluate_caption_retrieval(
         stage=f"retrieval_{system}",
         wall_clock_s=elapsed,
         n_items=len(query_clips),
+        peak_gpu_gb=peak_gpu_memory_gb() if uses_gpu else 0.0,
         notes=f"{scoring} scoring over a {len(split)}-clip gallery",
     )
     logger.info(
@@ -247,6 +252,7 @@ def evaluate_clap(
     audio_dir = Path(audio_dir)
 
     stopwatch = Stopwatch(stage="retrieval_clap").start()
+    reset_gpu_peak()
     encoder = encoder or AudioTextEncoder(model_name)
     encoder.load()
 
@@ -269,6 +275,7 @@ def evaluate_clap(
         stage="retrieval_clap",
         wall_clock_s=elapsed,
         n_items=len(query_clips),
+        peak_gpu_gb=peak_gpu_memory_gb(),
         notes="dedicated audio-text retrieval, no captioning step",
     )
     return RetrievalEvaluation(

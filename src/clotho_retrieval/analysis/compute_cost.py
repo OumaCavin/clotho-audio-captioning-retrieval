@@ -204,6 +204,39 @@ def detect_gpu_name() -> str:
     return "CPU"
 
 
+def reset_gpu_peak() -> None:
+    """Reset the accelerator's peak-memory counter.
+
+    Stages share one process, so without a reset each stage would report the
+    high-water mark of everything that ran before it rather than its own.
+    """
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+    except Exception:  # pragma: no cover - torch may be absent
+        pass
+
+
+def peak_gpu_memory_gb() -> float:
+    """Peak accelerator memory in GiB since the last reset, or 0.0 without one.
+
+    Reading this after a reset still counts memory that was already resident,
+    because the counter resets to the current allocation rather than to zero.
+    That is the right answer for a stage that runs against an already-loaded
+    model: the model is genuinely occupying that memory while the stage runs.
+    """
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return torch.cuda.max_memory_allocated() / (1024**3)
+    except Exception:  # pragma: no cover - torch may be absent
+        pass
+    return 0.0
+
+
 def environment_fingerprint() -> dict[str, Any]:
     """Record the software environment alongside every result file.
 
