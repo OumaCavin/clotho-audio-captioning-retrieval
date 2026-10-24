@@ -48,6 +48,7 @@ from typing import Any
 
 from ..constants import BERTSCORE_MODEL
 from ..hub import ModelUnavailable, load_with_hub_guidance
+from . import java_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -153,39 +154,33 @@ def _import_aac_metrics() -> tuple[Any | None, str]:
 
 
 def check_spice_prerequisites() -> tuple[bool, str]:
-    """Report whether SPICE can run, and what to install if it cannot.
+    """Report whether the Java metrics can run, and what to install if not.
 
-    SPICE needs a Java 8 to 13 runtime and the Stanford CoreNLP jar. The most
-    common failure in a fresh environment is not a missing package but a
-    present JDK with the wrong major version, so the major version is checked
-    rather than just the presence of ``java``.
+    SPICE and METEOR need a JVM that the metric library accepts, which is a
+    Java 8 to 13 runtime, and the Stanford CoreNLP jar. The most common
+    failure in a fresh environment is not a missing package but a present JDK
+    with the wrong major version.
+
+    The question is asked through
+    :mod:`clotho_retrieval.metrics.java_runtime`, which asks the metric
+    library's own check. The library keeps the acceptable range in one place
+    and knows both version schemes, so parsing a version string here would be a
+    second definition of the same rule, and the two would eventually disagree.
     """
-    import shutil
-    import subprocess
-
-    if shutil.which("java") is None:
-        return False, (
-            "SPICE needs a JVM. Install OpenJDK 11 and set AAC_METRICS_JAVA_PATH "
-            "to the java executable."
-        )
     try:
-        output = subprocess.run(
-            ["java", "-version"], capture_output=True, text=True, timeout=20, check=False
+        found = java_runtime.resolve(None)
+    except java_runtime.Undecidable as exc:
+        return False, (
+            f"The metric suite could not be imported, so no Java runtime could be "
+            f"judged: {exc}"
         )
-        text = (output.stderr or "") + (output.stdout or "")
-    except Exception as exc:  # pragma: no cover
-        return False, f"Could not run java -version: {exc}"
-
-    for token in text.split():
-        if token.startswith('"') and token[1:].split(".")[0].isdigit():
-            major = int(token[1:].split(".")[0])
-            if major > 13:
-                return False, (
-                    f"Found Java {major}, but the Stanford Scene Graph Parser used by "
-                    "SPICE supports Java 8 to 13. Install OpenJDK 11."
-                )
-            return True, f"Java {major} detected."
-    return True, "A JVM is present but the version could not be parsed."
+    if found is None:
+        return False, (
+            "SPICE needs a JVM the metric suite accepts, which is Java 8 to 13. "
+            "Install OpenJDK 11 and set AAC_METRICS_JAVA_PATH to the java executable."
+        )
+    path, _home = found
+    return True, f"The metric suite accepts the Java runtime at {path}."
 
 
 def _prepare_corpus(
