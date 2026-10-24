@@ -622,6 +622,7 @@ def _rendered_env_file(
     env_path: Path,
     repo_dir: Path,
     proxy_exports: str = "",
+    java_exports: str = "",
 ) -> str:
     """The environment file with its paths filled in.
 
@@ -638,6 +639,11 @@ def _rendered_env_file(
     # login node had set. There are none by default, and the here-document
     # expands them away when there are none.
     body = body.replace("${PROXY_EXPORTS}", proxy_exports)
+    # The Java lines are written the same way, from the runtime the setup
+    # script found. There are none when no runtime was found, and an empty
+    # export would be worse than none, because the library reads the
+    # variable as a path.
+    body = body.replace("${JAVA_EXPORTS}", java_exports)
     # The here-document is not quoted, so a backslash before a dollar sign
     # is dropped and the variable it names is left for the shell that
     # sources the file. That is what makes PATH expand at source time
@@ -1949,8 +1955,8 @@ def test_the_guide_documents_the_model_weights() -> None:
     assert "google/gemma-4-E2B-it" in guide
     assert "laion/clap-htsat-unfused" in guide
     # The setup script grew a step, and the table of steps has to agree.
-    assert "| 9 | Fetches the model weights" in guide
-    assert "| 10 | Runs the test suite" in guide
+    assert "| 10 | Fetches the model weights" in guide
+    assert "| 11 | Runs the test suite" in guide
 
 
 def test_the_guide_documents_the_manual_weight_path() -> None:
@@ -2400,3 +2406,369 @@ def test_the_score_stage_fails_when_the_captioning_metrics_fail(tmp_path: Path) 
     # not in the stage giving up after the first one.
     assert "score --condition zero_shot" in calls.read_text(encoding="utf-8")
     assert "score --condition fine_tuned" in calls.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# The Java runtime and the metric jars
+# ---------------------------------------------------------------------------
+
+
+def _the_java_block() -> str:
+    """The part of the setup script that deals with Java and the jars."""
+    text = SETUP.read_text(encoding="utf-8")
+    start = text.index('print_step "Resolving a Java runtime')
+    end = text.index('print_step "Verifying the environment"')
+    return text[start:end]
+
+
+def _the_java_branch() -> str:
+    """The part of the setup script that resolves a runtime, or installs one.
+
+    It is the block that decides between a runtime that was found, a runtime
+    that could not be judged, and a runtime that has to be installed, and it
+    is copied out here so that the decision can be exercised rather than
+    only read.
+    """
+    text = SETUP.read_text(encoding="utf-8")
+    start = text.index("JAVA_STATUS=0")
+    end = text.index("\nfi\n", start) + len("\nfi\n")
+    return text[start:end]
+
+
+def test_the_setup_script_asks_the_library_which_runtime_is_usable() -> None:
+    """The range of Java versions is the metric library's business.
+
+    The library refuses a JVM whose major version is outside 8 to 13, and it
+    knows the two version schemes, the ``1.8`` one of Java 8 and the ``11``
+    one of every release after it. A second version parser in the setup
+    script would be a second definition of the same thing, and the two would
+    eventually disagree. The script asks the library instead.
+    """
+    setup = SETUP.read_text(encoding="utf-8")
+    assert "scripts/resolve_java.py" in setup, (
+        "the setup script does not ask which Java runtime is usable"
+    )
+    assert "java -version" not in setup, (
+        "the setup script parses a Java version of its own"
+    )
+
+
+def test_the_setup_script_fetches_each_of_the_three_jars_on_its_own() -> None:
+    """One download that fails costs one metric and not the other two.
+
+    The metric stage already asks for the metrics one at a time, so that a
+    missing SPICE jar does not take the CIDEr-D score with it. The setup
+    script fetches the jars the same way, for the same reason.
+    """
+    block = _the_java_block()
+    calls = re.findall(r'fetch_a_metric\s+"([^"]+)"([^\n]*)', block)
+    assert len(calls) == 3, f"the setup script fetches {len(calls)} jars, not three"
+    flags = [" ".join(extra.split()) for _, extra in calls]
+    assert "--ptb_tokenizer true --meteor false --spice false" in flags[0]
+    assert "--ptb_tokenizer false --meteor true --spice false" in flags[1]
+    assert "--ptb_tokenizer false --meteor false --spice true" in flags[2]
+
+
+def test_the_setup_script_does_not_fetch_the_models_this_project_does_not_report() -> None:
+    """The FENSE, BERTScore and CLAP models are not part of the report.
+
+    They are gigabytes of weights for metrics this project does not report,
+    and the compute nodes of this cluster have no route out to the internet
+    to fetch them later. The downloader fetches them unless it is told not
+    to, so the telling has to be in the script.
+    """
+    assert "--fense false --bert_score false --clap false" in _the_java_block(), (
+        "the setup script does not turn the unused model downloads off"
+    )
+
+
+def test_the_setup_script_checks_the_jars_where_the_library_puts_them() -> None:
+    """A check against a path of our own would not be worth making.
+
+    The library reads the jars out of its own cache layout, so the setup
+    script checks the three paths in that layout. A check against a path
+    the library does not use would report a jar as missing while the metric
+    runs on it perfectly well.
+    """
+    block = _the_java_block()
+    assert (
+        '"${AAC_METRICS_CACHE_PATH}/aac-metrics/stanford_nlp/stanford-corenlp-3.4.1.jar"'
+        in block
+    )
+    assert '"${AAC_METRICS_CACHE_PATH}/aac-metrics/meteor/meteor-1.5.jar"' in block
+    assert '"${AAC_METRICS_CACHE_PATH}/aac-metrics/spice/spice-1.0.jar"' in block
+
+
+def test_the_environment_file_carries_the_java_runtime_into_the_job() -> None:
+    """The metric stage runs on a compute node.
+
+    The runtime the setup script checked is the one the job has to use. A
+    job that found a different java, or none, would score the captions on a
+    different tokenisation from the one the setup reported.
+    """
+    assert "${JAVA_EXPORTS}" in _env_file_body(), (
+        "the environment file does not carry the runtime into the job"
+    )
+    setup = SETUP.read_text(encoding="utf-8")
+    assert "export AAC_METRICS_JAVA_PATH=" in setup
+    assert "export JAVA_HOME=" in setup
+
+
+def test_the_rendered_environment_file_names_the_runtime(tmp_path: Path) -> None:
+    """The variable reaches the job with the path in it.
+
+    The here-document expands the variable when the file is written, so the
+    rendered file has to carry the path and not the name of the variable.
+    """
+    exports = "export AAC_METRICS_JAVA_PATH=/env/bin/java\nexport JAVA_HOME=/env\n"
+    rendered = _rendered_env_file(
+        tmp_path / "scratch",
+        tmp_path / "scratch" / "envs" / "clotho_retrieval",
+        ROOT,
+        java_exports=exports,
+    )
+    assert "export AAC_METRICS_JAVA_PATH=/env/bin/java" in rendered
+    assert "export JAVA_HOME=/env" in rendered
+    assert "${JAVA_EXPORTS}" not in rendered
+
+
+def _run_the_java_reader(tmp_path: Path, status: int, output: str) -> subprocess.CompletedProcess:
+    """Run the setup script's own Java reader against a fake interpreter.
+
+    The reader has to survive a resolver that finds nothing and one that
+    could not be asked at all, without the ``set -e`` of the setup script
+    taking the setup down with it.
+    """
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    python = fakebin / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        "cat <<'ANSWER'\n" + output + "ANSWER\n"
+        f"exit {status}\n",
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    harness = tmp_path / "java_reader.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -euo pipefail",
+                f'export PATH="{fakebin}:$PATH"',
+                'REPO_DIR="/repo"',
+                'CONDA_ENV_PATH="/env"',
+                'RESOLVED_JAVA=""',
+                'RESOLVED_JAVA_HOME=""',
+                _shell_function(SETUP, "read_the_java_runtime"),
+                "status=0",
+                "read_the_java_runtime || status=$?",
+                'echo "java_status=${status}"',
+                'echo "java_path=${RESOLVED_JAVA}"',
+                'echo "java_home=${RESOLVED_JAVA_HOME}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        ["bash", str(harness)], capture_output=True, text=True, cwd=tmp_path
+    )
+
+
+def test_the_reader_reports_the_runtime_it_found(tmp_path: Path) -> None:
+    """A runtime the resolver found is carried into the job."""
+    result = _run_the_java_reader(tmp_path, 0, "/jdk/bin/java\n/jdk\n")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "java_status=0" in result.stdout
+    assert "java_path=/jdk/bin/java" in result.stdout
+    assert "java_home=/jdk" in result.stdout
+
+
+def test_the_reader_says_so_when_there_is_no_runtime(tmp_path: Path) -> None:
+    """No runtime is a different outcome from one that could not be judged.
+
+    The setup script installs a Java when none was found and gives up when
+    the library could not be asked, so the two have to be told apart.
+    """
+    result = _run_the_java_reader(tmp_path, 1, "")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "java_status=1" in result.stdout
+    assert "java_path=\n" in result.stdout
+
+
+def test_the_reader_tells_a_missing_library_from_a_missing_runtime(tmp_path: Path) -> None:
+    """The two are told apart, because the script acts on them differently.
+
+    Reporting a library that cannot be imported as "no runtime was found"
+    would send the setup off to install a Java, which would not help,
+    because the library it needs to judge the runtime is the thing that is
+    missing.
+    """
+    result = _run_the_java_reader(tmp_path, 2, "")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "java_status=2" in result.stdout
+
+
+def _run_the_java_branch(
+    tmp_path: Path,
+    resolver: str,
+    conda_status: int = 0,
+) -> tuple[subprocess.CompletedProcess, str]:
+    """Run the setup script's own branch with a fake resolver and conda.
+
+    The branch is the part that decides whether a runtime is used, whether
+    one is installed, and what is said when neither is possible. Those
+    three outcomes are the whole of the decision, and the branch is copied
+    out of the script so that what is exercised is the text that is in the
+    repository. The calls conda received are returned with it, because
+    whether conda was called at all is one of the outcomes.
+    """
+    fakebin = tmp_path / "fakebin"
+    fakebin.mkdir()
+    python = fakebin / "python"
+    python.write_text(resolver, encoding="utf-8")
+    python.chmod(0o755)
+    calls = tmp_path / "conda_calls.log"
+    conda = fakebin / "conda"
+    conda.write_text(
+        "#!/bin/sh\n"
+        f'echo "$*" >> "{calls}"\n'
+        f"exit {conda_status}\n",
+        encoding="utf-8",
+    )
+    conda.chmod(0o755)
+    harness = tmp_path / "java_branch.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -euo pipefail",
+                f'export PATH="{fakebin}:$PATH"',
+                'REPO_DIR="/repo"',
+                'CONDA_ENV_PATH="/env"',
+                'RESOLVED_JAVA=""',
+                'RESOLVED_JAVA_HOME=""',
+                'print_step() { echo "STEP: $*"; }',
+                'print_success() { echo "OK: $*"; }',
+                'print_warning() { echo "WARN: $*"; }',
+                'print_info() { echo "INFO: $*"; }',
+                _shell_function(SETUP, "read_the_java_runtime"),
+                _the_java_branch(),
+                'echo "java_path=${RESOLVED_JAVA}"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", str(harness)], capture_output=True, text=True, cwd=tmp_path
+    )
+    recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    return result, recorded
+
+
+def test_a_runtime_that_was_found_is_not_installed_over(tmp_path: Path) -> None:
+    """The node may already have a Java the library is happy with.
+
+    Installing another one would be slow, and it would risk replacing a
+    working runtime with one the library refuses.
+    """
+    resolver = (
+        "#!/bin/sh\n"
+        "cat <<'ANSWER'\n"
+        "/jdk/bin/java\n"
+        "/jdk\n"
+        "ANSWER\n"
+        "exit 0\n"
+    )
+    result, conda_calls = _run_the_java_branch(tmp_path, resolver)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "conda" not in conda_calls, conda_calls
+    assert "java_path=/jdk/bin/java" in result.stdout
+
+
+def test_a_runtime_is_installed_when_the_node_has_none(tmp_path: Path) -> None:
+    """The cluster node has no Java, and the metric needs one.
+
+    The range that is asked for is the metric library's own, 8 to 13,
+    because the Stanford Scene Graph Parser that SPICE uses fails on a
+    newer runtime.
+    """
+    counter = tmp_path / "count"
+    resolver = (
+        "#!/bin/sh\n"
+        f'count=$(cat "{counter}" 2>/dev/null || echo 0)\n'
+        "count=$((count + 1))\n"
+        f'echo "$count" > "{counter}"\n'
+        'if [ "${count}" -eq 1 ]; then\n'
+        "  exit 1\n"
+        "fi\n"
+        "cat <<'ANSWER'\n"
+        "/env/bin/java\n"
+        "/env\n"
+        "ANSWER\n"
+        "exit 0\n"
+    )
+    result, conda_calls = _run_the_java_branch(tmp_path, resolver)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "openjdk>=8,<14" in conda_calls, conda_calls
+    # The runtime that was installed was looked for again, so the job uses
+    # the one that is really there.
+    assert "java_path=/env/bin/java" in result.stdout
+
+
+def test_a_node_with_no_java_and_no_way_to_install_one_says_so(tmp_path: Path) -> None:
+    """The setup carries on, and the reader of the log knows why.
+
+    Without a runtime the captioning stage still runs, but it scores on
+    whitespace tokenisation and records METEOR and SPICE as skipped. That
+    is a degraded run and not a failed one, so the warning has to be there
+    and the setup has to carry on.
+    """
+    resolver = "#!/bin/sh\nexit 1\n"
+    result, _ = _run_the_java_branch(tmp_path, resolver, conda_status=1)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "conda could not install a Java runtime" in result.stdout
+    assert "java_path=\n" in result.stdout
+
+
+def _the_java_guide() -> str:
+    """The guide's section on the Java runtime and the metric jars."""
+    guide = (ROOT / "docs" / "chui.md").read_text(encoding="utf-8")
+    heading = "## The Java runtime and the metric jars"
+    start = guide.index(heading)
+    end = guide.index("\n## ", start + 1)
+    return guide[start:end]
+
+
+def test_the_guide_documents_the_java_runtime_and_the_metric_jars() -> None:
+    """The guide has to describe what the setup script now does.
+
+    The section used to tell the operator to load a Java module by hand.
+    That is still the way out when the automatic install fails, but it is
+    no longer the only way in, and a reader who only reads the guide has
+    to be able to tell which is which.
+    """
+    section = _the_java_guide()
+    assert "scripts/resolve_java.py" in section
+    assert "AAC_METRICS_JAVA_PATH" in section
+    assert "openjdk>=8,<14" in section
+    # The manual route is still documented, because the automatic install is
+    # not always possible.
+    assert "module load" in section
+
+
+def test_the_guide_and_the_setup_script_agree_where_the_jars_live() -> None:
+    """A guide that names a path the library does not use is worse than none.
+
+    The reader who goes looking for a jar in the wrong place will conclude
+    that the download failed, when it did not, and will fetch it a second
+    time.
+    """
+    section = _the_java_guide()
+    for relative in (
+        "aac-metrics/stanford_nlp/stanford-corenlp-3.4.1.jar",
+        "aac-metrics/meteor/meteor-1.5.jar",
+        "aac-metrics/spice/spice-1.0.jar",
+    ):
+        assert relative in section, f"the guide does not name {relative}"
+        assert relative in _the_java_block(), f"the setup script does not check {relative}"
