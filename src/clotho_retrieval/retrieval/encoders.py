@@ -18,7 +18,8 @@ Two encoders serve different purposes:
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 import numpy as np
@@ -27,8 +28,10 @@ from ..analysis.compute_cost import StageCost, Stopwatch
 from ..constants import (
     GEMMA_EXPECTED_SAMPLE_RATE,
     RETRIEVAL_AUDIO_TEXT_MODEL,
+    RETRIEVAL_AUDIO_TEXT_SAMPLE_RATE,
     RETRIEVAL_TEXT_ENCODER,
 )
+from ..data.audio import load_audio
 from ..hub import load_with_hub_guidance, offline_is_enabled, offline_only_kwargs
 
 logger = logging.getLogger(__name__)
@@ -61,6 +64,42 @@ def move_to_device(model: Any, device: str | None) -> Any:
     which is what the callers mean when they name no device.
     """
     return model.to(device).eval()
+
+
+def _pooler_output(features: Any) -> Any:
+    """The embedding inside a model output.
+
+    ``ClapModel.get_audio_features`` returned a plain tensor up to
+    transformers 4.x and returns a ``BaseModelOutputWithPooling`` from
+    transformers 5, where the vector is the ``pooler_output`` of the output.
+    Both are accepted here, so the same code runs on either.
+
+    The difference is the kind that fails late and says nothing useful: a
+    tensor has no ``pooler_output`` attribute at all, so the old call to
+    ``.numpy()`` on the returned object raised ``AttributeError`` about a
+    tensor rather than about a model that had changed its return type.
+    """
+    if hasattr(features, "pooler_output"):
+        return features.pooler_output
+    return features
+
+
+@contextmanager
+def _seeded_numpy(seed: int) -> Iterator[None]:
+    """Run a block with numpy's global generator seeded, then put it back.
+
+    The CLAP feature extractor draws its random ten-second crop from numpy's
+    global generator rather than from one of its own, so seeding that
+    generator is the only way to make the crop reproducible. The state is
+    restored afterwards, so that seeding the encoder does not change what
+    anything else in the run draws.
+    """
+    state = np.random.get_state()
+    np.random.seed(seed)
+    try:
+        yield
+    finally:
+        np.random.set_state(state)
 
 
 class SentenceEncoder:
@@ -132,17 +171,86 @@ class AudioTextEncoder:
         model_name: str = RETRIEVAL_AUDIO_TEXT_MODEL,
         *,
         device: str | None = None,
-        sample_rate: int = 48_000,
+        sample_rate: int = RETRIEVAL_AUDIO_TEXT_SAMPLE_RATE,
+        seed: int = 3407,
     ) -> None:
         self.model_name = model_name
         self._device = device
+        self._resolved_device: str | None = None
         # CLAP checkpoints are trained at 48 kHz. Resampling Clotho to 16 kHz
         # for Gemma and then to 48 kHz for CLAP would round-trip through a
         # different band than the checkpoint expects, so this encoder reads
         # the source WAVs directly at their native rate.
         self.sample_rate = sample_rate
+        # The feature extractor crops a random ten-second window out of every
+        # clip that is longer than ten seconds, and every Clotho clip is
+        # fifteen to thirty seconds, so every clip is cropped. The seed makes
+        # the crop the same one every time the stage runs, which matters
+        # because the row it produces is a reported number.
+        self.seed = seed
         self._model: Any = None
         self._processor: Any = None
+
+    @property
+    def device(self) -> str:
+        """The device the model and its inputs are put on.
+
+        A device of ``None`` is resolved rather than left implicit. Moving a
+        model to ``None`` is a no-op, so a model left alone stays on the CPU,
+        and the whole gallery was encoded there at roughly a hundredth of the
+        speed. The sentence encoder was not affected: sentence-transformers
+        resolves a device of ``None`` itself and picks the GPU. The two
+        encoders in this module therefore behaved differently under the same
+        request, and only the audio-text one was slow.
+        """
+        if self._resolved_device is None:
+            self._resolved_device = self._device or self._default_device()
+        return self._resolved_device
+
+    @staticmethod
+    def _default_device() -> str:
+        """The device to use when none was named: the GPU if there is one."""
+        try:
+            import torch
+        except ImportError:
+            return "cpu"
+        return "cuda" if torch.cuda.is_available() else "cpu"
+
+    @property
+    def feature_extractor(self) -> Any:
+        """The audio feature extractor, reached through the processor.
+
+        The processor is the object the checkpoint ships, but it is not the
+        object to call for audio. In transformers 5 the processor's
+        ``__call__`` dispatches on the modality and its first positional
+        parameter is ``images``: a path passed positionally is taken for an
+        image, and because this processor has no image processor the call
+        returns an empty batch of inputs instead of raising. The failure
+        surfaced further downstream, where the audio features should have
+        been, as a complaint about a missing argument that named neither the
+        processor nor the modality.
+
+        The feature extractor is called directly instead, which is also what
+        the library's own example for this model does.
+        """
+        extractor = getattr(self._processor, "feature_extractor", None)
+        if extractor is None:
+            raise RuntimeError(
+                "The audio-text processor does not expose a feature extractor, "
+                "so there is no way to featurise audio with it."
+            )
+        return extractor
+
+    @property
+    def tokenizer(self) -> Any:
+        """The text tokenizer, reached through the processor."""
+        tokenizer = getattr(self._processor, "tokenizer", None)
+        if tokenizer is None:
+            raise RuntimeError(
+                "The audio-text processor does not expose a tokenizer, so there "
+                "is no way to embed text with it."
+            )
+        return tokenizer
 
     def load(self) -> AudioTextEncoder:
         if self._model is None:
@@ -160,7 +268,7 @@ class AudioTextEncoder:
                     ClapModel.from_pretrained(
                         self.model_name, local_files_only=offline_is_enabled()
                     ),
-                    self._device,
+                    self.device,
                 ),
                 model_id=self.model_name,
             )
@@ -174,14 +282,26 @@ class AudioTextEncoder:
 
         import torch
 
+        extractor = self.feature_extractor
+        device = self.device
         vectors = []
-        for path in audio_paths:
-            inputs = self._processor(
-                str(path), sampling_rate=self.sample_rate, return_tensors="pt"
-            )
-            with torch.no_grad():
-                features = self._model.get_audio_features(**inputs)
-            vectors.append(l2_normalize(features.numpy())[0])
+        # The crop is drawn from numpy's global generator, so the whole loop
+        # runs with that generator seeded. Seeding it once, rather than per
+        # clip, is what makes the gallery reproducible: the clips are drawn in
+        # a fixed order, so the same seed gives the same crop for each.
+        with _seeded_numpy(self.seed):
+            for path in audio_paths:
+                waveform = load_audio(path, target_sample_rate=self.sample_rate)
+                inputs = extractor(
+                    waveform,
+                    sampling_rate=self.sample_rate,
+                    return_tensors="pt",
+                )
+                inputs = {key: value.to(device) for key, value in inputs.items()}
+                with torch.no_grad():
+                    features = self._model.get_audio_features(**inputs)
+                vector = _pooler_output(features).detach().cpu().numpy()
+                vectors.append(l2_normalize(vector)[0])
 
         matrix = np.stack(vectors).astype(np.float32)
         return l2_normalize(matrix)
@@ -194,12 +314,13 @@ class AudioTextEncoder:
 
         import torch
 
-        inputs = self._processor(
-            text=list(texts), padding=True, truncation=True, return_tensors="pt"
-        ).to(self._device)
+        inputs = self.tokenizer(
+            list(texts), padding=True, truncation=True, return_tensors="pt"
+        ).to(self.device)
         with torch.no_grad():
             features = self._model.get_text_features(**inputs)
-        return l2_normalize(features.cpu().numpy().astype(np.float32))
+        vectors = _pooler_output(features).detach().cpu().numpy().astype(np.float32)
+        return l2_normalize(vectors)
 
     @property
     def dimension(self) -> int:
@@ -222,7 +343,11 @@ def get_sentence_encoder(config: Any) -> SentenceEncoder:
 
 def get_audio_text_encoder(config: Any) -> AudioTextEncoder:
     """Build an :class:`AudioTextEncoder` from a ``RetrievalConfig``."""
-    return AudioTextEncoder(config.audio_text_model)
+    return AudioTextEncoder(
+        config.audio_text_model,
+        sample_rate=RETRIEVAL_AUDIO_TEXT_SAMPLE_RATE,
+        seed=config.seed,
+    )
 
 
 def encode_with_cost(

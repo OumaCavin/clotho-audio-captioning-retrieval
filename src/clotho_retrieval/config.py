@@ -167,6 +167,12 @@ class RetrievalConfig:
     #: recall. They differ meaningfully and the file-level number is the one
     #: that describes the system a user experiences.
     report_file_level: bool = True
+    #: Seed for the audio-text encoder. The CLAP feature extractor takes a
+    #: random ten-second crop out of every clip that is longer than ten
+    #: seconds, and every Clotho clip is fifteen to thirty seconds, so the
+    #: crop is drawn for every clip in the gallery. Without a seed the
+    #: reference row would be a different number every time the stage ran.
+    seed: int = 3407
 
 
 @dataclass(frozen=True)

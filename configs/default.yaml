@@ -96,6 +96,10 @@ retrieval:
   enable_bm25: true
   normalize_embeddings: true
   report_file_level: true
+  # The audio-text feature extractor crops a random ten-second window out of
+  # every clip, and every Clotho clip is longer than ten seconds, so the
+  # reference row is seeded to keep it the same number on every run.
+  seed: 3407
 
 metrics:
   use_aac_metrics: true

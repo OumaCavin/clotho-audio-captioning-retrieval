@@ -255,6 +255,15 @@ RETRIEVAL_TEXT_ENCODER: Final[str] = "sentence-transformers/all-MiniLM-L6-v2"
 #: retrieval stage. It embeds the waveform directly and never sees a caption.
 RETRIEVAL_AUDIO_TEXT_MODEL: Final[str] = "laion/clap-htsat-unfused"
 
+#: The rate the dedicated audio-text checkpoints are trained at.
+#:
+#: The CLAP feature extractor refuses a waveform at any other rate rather than
+#: resampling it, so the encoder resamples Clotho's 44.1 kHz itself before
+#: handing the audio over. Resampling to 16 kHz for Gemma and then back up to
+#: 48 kHz would round-trip through a different band than the checkpoint
+#: expects, so the encoder reads the source WAVs directly at their native rate.
+RETRIEVAL_AUDIO_TEXT_SAMPLE_RATE: Final[int] = 48_000
+
 #: The name the dedicated audio-text evaluation is recorded under.
 #:
 #: The report reserves a row for this system, and the name the evaluation
