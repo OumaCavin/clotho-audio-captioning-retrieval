@@ -195,7 +195,7 @@ def captioning_table(artefacts: Artefacts) -> list[str]:
 
 def captioning_notes(artefacts: Artefacts) -> list[str]:
     """Why each metric was skipped, and what the scorer flagged."""
-    notes: list[str] = []
+    notes: list[str] = list(_tokenisation_notes(artefacts))
     for condition in CONDITIONS:
         payload = artefacts.caption_metrics.get(condition)
         if payload is None:
@@ -210,6 +210,30 @@ def captioning_notes(artefacts: Artefacts) -> list[str]:
         for metric, flag in (payload.get("out_of_range_flags") or {}).items():
             notes.append(f"- **{metric}** ({condition}) is out of range: {_short_reason(str(flag))}")
     return notes
+
+
+def _tokenisation_notes(artefacts: Artefacts) -> list[str]:
+    """The tokenisation convention the scores were computed with.
+
+    The convention decides whether the numbers can be compared with the
+    published ones at all, and the suite falls back to splitting on whitespace
+    when the Stanford tokenizer is not there without failing, so the convention
+    is named under the table rather than left in the artefact for a reader to
+    go and find.
+    """
+    by_convention: dict[str, list[str]] = {}
+    for condition in CONDITIONS:
+        payload = artefacts.caption_metrics.get(condition)
+        if payload is None:
+            continue
+        tokenisation = (payload.get("implementations") or {}).get("tokenisation")
+        if not tokenisation:
+            continue
+        by_convention.setdefault(str(tokenisation), []).append(condition)
+    return [
+        f"- The {', '.join(conditions)} captions were scored with the {tokenisation} tokeniser."
+        for tokenisation, conditions in by_convention.items()
+    ]
 
 
 def _system_scores(

@@ -123,6 +123,7 @@ def _caption_metrics(condition: str, cider: float, bleu4: float) -> dict:
             "BERTScore_F1": "Need to specify Language when rescaling with baseline.",
         },
         "per_clip": {clip: {"CIDEr": cider} for clip in CLIPS},
+        "implementations": {"tokenisation": "Stanford PTB", "references_per_clip": "5"},
         "out_of_range_flags": {},
     }
 
@@ -292,6 +293,19 @@ def test_the_reason_a_metric_was_skipped_is_carried_into_the_report(artefacts):
     notes = blocks["captioning"]
     assert any("SPICE" not in line and "METEOR" in line for line in notes)
     assert any("meteor-1.5.jar" in line for line in notes)
+
+
+def test_the_tokenisation_the_scores_were_computed_with_is_named(artefacts):
+    """The convention decides whether the numbers can be compared at all.
+
+    The suite falls back to whitespace when the Stanford tokenizer is not
+    there, without failing, and the two conventions give different numbers
+    for the same captions. A reader comparing these scores with a published
+    figure has to be told which convention produced them.
+    """
+    blocks = build_blocks(artefacts, BootstrapSettings(n_resamples=100))
+    notes = blocks["captioning"]
+    assert any("Stanford PTB" in line and "tokeniser" in line for line in notes)
 
 
 def test_a_missing_jar_reason_does_not_leak_the_cluster_path(artefacts):

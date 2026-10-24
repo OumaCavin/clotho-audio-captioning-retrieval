@@ -149,54 +149,64 @@ CIDEr around 0.55-0.65, SPICE around 0.11-0.14, METEOR around 0.25-0.28.
 <!-- BEGIN GENERATED: captioning -->
 | Metric | Zero-shot | Fine-tuned | Published band |
 |---|---|---|---|
-| CIDEr | 0.0252 | 0.2009 | 0.55-0.65 |
+| CIDEr | 0.0346 | 0.2738 | 0.55-0.65 |
 | SPICE | not measured | not measured | 0.11-0.14 |
-| METEOR | not measured | not measured | 0.25-0.28 |
+| METEOR | 0.0928 | 0.1509 | 0.25-0.28 |
 | BERTScore (rescaled) | not measured | not measured | - |
-| BLEU1 | 0.3073 | 0.5006 | - |
-| BLEU2 | 0.1081 | 0.2867 | - |
-| BLEU3 | 0.0421 | 0.1730 | - |
-| BLEU4 | 0.0108 | 0.1033 | - |
-| ROUGE_L | 0.2127 | 0.3259 | - |
+| BLEU1 | 0.3185 | 0.5172 | - |
+| BLEU2 | 0.1166 | 0.3120 | - |
+| BLEU3 | 0.0474 | 0.1947 | - |
+| BLEU4 | 0.0131 | 0.1180 | - |
+| ROUGE_L | 0.2285 | 0.3446 | - |
 
-- **METEOR** (zero_shot): Cannot find JAR file 'meteor-1.5.jar' for METEOR metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CAC...
+- The zero_shot, fine_tuned captions were scored with the Stanford PTB tokeniser.
 - **SPICE** (zero_shot): Cannot find JAR file 'spice-1.0.jar' for SPICE metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CACHE...
-- **BERTScore_F1** (zero_shot): Need to specify Language when rescaling with baseline. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
+- **BERTScore_F1** (zero_shot): int too big to convert. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
 - **SPIDEr** (zero_shot): requires both CIDEr and SPICE
-- **METEOR** (fine_tuned): Cannot find JAR file 'meteor-1.5.jar' for METEOR metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CAC...
 - **SPICE** (fine_tuned): Cannot find JAR file 'spice-1.0.jar' for SPICE metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CACHE...
-- **BERTScore_F1** (fine_tuned): Need to specify Language when rescaling with baseline. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
+- **BERTScore_F1** (fine_tuned): int too big to convert. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
 - **SPIDEr** (fine_tuned): requires both CIDEr and SPICE
-- **ROUGE_L** (zero_shot) is out of range: 0.2127 is below the published Clotho range [0.25, 0.46]; check tokenisation and reference alignment
+- **ROUGE_L** (zero_shot) is out of range: 0.2285 is below the published Clotho range [0.25, 0.46]; check tokenisation and reference alignment
 <!-- END GENERATED: captioning -->
 
 Scores are computed with `aac-metrics`, the reference implementation maintained
 by the Clotho authors, which applies one consistent tokenisation convention
 across every metric. That consistency is what makes them comparable to the
-literature.
+literature. This run used the Stanford PTB tokeniser, the convention the
+published figures use; the earlier run had fallen back to splitting on
+whitespace, and every score moved when the convention changed. The table names
+the convention the numbers were computed with, so a score is never reported
+without the tokenisation that produced it.
 
 BERTScore is reported rescaled against its baseline. Raw BERTScore sits between
 0.85 and 0.95 on Clotho for *every* model, because all captions share vocabulary,
 so the raw number carries almost no signal and would make the two conditions look
 identical.
 
-Three of the four headline metrics are marked *not measured*, and the reason each
-one carries is written under the table rather than left to be guessed. SPICE and
-METEOR need Java jars that `aac-metrics` does not ship and the run did not have;
-BERTScore's rescaling needs a language code that this run did not pass. Both
-causes are fixed in the tree now — `scripts/install_spice.py --selftest` says
-whether the SPICE parser can score on the node it runs on, and the scorer passes
-the language code — so a re-run of the scoring stage fills these cells without
-touching anything else in the pipeline. The scores that *were* measured are
-enough for the comparison the report makes: fine-tuning raises CIDEr from 0.0252
-to 0.2009 and BLEU4 from 0.0108 to 0.1033.
+Two of the four headline metrics are marked *not measured*, and the reason each
+one carries is written under the table rather than left to be guessed. They fail
+for two different reasons, and neither is a missing package. SPICE needs the
+Stanford scene-graph parser, a Java program the metric library does not ship and
+that the run's node did not have. BERTScore dies before it scores a single
+caption: on transformers 5 a tokenizer whose configuration names no maximum
+length is handed a placeholder of about 10\*\*30, which the tokenizer backend
+cannot represent, and the encoder raises `OverflowError: int too big to
+convert`. Both causes are fixed in the tree now — `scripts/install_spice.py
+--selftest` says whether the SPICE parser can score on the node it runs on, and
+the scorer clamps the tokenizer's maximum length to 512 before the score runs,
+which no Clotho caption reaches — so a re-run of the scoring stage fills these
+cells without touching anything else in the pipeline. SPIDEr needs both CIDEr and
+SPICE, so it fills in with SPICE. The scores that *were* measured are enough for
+the comparison the report makes: fine-tuning raises CIDEr from 0.0346 to 0.2738,
+METEOR from 0.0928 to 0.1509, and BLEU4 from 0.0131 to 0.1180.
 
 The zero-shot ROUGE_L is flagged as below the published Clotho range, and the
-flag is left in the table rather than smoothed away. It says the zero-shot
-captions use a different tokenisation convention or reference alignment from the
-published figures, not that the score is impossible; the fine-tuned arm sits
-inside the range, which is consistent with the adapter having learned the
-reference style rather than the metric having been computed differently.
+flag is left in the table rather than smoothed away. The tokenisation is now the
+published one, so the gap is not a metric computed differently: the zero-shot
+captions overlap the references less than the published figures do. The
+fine-tuned arm sits inside the range, which is consistent with the adapter
+having learned the reference style rather than the metric having been computed
+differently.
 
 ### 4.2 Retrieval
 
@@ -412,7 +422,8 @@ wrote down.
 
 ```bash
 python scripts/download_clotho.py
-python scripts/install_spice.py --selftest          # SPICE/METEOR jars for aac-metrics
+aac-metrics-download --cache_path "$AAC_METRICS_CACHE_PATH" --ptb_tokenizer true --meteor true --spice false
+python scripts/install_spice.py --selftest          # the SPICE parser and its CoreNLP jars
 python scripts/run_captioning.py  --config configs/zeroshot.yaml --condition zero_shot
 python scripts/run_finetune.py    --config configs/finetune.yaml
 python scripts/run_captioning.py  --config configs/finetune.yaml --condition fine_tuned
@@ -435,9 +446,18 @@ if any do, so a stale report fails a gate rather than being read.
 
 Two steps are optional and their absence is visible in the report rather than
 hidden. `--with-clap` needs the `laion/clap-htsat-unfused` weights, and the row
-says `not run` when they are not there. The SPICE and METEOR jars are not
-bundled with `aac-metrics`, and `scripts/install_spice.py --selftest` says
-whether the parser can score on the node it was run on.
+says `not run` when they are not there. Three files the metric suite needs do
+not arrive with the Python package, and they are fetched in two steps, because
+asking the library's own downloader for all three at once is what fails: it
+takes the Stanford CoreNLP distribution from Stanford's server, which a cluster
+with no route out to the internet cannot reach, and the whole fetch is discarded
+when that one part does not arrive. So `aac-metrics-download` is asked for the
+METEOR jar and the Stanford PTB tokenizer, which come from a different host and
+succeed on their own, and `scripts/install_spice.py` fetches the SPICE parser
+and its CoreNLP jars from Maven Central instead, one at a time. The installer
+also has a `--selftest` that scores one caption with the parser, so a machine
+that has the files can still be a machine the parser cannot run on, and that
+says so.
 
 `notebooks/clotho_audio_captioning_retrieval.ipynb` runs the same pipeline in
 order on a Colab GPU runtime and writes every table in this report. Set
