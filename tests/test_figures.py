@@ -20,6 +20,7 @@ import pytest
 
 from clotho_retrieval.analysis.figures import (
     REJECTED_FIGURES,
+    _step_axis_label,
     collect_system_rows,
     normalise_system_row,
     render_bootstrap_distributions,
@@ -125,9 +126,9 @@ def _summary_payload() -> dict:
     }
 
 
-def _failure_report() -> dict:
+def _failure_report(system: str = "gemma4_e2b_fine_tuned_dense") -> dict:
     return {
-        "system": "gemma4_e2b_fine_tuned_dense",
+        "system": system,
         "n_queries": 60,
         "n_failures": 45,
         "category_counts": {
@@ -293,19 +294,54 @@ def test_the_condition_gap_returns_nothing_without_a_comparison(tmp_path: Path) 
 
 # -- the failure modes -------------------------------------------------------
 def test_the_failure_figure_normalises_counts_to_shares(tmp_path: Path) -> None:
-    dataset = render_failure_modes(_failure_report(), tmp_path / "f.png")
+    dataset = render_failure_modes(
+        {"fine_tuned": _failure_report()}, tmp_path / "f.png"
+    )
     assert dataset is not None
-    assert dataset["n_failures"] == 45
-    by_name = {row["category"]: row for row in dataset["categories"]}
+    fine_tuned = dataset["systems"]["gemma4_e2b_fine_tuned_dense"]
+    assert fine_tuned["n_failures"] == 45
+    by_name = {row["category"]: row for row in fine_tuned["categories"]}
     assert by_name["caption_omits_detail"]["share"] == pytest.approx(30 / 45)
     # The categories are ordered by how many failures they account for.
-    assert [row["category"] for row in dataset["categories"]][0] == (
+    assert [row["category"] for row in fine_tuned["categories"]][0] == (
         "caption_omits_detail"
     )
 
 
+def test_the_failure_figure_keeps_the_conditions_apart(tmp_path: Path) -> None:
+    """The two conditions fail differently, so their numbers must not be mixed.
+
+    The share is of the condition's own failures, and the figure says which
+    condition each row belongs to, because a panel that does not name its
+    condition is a number without a meaning.
+    """
+    zero_shot = _failure_report(system="gemma4_e2b_zero_shot_dense")
+    zero_shot["category_counts"] = {"caption_omits_detail": 10, "ambiguous_gallery": 20}
+    zero_shot["n_failures"] = 30
+
+    dataset = render_failure_modes(
+        {"zero_shot": zero_shot, "fine_tuned": _failure_report()},
+        tmp_path / "f.png",
+    )
+
+    assert dataset is not None
+    systems = dataset["systems"]
+    assert set(systems) == {
+        "gemma4_e2b_zero_shot_dense",
+        "gemma4_e2b_fine_tuned_dense",
+    }
+    # The zero-shot share is of the zero-shot failures, not of all of them.
+    by_name = {
+        row["category"]: row for row in systems["gemma4_e2b_zero_shot_dense"]["categories"]
+    }
+    assert by_name["ambiguous_gallery"]["share"] == pytest.approx(20 / 30)
+    assert systems["gemma4_e2b_fine_tuned_dense"]["n_failures"] == 45
+
+
 def test_the_failure_figure_returns_nothing_without_categories(tmp_path: Path) -> None:
-    assert render_failure_modes({"category_counts": {}}, tmp_path / "f.png") is None
+    assert render_failure_modes(
+        {"fine_tuned": {"category_counts": {}}}, tmp_path / "f.png"
+    ) is None
 
 
 # -- the captions ------------------------------------------------------------
@@ -398,6 +434,18 @@ def test_the_training_curve_is_drawn_from_the_trainers_own_log(tmp_path: Path) -
 
 def test_the_training_curve_returns_nothing_without_records(tmp_path: Path) -> None:
     assert render_training_history({"records": []}, tmp_path / "t.png") is None
+
+
+def test_the_axis_says_when_it_counts_events_rather_than_steps() -> None:
+    """A figure that mislabels its own axis is a claim rather than a result.
+
+    A history recovered from a printed log says where its step axis came
+    from. Where the axis is a count of log events rather than a count of
+    steps, the label has to say that.
+    """
+    assert _step_axis_label("progress bar") == "Step"
+    assert _step_axis_label("epoch") == "Step"
+    assert _step_axis_label("record ordinal") == "Log event"
 
 
 # -- the rank distribution ---------------------------------------------------
@@ -512,38 +560,90 @@ def test_the_quality_against_rank_figure_correlates_on_the_same_clips(
         for index in range(6)
     }
     ranks = {f"clip{index}": [index + 1] * 5 for index in range(6)}
-    dataset = render_caption_quality_vs_rank(quality, ranks, tmp_path / "q.png")
+    dataset = render_caption_quality_vs_rank(
+        {"fine_tuned": quality}, {"fine_tuned": ranks}, tmp_path / "q.png"
+    )
     assert dataset is not None
-    assert dataset["n_clips"] == 6
-    correlation = dataset["spearman"]["BLEU4"]["mean_rank"]
+    condition = dataset["conditions"]["fine_tuned"]
+    assert condition["n_clips"] == 6
+    correlation = condition["spearman"]["BLEU4"]["mean_rank"]
     assert correlation == pytest.approx(-1.0)
+
+
+def test_the_quality_against_rank_figure_reads_each_condition_against_its_own_ranks(
+    tmp_path: Path,
+) -> None:
+    """A condition's captions are read against its own retriever's ranks.
+
+    Reading the fine-tuned captions against the zero-shot ranks would answer
+    a question nobody asked, and would answer it wrongly.
+    """
+    quality = {f"clip{index}": {"BLEU4": 0.6 - 0.1 * index} for index in range(6)}
+    zero_shot_ranks = {f"clip{index}": [index + 1] * 5 for index in range(6)}
+    fine_tuned_ranks = {f"clip{index}": [6 - index] * 5 for index in range(6)}
+
+    dataset = render_caption_quality_vs_rank(
+        {"zero_shot": quality, "fine_tuned": quality},
+        {"zero_shot": zero_shot_ranks, "fine_tuned": fine_tuned_ranks},
+        tmp_path / "q.png",
+    )
+
+    assert dataset is not None
+    conditions = dataset["conditions"]
+    assert conditions["zero_shot"]["spearman"]["BLEU4"]["mean_rank"] == pytest.approx(-1.0)
+    assert conditions["fine_tuned"]["spearman"]["BLEU4"]["mean_rank"] == pytest.approx(1.0)
 
 
 def test_the_quality_against_rank_figure_needs_three_clips(tmp_path: Path) -> None:
     """Two clips give a correlation of one whatever the data says."""
     quality = {"a": {"BLEU4": 0.1}, "b": {"BLEU4": 0.9}}
     ranks = {"a": [1], "b": [50]}
-    assert render_caption_quality_vs_rank(quality, ranks, tmp_path / "q.png") is None
+    assert render_caption_quality_vs_rank(
+        {"fine_tuned": quality}, {"fine_tuned": ranks}, tmp_path / "q.png"
+    ) is None
 
 
 # -- the failure rank matrix -------------------------------------------------
 def test_the_failure_matrix_places_a_category_by_its_mean_rank(tmp_path: Path) -> None:
     report = _failure_report()
     ranks = {f"clip{index}": [index + 1] for index in range(6)}
-    dataset = render_failure_rank_matrix(report, ranks, tmp_path / "x.png")
+    dataset = render_failure_rank_matrix(
+        {"fine_tuned": report},
+        {"gemma4_e2b_fine_tuned_dense": ranks},
+        tmp_path / "x.png",
+    )
     assert dataset is not None
-    assert dataset["categories"] == [
+    matrix = dataset["systems"]["gemma4_e2b_fine_tuned_dense"]
+    assert matrix["categories"] == [
         "caption_omits_detail",
         "ambiguous_gallery",
         "lexical_mismatch",
     ]
     # A category is placed in the bucket that holds its mean rank.
-    placed = dataset["matrix"]["lexical_mismatch"]
+    placed = matrix["matrix"]["lexical_mismatch"]
     assert sum(placed.values()) == 5
 
 
+def test_the_failure_matrix_skips_a_condition_without_ranks_of_its_own(
+    tmp_path: Path,
+) -> None:
+    """A category's mean rank is a statement about its own system.
+
+    Placing the fine-tuned categories in the buckets of the zero-shot ranks
+    would describe a ranking that never happened.
+    """
+    dataset = render_failure_rank_matrix(
+        {"fine_tuned": _failure_report()},
+        {"gemma4_e2b_zero_shot_dense": {"clip0": [1]}},
+        tmp_path / "x.png",
+    )
+    assert dataset is None
+
+
 def test_the_failure_matrix_returns_nothing_without_failures(tmp_path: Path) -> None:
-    assert render_failure_rank_matrix({"category_counts": {}}, {}, tmp_path / "x.png") is None
+    assert render_failure_rank_matrix(
+        {"fine_tuned": {"category_counts": {}}}, {}, tmp_path / "x.png"
+    ) is None
 
 
 # -- the compute cost --------------------------------------------------------

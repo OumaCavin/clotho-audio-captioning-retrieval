@@ -408,57 +408,91 @@ def render_condition_gap(payload: Mapping[str, Any], out: Path) -> dict[str, Any
     }
 
 
-def render_failure_modes(report: Mapping[str, Any], out: Path) -> dict[str, Any] | None:
-    """Failure categories, both as counts and as a share of all failures."""
+def render_failure_modes(
+    reports: Mapping[str, Mapping[str, Any]], out: Path
+) -> dict[str, Any] | None:
+    """Failure categories, both as counts and as a share of all failures.
+
+    One row of panels per condition, and the condition is on the picture.
+    The two conditions fail in different proportions and for different
+    reasons, so a panel that does not name its condition is a number without
+    a meaning: the reader cannot tell which of the two runs is being shown.
+
+    The report identifies the condition through the report's own ``system``
+    field rather than through the order of the artefacts, so the same picture
+    comes out of the same data whatever order the artefacts are read in.
+    """
     plt = setup_plotting()
-    counts = report.get("category_counts") or {}
-    if not counts:
+    drawn: list[tuple[str, Mapping[str, Any]]] = []
+    for report in reports.values():
+        counts = report.get("category_counts") or {}
+        if not counts:
+            continue
+        drawn.append((str(report.get("system") or "unknown"), report))
+    if not drawn:
         logger.warning("Failure report has no categories.")
         return None
 
-    ordered = sorted(counts.items(), key=lambda kv: -kv[1])
-    names = [name.replace("_", "\n") for name, _ in ordered]
-    values = [count for _, count in ordered]
-    total = sum(values)
-    positions = list(range(len(names)))
-
+    widest = max(len(report.get("category_counts") or {}) for _, report in drawn)
     figure, axes = plt.subplots(
-        1, 2, figsize=(10.0, 0.5 * len(names) + 2.0), sharey=True
+        len(drawn),
+        2,
+        figsize=(10.0, (0.5 * widest + 2.2) * len(drawn)),
+        squeeze=False,
     )
+    summary: dict[str, Any] = {}
 
-    axes[0].barh(positions, values, color=PALETTE[0], alpha=0.85)
-    axes[0].set_yticks(positions)
-    axes[0].set_yticklabels(names, fontsize=7.5)
-    axes[0].invert_yaxis()
-    axes[0].set_xlabel("Queries")
-    axes[0].set_title(f"Failure modes (n = {total:,})")
+    for row, (system, report) in enumerate(drawn):
+        counts = report.get("category_counts") or {}
+        ordered = sorted(counts.items(), key=lambda kv: -kv[1])
+        names = [name.replace("_", "\n") for name, _ in ordered]
+        values = [count for _, count in ordered]
+        total = sum(values)
+        positions = list(range(len(names)))
+        label = _system_label(system)
 
-    shares = [v / total for v in values]
-    axes[1].barh(positions, shares, color=PALETTE[1], alpha=0.85)
-    for position, share in zip(positions, shares, strict=False):
-        axes[1].text(share, position, f" {share:.1%}", va="center", fontsize=7.5)
-    axes[1].set_xlabel("Share of failures")
-    axes[1].set_title("Where the failures go")
+        axes[row][0].barh(positions, values, color=PALETTE[row % len(PALETTE)], alpha=0.85)
+        axes[row][0].set_yticks(positions)
+        axes[row][0].set_yticklabels(names, fontsize=7.5)
+        axes[row][0].invert_yaxis()
+        axes[row][0].set_xlabel("Queries")
+        axes[row][0].set_title(f"{label}\nFailure modes (n = {total:,})")
+
+        shares = [value / total for value in values]
+        axes[row][1].barh(positions, shares, color=PALETTE[(row + 1) % len(PALETTE)], alpha=0.85)
+        for position, share in zip(positions, shares, strict=False):
+            axes[row][1].text(share, position, f" {share:.1%}", va="center", fontsize=7.5)
+        axes[row][1].set_xlabel("Share of failures")
+        axes[row][1].set_title(f"{label}\nWhere the failures go")
+
+        summary[system] = {
+            "system": system,
+            "n_queries": report.get("n_queries"),
+            "n_failures": report.get("n_failures"),
+            "categories": [
+                {
+                    "category": name,
+                    "count": count,
+                    "share": count / total,
+                    "mean_rank": (report.get("mean_rank_by_category") or {}).get(name),
+                }
+                for name, count in ordered
+            ],
+            "mean_margin_failures": report.get("mean_margin_failures"),
+            "mean_margin_successes": report.get("mean_margin_successes"),
+        }
 
     figure.savefig(out, bbox_inches="tight")
     plt.close(figure)
     logger.info("Wrote %s", out)
     return {
         "figure": out.name,
-        "system": report.get("system"),
-        "n_queries": report.get("n_queries"),
-        "n_failures": report.get("n_failures"),
-        "categories": [
-            {
-                "category": name,
-                "count": count,
-                "share": count / total,
-                "mean_rank": (report.get("mean_rank_by_category") or {}).get(name),
-            }
-            for name, count in ordered
-        ],
-        "mean_margin_failures": report.get("mean_margin_failures"),
-        "mean_margin_successes": report.get("mean_margin_successes"),
+        "systems": summary,
+        "note": (
+            "One row per condition. The counts are that condition's failures "
+            "and the shares are of that condition's failures, so the two rows "
+            "do not add up to the same total."
+        ),
     }
 
 
@@ -611,6 +645,17 @@ def render_caption_metrics(
     }
 
 
+def _step_axis_label(step_source: str) -> str:
+    """The label for the horizontal axis of the training curve.
+
+    A history recovered from a printed log says where its step axis came
+    from. Where the axis counts log events rather than steps, the label
+    says so, because a figure that mislabels its own axis is a claim
+    rather than a result.
+    """
+    return "Log event" if step_source == "record ordinal" else "Step"
+
+
 def render_training_history(history: Mapping[str, Any], out: Path) -> dict[str, Any] | None:
     """The training loss, the evaluation loss and the learning rate over time.
 
@@ -632,13 +677,20 @@ def render_training_history(history: Mapping[str, Any], out: Path) -> dict[str, 
 
     figure, axes = plt.subplots(1, 3, figsize=(12.0, 3.4))
 
+    # A history recovered from a printed log says where its step axis came
+    # from. Where the axis counts log events rather than steps, the label
+    # says so, because a figure that mislabels its own axis is a claim
+    # rather than a result.
+    source = str((history.get("final") or {}).get("step_source", ""))
+    axis_label = _step_axis_label(source)
+
     if train:
         steps = [r.get("step", 0) for r in train]
         losses = [float(r["loss"]) for r in train]
         axes[0].plot(steps, losses, color=PALETTE[0], linewidth=1.0, alpha=0.85)
         smoothed = _running_mean(losses, window=max(1, len(losses) // 40))
         axes[0].plot(steps, smoothed, color=PALETTE[1], linewidth=1.6, label="smoothed")
-        axes[0].set_xlabel("Step")
+        axes[0].set_xlabel(axis_label)
         axes[0].set_ylabel("Training loss")
         axes[0].set_title("Training loss")
         axes[0].legend(frameon=False, fontsize=8)
@@ -662,7 +714,7 @@ def render_training_history(history: Mapping[str, Any], out: Path) -> dict[str, 
     if rates:
         steps = [r.get("step", 0) for r in rates]
         axes[2].plot(steps, [float(r["learning_rate"]) for r in rates], color=PALETTE[3], linewidth=1.2)
-        axes[2].set_xlabel("Step")
+        axes[2].set_xlabel(axis_label)
         axes[2].set_ylabel("Learning rate")
         axes[2].set_title("Learning rate")
     else:
@@ -721,7 +773,7 @@ def render_rank_distribution(
             share,
             width=(0.8 / len(systems)) * 0.92,
             color=colour,
-            label=system.replace("gemma4_e2b_", ""),
+            label=_system_label(system),
             alpha=0.85,
         )
         summary[system] = {
@@ -750,7 +802,7 @@ def render_rank_distribution(
             continue
         ks = np.array(RECALL_CURVE_KS)
         recalls = [float(np.mean(ranks <= k)) for k in ks]
-        axes[1].plot(ks, recalls, color=PALETTE[index % len(PALETTE)], label=system.replace("gemma4_e2b_", ""))
+        axes[1].plot(ks, recalls, color=PALETTE[index % len(PALETTE)], label=_system_label(system))
     axes[1].set_xlabel("k")
     axes[1].set_ylabel("Recall")
     axes[1].set_title("Recall against k")
@@ -822,7 +874,7 @@ def render_score_distribution(
         axis.stairs(counts, edges, fill=True, alpha=0.55, color=colour)
         axis.axvline(0.0, color=PALETTE[1], linewidth=1.2, linestyle="--")
         axis.set_xlabel("Best competing clip score minus correct clip score")
-        axis.set_title(system.replace("gemma4_e2b_", ""))
+        axis.set_title(_system_label(system))
         if index == 0:
             axis.set_ylabel("Queries")
         beaten = float(margin.get("share_distractor_won") or 0.0)
@@ -940,8 +992,8 @@ def render_bootstrap_distributions(
 
 
 def render_caption_quality_vs_rank(
-    per_clip_metrics: Mapping[str, Mapping[str, float]],
-    ranks_by_clip: Mapping[str, Sequence[int]],
+    metrics_by_condition: Mapping[str, Mapping[str, Mapping[str, float]]],
+    ranks_by_condition: Mapping[str, Mapping[str, Sequence[int]]],
     out: Path,
 ) -> dict[str, Any] | None:
     """How caption quality relates to the rank the caption earns.
@@ -950,77 +1002,112 @@ def render_caption_quality_vs_rank(
     caption quality on one side, per-clip retrieval rank on the other, over
     the same clips. It answers the question the report makes an argument about,
     which is whether the retrieval failures are the caption's fault.
+
+    One row of panels per condition, and the caption metrics of a condition
+    are read against the ranks of that condition's own retriever. Reading the
+    fine-tuned captions against the zero-shot ranks would answer a question
+    nobody asked, and would answer it wrongly.
     """
     plt = setup_plotting()
 
-    clips = sorted(set(per_clip_metrics) & set(ranks_by_clip))
-    if len(clips) < 3:
+    drawn: list[
+        tuple[str, list[str], list[str], np.ndarray, dict[str, list[float]]]
+    ] = []
+    for condition, metrics in metrics_by_condition.items():
+        ranks = ranks_by_condition.get(condition) or {}
+        clips = sorted(set(metrics) & set(ranks))
+        if len(clips) < 3:
+            logger.warning(
+                "Too few clips carry both caption metrics and ranks for %s.", condition
+            )
+            continue
+        quality_names = sorted({key for clip in clips for key in metrics[clip]})
+        if not quality_names:
+            logger.warning("The per-clip caption metrics of %s are empty.", condition)
+            continue
+
+        mean_rank = {clip: float(np.mean(list(ranks[clip]))) for clip in clips}
+        columns: dict[str, list[float]] = {
+            name: [metrics[clip].get(name, np.nan) for clip in clips]
+            for name in quality_names
+        }
+        columns["mean_rank"] = [mean_rank[clip] for clip in clips]
+        names = [*quality_names, "mean_rank"]
+
+        matrix = np.zeros((len(names), len(names)), dtype=float)
+        for i, first in enumerate(names):
+            for j, second in enumerate(names):
+                matrix[i, j] = _spearman(columns[first], columns[second])
+        drawn.append((condition, clips, names, matrix, columns))
+
+    if not drawn:
         logger.warning("Too few clips carry both caption metrics and ranks.")
         return None
 
-    quality_names = sorted({key for clip in clips for key in per_clip_metrics[clip]})
-    if not quality_names:
-        logger.warning("The per-clip caption metrics are empty.")
-        return None
+    figure, axes = plt.subplots(
+        len(drawn), 2, figsize=(10.5, 4.0 * len(drawn)), squeeze=False
+    )
+    summary: dict[str, Any] = {}
 
-    mean_rank = {clip: float(np.mean(list(ranks_by_clip[clip]))) for clip in clips}
-    columns: dict[str, list[float]] = {name: [per_clip_metrics[clip].get(name, np.nan) for clip in clips] for name in quality_names}
-    columns["mean_rank"] = [mean_rank[clip] for clip in clips]
-    names = [*quality_names, "mean_rank"]
+    for row, (condition, clips, names, matrix, columns) in enumerate(drawn):
+        image = axes[row][0].imshow(matrix, cmap="RdBu_r", vmin=-1, vmax=1)
+        axes[row][0].set_xticks(range(len(names)))
+        axes[row][0].set_xticklabels(names, rotation=30, ha="right")
+        axes[row][0].set_yticks(range(len(names)))
+        axes[row][0].set_yticklabels(names)
+        axes[row][0].set_title(f"{condition}\nSpearman correlation, per clip")
+        figure.colorbar(image, ax=axes[row][0], fraction=0.046)
 
-    matrix = np.zeros((len(names), len(names)), dtype=float)
-    for i, first in enumerate(names):
-        for j, second in enumerate(names):
-            matrix[i, j] = _spearman(columns[first], columns[second])
+        # The scatter beside the matrix, because a correlation coefficient on
+        # its own hides whether the relation is driven by a handful of clips.
+        if "BLEU4" in names:
+            axes[row][1].scatter(
+                columns["BLEU4"],
+                columns["mean_rank"],
+                s=8,
+                alpha=0.4,
+                color=PALETTE[row % len(PALETTE)],
+            )
+            axes[row][1].set_xlabel("Per-clip BLEU-4")
+            axes[row][1].set_ylabel("Mean rank")
+            axes[row][1].set_title(f"{condition}\nCaption quality against rank")
+            axes[row][1].invert_yaxis()
+        else:
+            axes[row][1].text(
+                0.5, 0.5, "no per-clip BLEU-4 was recorded",
+                ha="center", va="center", transform=axes[row][1].transAxes, fontsize=8,
+            )
+            axes[row][1].set_xticks([])
+            axes[row][1].set_yticks([])
 
-    figure, axes = plt.subplots(1, 2, figsize=(10.5, 4.0))
-
-    image = axes[0].imshow(matrix, cmap="RdBu_r", vmin=-1, vmax=1)
-    axes[0].set_xticks(range(len(names)))
-    axes[0].set_xticklabels(names, rotation=30, ha="right")
-    axes[0].set_yticks(range(len(names)))
-    axes[0].set_yticklabels(names)
-    axes[0].set_title("Spearman correlation, per clip")
-    figure.colorbar(image, ax=axes[0], fraction=0.046)
-
-    # The scatter beside the matrix, because a correlation coefficient on its
-    # own hides whether the relation is driven by a handful of clips.
-    if "BLEU4" in quality_names:
-        axes[1].scatter(columns["BLEU4"], mean_rank.values(), s=8, alpha=0.4, color=PALETTE[0])
-        axes[1].set_xlabel("Per-clip BLEU-4")
-        axes[1].set_ylabel("Mean rank")
-        axes[1].set_title("Caption quality against rank")
-        axes[1].invert_yaxis()
-    else:
-        axes[1].text(
-            0.5, 0.5, "no per-clip BLEU-4 was recorded",
-            ha="center", va="center", transform=axes[1].transAxes, fontsize=8,
-        )
-        axes[1].set_xticks([])
-        axes[1].set_yticks([])
+        summary[condition] = {
+            "condition": condition,
+            "n_clips": len(clips),
+            "variables": names,
+            "spearman": {
+                names[i]: {names[j]: float(matrix[i, j]) for j in range(len(names))}
+                for i in range(len(names))
+            },
+        }
 
     figure.savefig(out, bbox_inches="tight")
     plt.close(figure)
     logger.info("Wrote %s", out)
     return {
         "figure": out.name,
-        "n_clips": len(clips),
-        "variables": names,
-        "spearman": {
-            names[i]: {names[j]: float(matrix[i, j]) for j in range(len(names))}
-            for i in range(len(names))
-        },
+        "conditions": summary,
         "note": (
             "mean_rank is the average rank of the clip's five queries; a "
             "negative correlation between caption quality and mean_rank means "
-            "better captions retrieve better."
+            "better captions retrieve better. Each condition is read against "
+            "its own ranks."
         ),
     }
 
 
 def render_failure_rank_matrix(
-    report: Mapping[str, Any],
-    ranks_by_clip: Mapping[str, Sequence[int]],
+    reports: Mapping[str, Mapping[str, Any]],
+    ranks_by_system: Mapping[str, Mapping[str, Sequence[int]]],
     out: Path,
 ) -> dict[str, Any] | None:
     """Which failure category sits at which depth of the ranking.
@@ -1029,74 +1116,103 @@ def render_failure_rank_matrix(
     confusion matrix, because nothing here is classified, but the question a
     confusion matrix answers is the same one: which mistake is made where.
     A failure at rank 11 is a different problem from a failure at rank 900.
+
+    One row of panels per condition, and the condition is on the picture. The
+    ranks a report's categories are placed against are that report's own
+    system's ranks: the mean rank of a category is a statement about the
+    system that produced the category, and placing it in a bucket using
+    another system's ranks would describe a ranking that never happened.
     """
     plt = setup_plotting()
-    counts = report.get("category_counts") or {}
-    if not counts or not ranks_by_clip:
+    drawn: list[tuple[str, Mapping[str, Any]]] = []
+    for report in reports.values():
+        counts = report.get("category_counts") or {}
+        if not counts:
+            continue
+        system = str(report.get("system") or "unknown")
+        if not ranks_by_system.get(system):
+            logger.warning("No ranks for %s; the failure matrix skips it.", system)
+            continue
+        drawn.append((system, report))
+    if not drawn:
         logger.warning("No failure categories or no ranks for the failure matrix.")
         return None
 
-    mean_rank_by_category = report.get("mean_rank_by_category") or {}
-    categories = list(counts)
+    widest = max(len(report.get("category_counts") or {}) for _, report in drawn)
+    figure, axes = plt.subplots(
+        len(drawn),
+        2,
+        figsize=(11.0, (0.6 * widest + 2.4) * len(drawn)),
+        squeeze=False,
+    )
     buckets = RANK_BUCKETS
     edges = [b[1] for b in buckets]
+    summary: dict[str, Any] = {}
 
-    # The report gives one mean rank per category. Placing a category in a
-    # bucket by its mean is a summary of the category, not a count of
-    # individual failures, and the dataset says so.
-    matrix = np.zeros((len(categories), len(buckets)), dtype=float)
-    for row, category in enumerate(categories):
-        mean_rank = mean_rank_by_category.get(category)
-        if mean_rank is None:
-            continue
-        bucket = _bucket_index(float(mean_rank), edges)
-        matrix[row, bucket] = counts[category]
+    for row, (system, report) in enumerate(drawn):
+        counts = report.get("category_counts") or {}
+        mean_rank_by_category = report.get("mean_rank_by_category") or {}
+        categories = list(counts)
+        label = _system_label(system)
 
-    figure, axes = plt.subplots(1, 2, figsize=(11.0, 0.6 * len(categories) + 2.4))
+        # The report gives one mean rank per category. Placing a category in a
+        # bucket by its mean is a summary of the category, not a count of
+        # individual failures, and the dataset says so.
+        matrix = np.zeros((len(categories), len(buckets)), dtype=float)
+        for index, category in enumerate(categories):
+            mean_rank = mean_rank_by_category.get(category)
+            if mean_rank is None:
+                continue
+            bucket = _bucket_index(float(mean_rank), edges)
+            matrix[index, bucket] = counts[category]
 
-    image = axes[0].imshow(matrix, cmap="Blues", aspect="auto")
-    axes[0].set_xticks(range(len(buckets)))
-    axes[0].set_xticklabels([b[0] for b in buckets], rotation=30, ha="right")
-    axes[0].set_yticks(range(len(categories)))
-    axes[0].set_yticklabels([c.replace("_", " ") for c in categories])
-    axes[0].set_title("Failure category by rank depth")
-    figure.colorbar(image, ax=axes[0], fraction=0.046)
+        image = axes[row][0].imshow(matrix, cmap="Blues", aspect="auto")
+        axes[row][0].set_xticks(range(len(buckets)))
+        axes[row][0].set_xticklabels([b[0] for b in buckets], rotation=30, ha="right")
+        axes[row][0].set_yticks(range(len(categories)))
+        axes[row][0].set_yticklabels([c.replace("_", " ") for c in categories])
+        axes[row][0].set_title(f"{label}\nFailure category by rank depth")
+        figure.colorbar(image, ax=axes[row][0], fraction=0.046)
 
-    ordered = sorted(
-        ((c, mean_rank_by_category.get(c, float("nan"))) for c in categories),
-        key=lambda kv: (kv[1] != kv[1], kv[1]),
-    )
-    axes[1].barh(
-        range(len(ordered)),
-        [r for _, r in ordered],
-        color=PALETTE[0],
-        alpha=0.85,
-    )
-    axes[1].set_yticks(range(len(ordered)))
-    axes[1].set_yticklabels([c.replace("_", " ") for c, _ in ordered], fontsize=8)
-    axes[1].invert_yaxis()
-    axes[1].set_xlabel("Mean rank of the target")
-    axes[1].set_title("How deep the failures are")
+        ordered = sorted(
+            ((c, mean_rank_by_category.get(c, float("nan"))) for c in categories),
+            key=lambda kv: (kv[1] != kv[1], kv[1]),
+        )
+        axes[row][1].barh(
+            range(len(ordered)),
+            [r for _, r in ordered],
+            color=PALETTE[row % len(PALETTE)],
+            alpha=0.85,
+        )
+        axes[row][1].set_yticks(range(len(ordered)))
+        axes[row][1].set_yticklabels([c.replace("_", " ") for c, _ in ordered], fontsize=8)
+        axes[row][1].invert_yaxis()
+        axes[row][1].set_xlabel("Mean rank of the target")
+        axes[row][1].set_title(f"{label}\nHow deep the failures are")
+
+        summary[system] = {
+            "system": system,
+            "categories": categories,
+            "buckets": [b[0] for b in buckets],
+            "matrix": {
+                category: {
+                    buckets[b][0]: float(matrix[index, b]) for b in range(len(buckets))
+                }
+                for index, category in enumerate(categories)
+            },
+            "mean_rank_by_category": mean_rank_by_category,
+        }
 
     figure.savefig(out, bbox_inches="tight")
     plt.close(figure)
     logger.info("Wrote %s", out)
     return {
         "figure": out.name,
-        "categories": categories,
-        "buckets": [b[0] for b in buckets],
-        "matrix": {
-            category: {
-                buckets[b][0]: float(matrix[row, b])
-                for b in range(len(buckets))
-            }
-            for row, category in enumerate(categories)
-        },
-        "mean_rank_by_category": mean_rank_by_category,
+        "systems": summary,
         "note": (
             "Each category is placed in the bucket that holds its mean rank, "
             "so a cell holds the category's failure count, not the count of "
-            "failures that happened at that depth."
+            "failures that happened at that depth. One row per condition."
         ),
     }
 
@@ -1176,6 +1292,17 @@ RANK_BUCKETS: tuple[tuple[str, tuple[float, float]], ...] = (
 RECALL_CURVE_KS: tuple[int, ...] = (1, 2, 3, 5, 10, 20, 30, 50, 100, 200, 500, 1000)
 
 
+def _system_label(system: str) -> str:
+    """A short, readable name for a retrieval system.
+
+    The systems are named after the model, the condition and the retriever
+    (``gemma4_e2b_zero_shot_dense``). On a picture the model prefix is the
+    same on every panel and carries no information, so what is left names the
+    condition and the retriever, which is what the reader is looking at.
+    """
+    return system.replace("gemma4_e2b_", "")
+
+
 def _bucket_index(rank: float, edges: Sequence[tuple[float, float]]) -> int:
     """The bucket a rank falls in, given the bucket edges."""
     for index, (low, high) in enumerate(edges):
@@ -1201,14 +1328,22 @@ def _histogram(values: Sequence[float], bins: int = 30) -> dict[str, list[float]
 
 
 def _running_mean(values: Sequence[float], window: int) -> list[float]:
-    """A simple moving average, used to make the loss curve readable."""
+    """A simple moving average, used to make the loss curve readable.
+
+    The mean at each point is taken over the part of the window that
+    overlaps the data, not over the whole window. Dividing the sum by the
+    full window at the ends would shrink the first and the last values
+    towards zero, which puts a spike at each end of the smoothed curve that
+    says nothing about the run.
+    """
     array = np.asarray(list(values), dtype=float)
     if array.size == 0 or window <= 1:
         return array.tolist()
     window = min(window, array.size)
-    kernel = np.ones(window) / window
-    smoothed = np.convolve(array, kernel, mode="same")
-    return smoothed.tolist()
+    kernel = np.ones(window)
+    totals = np.convolve(array, kernel, mode="same")
+    counts = np.convolve(np.ones_like(array), kernel, mode="same")
+    return (totals / counts).tolist()
 
 
 def _spearman(first: Sequence[float], second: Sequence[float]) -> float:

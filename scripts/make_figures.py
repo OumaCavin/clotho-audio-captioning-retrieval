@@ -147,11 +147,28 @@ def collect_artefacts(
 ) -> Artefacts:
     """Gather the artefacts from one or more result directories."""
     artefacts = Artefacts()
+    directories = [Path(directory) for directory in directories]
+
+    # The retrieval summary is one artefact and it lives at the root of the
+    # results tree. The per-condition directories never hold one, so the miss
+    # is recorded once rather than once per directory: a manifest that lists
+    # files the project never produces as missing sends the reader looking
+    # for something that was never supposed to be there.
+    summary_path = directories[0] / "retrieval_summary.json" if directories else None
     for directory in directories:
-        directory = Path(directory)
-        summary = _load(directory / "retrieval_summary.json")
-        if artefacts.note(directory / "retrieval_summary.json", summary):
-            artefacts.summary = summary
+        path = directory / "retrieval_summary.json"
+        if not path.exists():
+            continue
+        payload = _load(path)
+        if artefacts.note(path, payload):
+            artefacts.summary = payload
+            summary_path = path
+            break
+    if artefacts.summary is None and summary_path is not None:
+        logger.warning("Not found, skipping: %s", summary_path)
+        artefacts.missing.append(str(summary_path))
+
+    for directory in directories:
         for path in sorted(directory.glob("captions_*.json")):
             payload = _load(path)
             if artefacts.note(path, payload) and payload is not None:
@@ -180,11 +197,22 @@ def collect_artefacts(
             payload = _load(path)
             if artefacts.note(path, payload) and payload is not None:
                 artefacts.cost_reports.setdefault(path.name, payload)
+
+    # The training history is one artefact as well, and it is looked for in
+    # one place: the run directory the fine-tune stage writes into.
     for directory in training_directories:
         path = Path(directory) / "training_history.json"
+        if not path.exists():
+            continue
         payload = _load(path)
-        if artefacts.note(path, payload) and payload is not None:
+        if artefacts.note(path, payload):
             artefacts.training_history = payload
+            break
+    else:
+        if training_directories:
+            missing = Path(training_directories[0]) / "training_history.json"
+            logger.warning("Not found, skipping: %s", missing)
+            artefacts.missing.append(str(missing))
     return artefacts
 
 
@@ -201,18 +229,30 @@ def ranks_by_system(artefacts: Artefacts) -> dict[str, list[int]]:
     return collected
 
 
-def clip_ranks_by_clip(artefacts: Artefacts) -> dict[str, list[int]]:
-    """The ranks of the primary system, grouped by source clip.
+def condition_of_system(system: str) -> str:
+    """The condition a retrieval system belongs to.
+
+    The systems are named after the model, the condition and the retriever
+    (``gemma4_e2b_zero_shot_dense``), so the condition is the part between
+    the model prefix and the retriever. Every comparison in the report is
+    between the two conditions, so the figure code needs to be able to tell
+    them apart.
+    """
+    name = system.replace("gemma4_e2b_", "")
+    for condition in ("fine_tuned", "zero_shot"):
+        if name.startswith(condition):
+            return condition
+    return name
+
+
+def per_clip_ranks(artefacts: Artefacts) -> dict[str, dict[str, list[int]]]:
+    """The ranks of every system, grouped by the clip the query came from.
 
     Clotho gives five captions per clip, so a clip contributes five queries
     and therefore five ranks. Grouping by clip is what makes a per-clip
     statistic comparable with a per-clip caption metric.
-
-    The caption-quality figure compares one caption metric against one rank,
-    so both sides have to come from the same system. The system with the
-    most clips is used, which is the caption-based one the report is about.
     """
-    best: dict[str, list[int]] = {}
+    collected: dict[str, dict[str, list[int]]] = {}
     for run in artefacts.retrieval_runs.values():
         ranks = run.get("ranks")
         clips = run.get("query_clip_ids")
@@ -225,25 +265,50 @@ def clip_ranks_by_clip(artefacts: Artefacts) -> dict[str, list[int]]:
             per_clip: dict[str, list[int]] = {}
             for clip, rank in zip(query_ids, values, strict=False):
                 per_clip.setdefault(str(clip), []).append(int(rank))
-            if len(per_clip) > len(best):
-                best = per_clip
-    return best
+            collected.setdefault(str(system), per_clip)
+    return collected
 
 
-def per_clip_caption_metrics(artefacts: Artefacts) -> dict[str, dict[str, float]]:
-    """The per-clip caption metrics of the fine-tuned condition, if present."""
-    for condition in ("fine_tuned", "zero_shot"):
-        payload = artefacts.caption_metrics.get(condition)
-        if not payload:
+def ranks_by_condition(artefacts: Artefacts) -> dict[str, dict[str, list[int]]]:
+    """The per-clip ranks of the caption-based retriever of each condition.
+
+    The dense retriever over the generated captions is the system the report
+    is about, so the ranks that go beside a condition's caption quality are
+    that condition's dense ranks and no other's. The oracle over the human
+    captions is not a candidate: it answers a different question and its
+    ranks would say nothing about the captions.
+    """
+    by_condition: dict[str, dict[str, list[int]]] = {}
+    for system, per_clip in per_clip_ranks(artefacts).items():
+        if not system.endswith("_dense"):
             continue
+        by_condition.setdefault(condition_of_system(system), per_clip)
+    return by_condition
+
+
+def per_clip_caption_metrics(
+    artefacts: Artefacts,
+) -> dict[str, dict[str, dict[str, float]]]:
+    """The per-clip caption metrics of each condition."""
+    collected: dict[str, dict[str, dict[str, float]]] = {}
+    for condition, payload in artefacts.caption_metrics.items():
         per_clip = payload.get("per_clip")
-        if isinstance(per_clip, Mapping) and per_clip:
-            return {
-                str(clip): {str(k): float(v) for k, v in row.items()}
-                for clip, row in per_clip.items()
-                if isinstance(row, Mapping)
-            }
-    return {}
+        if not isinstance(per_clip, Mapping) or not per_clip:
+            continue
+        rows: dict[str, dict[str, float]] = {}
+        for clip, row in per_clip.items():
+            if not isinstance(row, Mapping):
+                continue
+            values: dict[str, float] = {}
+            for key, value in row.items():
+                try:
+                    values[str(key)] = float(value)
+                except (TypeError, ValueError):
+                    continue
+            rows[str(clip)] = values
+        if rows:
+            collected[condition] = rows
+    return collected
 
 
 def _write_figure(
@@ -286,16 +351,15 @@ def build_figures(artefacts: Artefacts, out: Path) -> list[str]:
         )
 
     if artefacts.failure_reports:
-        # The primary report keeps the plain name, so the figure the report
-        # refers to is always at a known path; the others are kept beside it.
-        for index, (system, report) in enumerate(sorted(artefacts.failure_reports.items())):
-            name = "failure_modes.png" if index == 0 else f"failure_modes_{system}.png"
-            _write_figure(
-                name,
-                render_failure_modes(report, out / name),
-                out,
-                written,
-            )
+        # One figure per question, with one labelled row per condition inside
+        # it. The figure names its own conditions, so its identity does not
+        # depend on which condition happened to sort first.
+        _write_figure(
+            "failure_modes.png",
+            render_failure_modes(artefacts.failure_reports, out / "failure_modes.png"),
+            out,
+            written,
+        )
         _write_figure(
             "score_distribution.png",
             render_score_distribution(
@@ -345,23 +409,23 @@ def build_figures(artefacts: Artefacts, out: Path) -> list[str]:
         )
 
     quality = per_clip_caption_metrics(artefacts)
-    per_clip = clip_ranks_by_clip(artefacts)
-    if quality and per_clip:
+    condition_ranks = ranks_by_condition(artefacts)
+    if quality and condition_ranks:
         _write_figure(
             "caption_quality_vs_rank.png",
             render_caption_quality_vs_rank(
-                quality, per_clip, out / "caption_quality_vs_rank.png"
+                quality, condition_ranks, out / "caption_quality_vs_rank.png"
             ),
             out,
             written,
         )
 
-    if artefacts.failure_reports and per_clip:
-        report = artefacts.failure_reports[sorted(artefacts.failure_reports)[0]]
+    system_ranks = per_clip_ranks(artefacts)
+    if artefacts.failure_reports and system_ranks:
         _write_figure(
             "failure_rank_matrix.png",
             render_failure_rank_matrix(
-                report, per_clip, out / "failure_rank_matrix.png"
+                artefacts.failure_reports, system_ranks, out / "failure_rank_matrix.png"
             ),
             out,
             written,

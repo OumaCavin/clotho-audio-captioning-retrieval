@@ -585,11 +585,10 @@ def test_the_manifest_records_the_figures_that_were_considered_and_not_produced(
 def test_the_manifest_records_the_artefacts_it_looked_for_and_did_not_find(
     figures_script, tmp_path,
 ):
-    """A directory that was searched but holds nothing is named in the manifest.
+    """The manifest is the record of what the figures were built from.
 
-    The manifest is the record of what the figures were built from, so the
-    artefacts that were looked for and not found belong in it as much as
-    the ones that were read.
+    The artefacts that were looked for and not found belong in it as much
+    as the ones that were read.
     """
     results = tmp_path / "results"
     training = tmp_path / "runs"
@@ -600,10 +599,83 @@ def test_the_manifest_records_the_artefacts_it_looked_for_and_did_not_find(
 
     artefacts = figures_script.collect_artefacts([results, empty], [training])
     manifest = figures_script.build_manifest(artefacts, [])
-    missing = manifest["artefacts_missing"]
-    assert missing == [str(empty / "retrieval_summary.json")]
+    # The retrieval summary is one artefact and it was found, so nothing is
+    # missing. A per-condition directory that holds no summary is not a
+    # missing summary: the project never puts one there.
+    assert manifest["artefacts_missing"] == []
     # Everything that was found is named as a source.
     assert str(results / "retrieval_summary.json") in manifest["artefacts_read"]
+
+
+def test_a_summary_that_is_nowhere_is_recorded_once_and_not_once_per_directory(
+    figures_script, tmp_path,
+):
+    """The retrieval summary lives at the root of the results tree.
+
+    A manifest that lists it as missing in every directory sends the reader
+    looking for something the project never puts there, and a manifest that
+    lists it once tells the reader exactly where it was looked for.
+    """
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+
+    artefacts = figures_script.collect_artefacts([first, second], [])
+
+    assert artefacts.missing == [str(first / "retrieval_summary.json")]
+
+
+def test_the_training_history_is_looked_for_in_one_place(
+    figures_script, tmp_path,
+):
+    """The training history is one artefact as well.
+
+    It is written by the fine-tune stage into the run directory, so a second
+    run directory that holds none of it is not a missing training history.
+    """
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+    other = tmp_path / "other_runs"
+    other.mkdir()
+
+    artefacts = figures_script.collect_artefacts([results], [training, other])
+
+    assert artefacts.training_history is not None
+    assert not [
+        path for path in artefacts.missing if path.endswith("training_history.json")
+    ]
+
+
+def test_each_condition_is_paired_with_its_own_ranks(figures_script, tmp_path):
+    """A condition's captions are read against that condition's ranks.
+
+    Reading the fine-tuned captions against the zero-shot ranks would answer
+    a question nobody asked, and would answer it wrongly.
+    """
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_artefacts(results, training)
+
+    artefacts = figures_script.collect_artefacts([results], [training])
+    by_condition = figures_script.ranks_by_condition(artefacts)
+
+    assert set(by_condition) == {"zero_shot", "fine_tuned"}
+    assert by_condition["zero_shot"] is not by_condition["fine_tuned"]
+
+
+def test_the_condition_of_a_system_is_the_middle_of_its_name(figures_script):
+    """The systems are named after the model, the condition and the retriever."""
+    assert figures_script.condition_of_system("gemma4_e2b_zero_shot_dense") == (
+        "zero_shot"
+    )
+    assert figures_script.condition_of_system("gemma4_e2b_fine_tuned_dense") == (
+        "fine_tuned"
+    )
+    # A name that does not follow the convention keeps its own name rather
+    # than being cut in half.
+    assert figures_script.condition_of_system("gemma4_e2b_oracle") == "oracle"
 
 
 def test_the_condition_is_read_from_the_artefact_file_name(figures_script):
