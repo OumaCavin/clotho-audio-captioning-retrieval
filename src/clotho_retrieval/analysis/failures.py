@@ -50,6 +50,14 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+#: How many bins the score-margin distribution is cut into.
+#:
+#: The margin is measured in similarity units, and those units are not
+#: comparable between systems, so the edges are computed per system and stored
+#: with the counts. Forty bins is enough to show the shape and few enough that
+#: the artefact stays small.
+MARGIN_BINS = 40
+
 
 class FailureCategory(str, Enum):
     """Named retrieval failure modes."""
@@ -166,6 +174,8 @@ class FailureReport:
     #: Mean score margin between the target and the top distractor.
     mean_margin_failures: float = 0.0
     mean_margin_successes: float = 0.0
+    #: The distribution of the score margin over every query.
+    score_margin: dict[str, Any] = field(default_factory=dict)
     #: Fraction of failures where a lexical baseline would have succeeded.
     lexical_rescue_rate: float = 0.0
 
@@ -180,6 +190,7 @@ class FailureReport:
             "mean_rank_by_category": self.mean_rank_by_category,
             "mean_margin_failures": self.mean_margin_failures,
             "mean_margin_successes": self.mean_margin_successes,
+            "score_margin": self.score_margin,
             "lexical_rescue_rate": self.lexical_rescue_rate,
             "examples": [e.to_dict() for e in self.examples],
         }
@@ -346,6 +357,11 @@ def analyse_failures(
         examples.extend(items[:max_examples])
 
     shares = {k: v / max(n_failures, 1) for k, v in counts.items()}
+    margin_distribution: dict[str, Any] = {}
+    if similarities is not None:
+        margin_distribution = score_margin_distribution(
+            similarities, query_clip_ids, clip_ids
+        )
     return FailureReport(
         system=system,
         n_queries=n_queries,
@@ -359,8 +375,84 @@ def analyse_failures(
         },
         mean_margin_failures=float(np.mean(failure_margins)) if failure_margins else 0.0,
         mean_margin_successes=float(np.mean(success_margins)) if success_margins else 0.0,
+        score_margin=margin_distribution,
         lexical_rescue_rate=lexical_rescues / max(n_failures, 1),
     )
+
+
+def score_margin_distribution(
+    similarities: np.ndarray,
+    query_clip_ids: Sequence[str],
+    clip_ids: Sequence[str],
+    bins: int = MARGIN_BINS,
+) -> dict[str, Any]:
+    """The distribution of the score margin, over every query.
+
+    The margin is the score of the best competing clip minus the score of the
+    correct clip. It is positive when another clip beat the correct one and
+    negative when the correct one won outright. This is the same definition
+    the per-example margin uses, and for a failure the two agree exactly,
+    because a failed query's top-scoring clip is a competitor. Extending it
+    to the queries that succeeded is what makes the shape describe every
+    query rather than only the ones that went wrong.
+
+    The three shares recorded here are the useful ones:
+
+    ``share_correct_clip_won_outright``
+        The correct clip scored strictly higher than every other clip. This is
+        exactly recall at 1 as the metrics compute it, because a rank of one
+        requires the correct clip to beat every competitor outright: a tie
+        counts against the target.
+    ``share_correct_clip_tied_at_top``
+        The correct clip tied for the top score. A tie is not a rank of 1, so
+        these queries are not successes, but the correct clip was not beaten
+        either.
+    ``share_distractor_won``
+        Some other clip scored strictly higher than the correct clip. These
+        are the queries the retrieval stage got wrong.
+
+    The bins are computed per system. Similarity units are not comparable
+    between systems, a cosine score and a BM25 score are not the same scale,
+    so one shared axis would make one system's distribution look narrow and
+    another's wide for a reason that has nothing to do with either.
+    """
+    if similarities.size == 0:
+        return {}
+    position = {clip: index for index, clip in enumerate(clip_ids)}
+    n_gallery = int(similarities.shape[1])
+    margins = np.zeros(similarities.shape[0], dtype=float)
+    for index, clip in enumerate(query_clip_ids):
+        target = position.get(clip)
+        if target is None or n_gallery < 2:
+            # Without a second clip there is nothing to compete with, and the
+            # margin would be a comparison against nothing.
+            continue
+        row = similarities[index].copy()
+        row[target] = -np.inf
+        margins[index] = float(row.max()) - float(similarities[index, target])
+
+    low = float(margins.min())
+    high = float(margins.max())
+    if high <= low:
+        # Every query has the same margin, and zero-width bins would raise.
+        high = low + 1.0
+    counts, edges = np.histogram(margins, bins=np.linspace(low, high, bins + 1))
+    return {
+        "definition": (
+            "score of the best competing clip minus the score of the correct "
+            "clip, for every query; positive means another clip won"
+        ),
+        "n_queries": int(margins.size),
+        "edges": edges.tolist(),
+        "counts": counts.tolist(),
+        "share_correct_clip_won_outright": float(np.mean(margins < 0.0)),
+        "share_correct_clip_tied_at_top": float(np.mean(margins == 0.0)),
+        "share_distractor_won": float(np.mean(margins > 0.0)),
+        "median": float(np.median(margins)),
+        "mean": float(np.mean(margins)),
+        "min": low,
+        "max": high,
+    }
 
 
 def _collect_examples(

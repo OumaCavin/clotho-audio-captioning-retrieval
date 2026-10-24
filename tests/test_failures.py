@@ -8,16 +8,20 @@ signal that should produce it.
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from clotho_retrieval.analysis.failures import (
     FailureCategory,
     FailureReport,
+    analyse_failures,
     caption_specificity,
     categorise_failure,
     failure_report,
     markdown_failure_table,
+    score_margin_distribution,
     top_failure_categories,
 )
+from clotho_retrieval.metrics.retrieval_metrics import ranks_for_queries
 
 
 def test_generic_captions_have_low_specificity() -> None:
@@ -167,3 +171,137 @@ def test_top_failure_categories_are_ordered_by_share() -> None:
     assert len(top) <= 3
     shares = [share for _, share in top]
     assert shares == sorted(shares, reverse=True)
+
+
+# -- the score margin --------------------------------------------------------
+def _margin_of(similarities: np.ndarray, target: int = 0) -> dict:
+    """The margin distribution for one query against a small gallery."""
+    clip_ids = [f"clip{i}" for i in range(similarities.shape[1])]
+    return score_margin_distribution(
+        similarities, [f"clip{target}"], clip_ids
+    )
+
+
+def test_the_margin_is_negative_when_the_correct_clip_won() -> None:
+    """The correct clip beat every competitor, so the margin is negative."""
+    distribution = _margin_of(np.asarray([[0.9, 0.4, 0.1]]))
+    assert distribution["share_correct_clip_won_outright"] == 1.0
+    assert distribution["mean"] < 0.0
+
+
+def test_the_margin_is_positive_when_another_clip_won() -> None:
+    """A competitor beat the correct clip, so the margin is positive."""
+    distribution = _margin_of(np.asarray([[0.2, 0.8, 0.1]]))
+    assert distribution["share_distractor_won"] == 1.0
+    assert distribution["mean"] > 0.0
+
+
+def test_the_margin_is_zero_on_a_tie() -> None:
+    """A tie is not a win, so the margin is zero and not negative."""
+    distribution = _margin_of(np.asarray([[0.7, 0.7, 0.1]]))
+    assert distribution["share_correct_clip_tied_at_top"] == 1.0
+    assert distribution["mean"] == 0.0
+
+
+def test_winning_outright_is_exactly_recall_at_one() -> None:
+    """The share of queries the correct clip beat outright is recall at 1.
+
+    A rank of one needs the correct clip to score strictly higher than every
+    other clip, because a tie counts against the target. That is precisely the
+    condition the negative margin records, so the two have to agree.
+    """
+    similarities = np.asarray(
+        [
+            [0.9, 0.4, 0.1],  # won outright
+            [0.2, 0.8, 0.1],  # beaten
+            [0.7, 0.7, 0.1],  # tied
+            [0.6, 0.3, 0.2],  # won outright
+            [0.1, 0.5, 0.9],  # beaten
+        ]
+    )
+    targets = [0, 0, 0, 0, 0]
+    ranks = ranks_for_queries(similarities, targets)
+    recall_at_one = float(np.mean(ranks == 1))
+
+    clip_ids = ["clip0", "clip1", "clip2"]
+    distribution = score_margin_distribution(
+        similarities, ["clip0"] * 5, clip_ids
+    )
+    assert distribution["share_correct_clip_won_outright"] == recall_at_one
+    assert recall_at_one == 0.4
+
+
+def test_the_three_shares_add_up_to_one() -> None:
+    """A query is either a win, a tie or a loss, and the shares must say so."""
+    similarities = np.asarray([[0.9, 0.4], [0.2, 0.8], [0.7, 0.7]])
+    distribution = score_margin_distribution(
+        similarities, ["clip0", "clip0", "clip0"], ["clip0", "clip1"]
+    )
+    total = (
+        distribution["share_correct_clip_won_outright"]
+        + distribution["share_correct_clip_tied_at_top"]
+        + distribution["share_distractor_won"]
+    )
+    assert total == pytest.approx(1.0)
+
+
+def test_the_margin_agrees_with_the_per_example_margin_on_a_failure() -> None:
+    """For a failed query the two margins are the same number.
+
+    The per-example margin is how much the wrong clip won by, and the
+    distribution's margin is how much the best competitor won by. A failed
+    query's top-scoring clip is a competitor, so the two agree, and the report
+    does not end up with two different quantities under one name.
+    """
+    similarities = np.asarray([[0.2, 0.8, 0.1], [0.9, 0.4, 0.1], [0.3, 0.6, 0.2]])
+    clip_ids = ["clip0", "clip1", "clip2"]
+    captions = {name: f"A caption describing {name}." for name in clip_ids}
+    report = analyse_failures(
+        np.asarray([2, 1, 3]),
+        ["clip0", "clip0", "clip0"],
+        ["a query", "a query", "a query"],
+        captions,
+        clip_ids,
+        similarities=similarities,
+        failure_threshold=1,
+    )
+    distribution = report.score_margin
+    assert distribution["share_distractor_won"] == pytest.approx(2 / 3)
+    assert distribution["share_correct_clip_won_outright"] == pytest.approx(1 / 3)
+
+    # The failure margins and the distribution margins describe the same thing.
+    failure_margins = sorted(example.margin for example in report.examples)
+    assert failure_margins == sorted(
+        [
+            0.8 - 0.2,  # the first query lost to clip1 by 0.6
+            0.6 - 0.3,  # the third query lost to clip1 by 0.3
+        ]
+    )
+
+
+def test_the_failure_report_carries_the_distribution() -> None:
+    """The distribution has to survive into the artefact the figures read."""
+    similarities = np.asarray([[0.9, 0.4, 0.1], [0.2, 0.8, 0.1]])
+    clip_ids = ["clip0", "clip1", "clip2"]
+    captions = {name: f"A caption describing {name}." for name in clip_ids}
+    report = analyse_failures(
+        np.asarray([1, 2]),
+        ["clip0", "clip0"],
+        ["a query", "a query"],
+        captions,
+        clip_ids,
+        similarities=similarities,
+        failure_threshold=1,
+    )
+    payload = report.to_dict()
+    assert payload["score_margin"]["n_queries"] == 2
+    assert len(payload["score_margin"]["edges"]) == len(
+        payload["score_margin"]["counts"]
+    ) + 1
+    assert sum(payload["score_margin"]["counts"]) == 2
+
+
+def test_a_report_without_similarities_carries_no_distribution() -> None:
+    """Without the similarity matrix there is no margin to report."""
+    report = _report_for([1, 40, 700, 3])
+    assert report.score_margin == {}
