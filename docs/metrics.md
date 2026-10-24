@@ -45,7 +45,7 @@ MRR = (1/Q) * sum_i [ 1/rank_i ]
 
 Uncapped, so a single rank-1 retrieval on a hard query contributes a lot.
 
-### Tie-breaking is optimistic, and deliberately so
+### Tie-breaking is pessimistic, and deliberately so
 
 Floating-point similarities produce exact ties far more often than intuition
 suggests, especially with normalised sentence embeddings where many caption pairs
@@ -56,13 +56,15 @@ at or above the target:
 rank = np.sum(similarities >= target_scores[:, None], axis=1)
 ```
 
-A tied distractor is therefore counted as being ranked *ahead* of the target,
-which is the optimistic convention. It is stable and reproducible; the
+A tied distractor is therefore counted as being ranked *ahead* of the target: a
+caption that scores identically against two clips does not earn a rank of one.
+That is the pessimistic convention. It is stable and reproducible; the
 alternative, using an argsort, would resolve identical scores differently on
 different machines and turn a rounding artefact into a reported difference.
 
-The cost is that reported recall is a slight upper bound. That is preferable to
-the alternative, which would be an unreproducible number.
+The cost is that reported recall is a slight *lower* bound relative to the
+convention that awards rank one to a tied target. That is preferable to the
+alternative, which would be an unreproducible number.
 
 ### File-level vs query-level reporting
 
