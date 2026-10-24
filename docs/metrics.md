@@ -188,9 +188,13 @@ SPICE shells out to a Java parser. Without a JDK it is skipped with a warning
 rather than failing the run, because a missing optional metric should not
 discard an otherwise complete evaluation.
 
-`check_spice_prerequisites()` verifies more than the presence of a `java`
-executable: it runs `java -version` and reports a failure to execute it, which is
-a distinct problem from the binary being absent.
+`check_spice_prerequisites()` answers that question through
+`clotho_retrieval.metrics.java_runtime`, which asks the metric library's own
+check rather than parsing a version string here. The library accepts a JVM
+whose major version is between 8 and 13, and it knows both version schemes,
+the `1.8` one of Java 8 and the `11` one of every release after it. The
+setup script asks the same module, so the runtime it installs and the runtime
+the metric stage accepts cannot be two different things.
 
 ### Out-of-range scores are flagged, not suppressed
 

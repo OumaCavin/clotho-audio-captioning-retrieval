@@ -78,11 +78,12 @@ The order of the steps in that case is in
 | 3 | Finds the repository and links `data`, `results`, `runs`, `figures` and `logs` into scratch |
 | 4 | Creates the `clotho_retrieval` conda environment under scratch with Python 3.12 |
 | 5 | Installs the dependency stack, caps pyarrow below the release that refuses numpy 1, classifies the dependency conflicts, proves the metric stack imports and proves the Gemma 4 processor can be built |
-| 6 | Writes `chui_env.sh`, which redirects every cache into scratch, puts the environment's `bin` directory on `PATH` and carries the proxy settings of the login node |
-| 7 | Verifies the install on a compute node through `srun` |
-| 8 | Fetches the Clotho v2.1 dataset, about 7 GiB, on the node the script runs on, and checks that the captions parse |
-| 9 | Fetches the model weights, about 14 GB, from the Hub on the node the script runs on; it does not install an upload |
-| 10 | Runs the test suite and the linter, then prints the usage banner |
+| 6 | Finds a Java runtime the metric library accepts, installs one if the node has none, and fetches the PTB tokenizer, the METEOR jar and the SPICE parser |
+| 7 | Writes `chui_env.sh`, which redirects every cache into scratch, puts the environment's `bin` directory on `PATH` and carries the proxy settings of the login node and the Java runtime |
+| 8 | Verifies the install on a compute node through `srun` |
+| 9 | Fetches the Clotho v2.1 dataset, about 7 GiB, on the node the script runs on, and checks that the captions parse |
+| 10 | Fetches the model weights, about 14 GB, from the Hub on the node the script runs on; it does not install an upload |
+| 11 | Runs the test suite and the linter, then prints the usage banner |
 
 Useful flags:
 
@@ -1497,26 +1498,104 @@ To use the full four days of the partition:
 sbatch --time=4-00:00:00 run_pipeline_chui.sh
 ```
 
-## SPICE and Java
+## The Java runtime and the metric jars
 
-SPICE shells out to the Stanford Scene Graph parser and needs a Java 8 to 13
-runtime. The metric is skipped and recorded as skipped when there is no JVM,
-which is the right behaviour: a missing SPICE score is visible in the
-results file, whereas a silently substituted SPIDEr-FL score is a different
-quantity on a different scale.
+Three of the captioning metrics are Java programs: METEOR and SPICE shell out
+to Java, and so does the Stanford PTB tokeniser that the published Clotho
+captioning numbers were produced with. Without a usable JVM the captioning
+stage still runs, but it scores on whitespace tokenisation, which is not the
+convention the literature used, and METEOR and SPICE are recorded as skipped
+with the reason.
 
-To enable it, load a Java module and point `AAC_METRICS_JAVA_PATH` at the
-executable:
+A missing SPICE score is visible in the results file, whereas a silently
+substituted SPIDEr-FL score is a different quantity on a different scale. The
+skipped outcome is the right one, and it is the one the run falls back to.
+
+### Which runtime counts as usable
+
+`aac-metrics` refuses a JVM whose major version is outside 8 to 13, because
+the Stanford Scene Graph Parser that SPICE uses fails on a newer one. It knows
+both version schemes, the `1.8` one of Java 8 and the `11` one of every
+release after it, so it can make that judgement on its own.
+
+`setup_chui.sh` does not define a second version of that rule. It calls
+`scripts/resolve_java.py`, which asks the library through the library's own
+check, and the script and the metric stage therefore cannot disagree about
+what a usable runtime is. Both of them go through
+`clotho_retrieval.metrics.java_runtime`, which is the one place the rule
+lives.
+
+The library's own module is reached even when the library as a whole cannot
+be imported. Its package init pulls in torch, transformers,
+sentence_transformers and msclap, and one of those failing is a problem for
+the captioning scores but not for the question of which Java runtime is
+usable, so the module that holds the answer is loaded from the installed file
+when the package import fails.
+
+The candidates are tried in this order:
+
+1. the executable named by `AAC_METRICS_JAVA_PATH`, so an operator who has
+   loaded a Java module keeps it;
+2. `java` on `PATH`;
+3. `bin/java` in the conda environment that the setup script created.
+
+The resolver prints the path of the first candidate the library accepts on
+the first line and the JDK home it belongs to on the second. Its exit status
+is zero when a runtime was found, one when none was, and two when the metric
+library could not be imported and so nothing could be decided.
+
+### What the setup script does
+
+On a node with no Java at all, the setup script installs one into the conda
+environment:
+
+```bash
+conda install -y -p "${CONDA_ENV_PATH}" -c conda-forge "openjdk>=8,<14"
+```
+
+The range is the metric library's own, not a preference. It is a constraint of
+the metric in the same way the `transformers` floor is a constraint of Gemma 4.
+A runtime that was already found is never installed over, because the node's
+administrator may have installed one the library is happy with.
+
+The three jars are then fetched into `AAC_METRICS_CACHE_PATH`, which
+`chui_env.sh` points at scratch, so a few hundred megabytes stay off the home
+filesystem:
+
+| Used by | Path under `AAC_METRICS_CACHE_PATH` |
+|---|---|
+| the PTB tokeniser | `aac-metrics/stanford_nlp/stanford-corenlp-3.4.1.jar` |
+| METEOR | `aac-metrics/meteor/meteor-1.5.jar` |
+| SPICE | `aac-metrics/spice/spice-1.0.jar` |
+
+They are fetched one at a time, so a download that fails costs the metric it
+belongs to and not the other two. That is the same rule the metric stage
+follows when it calls the metrics one at a time.
+
+The FENSE, BERTScore and CLAP model downloads are turned off. Those are
+gigabytes of weights for metrics this project does not report, and the compute
+nodes have no route out to the internet to fetch them later.
+
+The runtime that was found is written into `chui_env.sh` as
+`AAC_METRICS_JAVA_PATH` and `JAVA_HOME`, so the batch job scores the captions
+on the same tokenisation the setup reported.
+
+### When the automatic install does not work
+
+The conda-forge channel is not always reachable from a login node. If the
+setup script reports that it could not install a runtime, load one by hand
+and re-run the setup script, which will then find it and carry it into the
+job:
 
 ```bash
 module load applications/eng/java/...
 which java
 export AAC_METRICS_JAVA_PATH=$(which java)
+./setup_chui.sh
 ```
 
-The CoreNLP jar is downloaded into `AAC_METRICS_CACHE_PATH`, which
-`chui_env.sh` points at scratch, so a few hundred megabytes stay off the
-home filesystem.
+The resolver tries `AAC_METRICS_JAVA_PATH` first, so the runtime the operator
+named is the one the job uses.
 
 ## The model weights and the route out
 
@@ -1787,6 +1866,10 @@ possible.
 | `ModuleNotFoundError: No module named 'torchvision'` in the job log | the Gemma 4 processor imports `torchvision.transforms.v2` at module level, so `AutoProcessor` cannot build a processor without it, and transformers reports the failure one level above the cause | install it on the login node: `pip install --no-cache-dir "torchvision==0.22.1" --index-url https://download.pytorch.org/whl/cu126`; the setup script now installs it with torch and torchaudio, and the environment verifier names it |
 | `Could not import module 'Gemma4Processor'` in the job log | the same failure, named the way transformers reports it | the same fix; `scripts/verify_environment.py` imports the processor by name, so a setup run reports the missing package rather than the processor |
 | The setup stops at "the environment did not pass scripts/verify_environment.py" | a dependency conflict that is not one of the three known ones, a name the metric stack needs is missing, or a numpy and pyarrow that cannot be used together | the report names the line, the name or the pair; a new conflict means a new release changed a declaration, so look at it before accepting it |
+| METEOR and SPICE are recorded as skipped in the caption metrics file | no Java runtime the metric library accepts was found, or the jars were not fetched | re-run `./setup_chui.sh`; the skipped entries are in the results file, so nothing is silently wrong |
+| The setup script says "conda could not install a Java runtime" | the conda-forge channel was not reachable from the login node | load a Java module by hand, export `AAC_METRICS_JAVA_PATH=$(which java)` and re-run the setup script; the resolver tries that variable first |
+| The setup script says "the metric suite could not be imported, so no runtime was judged" | `aac-metrics` is not installed in the environment | re-run the install step, or check that `AAC_METRICS_CACHE_PATH` is the one the environment reads |
+| The score stage fails with a message about `aac-metrics-download` | the jars are not in the cache the job reads | fetch them on the login node: `./setup_chui.sh`, which writes them under `AAC_METRICS_CACHE_PATH` |
 | `ImportError: pyarrow requires NumPy 2.0 or newer, found 1.26.4` | pyarrow 26.0.0 refuses numpy 1 from inside its compiled module, and it says so in no metadata, so nothing warns about it at install time | the install caps pyarrow below 26.0.0; re-run `./setup_chui.sh`, and the report names the pair if it is still wrong |
 | The job dies with "Device or resource busy" | the shared-memory allocator on a shared node | `chui_env.sh` sets `TORCH_LOADER_SHM_DISABLE=1`; make sure it is sourced |
 | The download stalls at 0 bytes | the transfer was interrupted | Zenodo honours range requests, so re-running resumes rather than restarting |
