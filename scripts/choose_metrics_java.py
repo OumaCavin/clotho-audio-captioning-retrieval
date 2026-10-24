@@ -35,7 +35,6 @@ Usage::
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -43,7 +42,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from clotho_retrieval.metrics.java_runtime import choose_working_java  # noqa: E402
-from clotho_retrieval.metrics.spice_install import selftest  # noqa: E402
+from clotho_retrieval.metrics.spice_install import (  # noqa: E402
+    metric_cache_path,
+    selftest,
+)
 
 __all__ = ["main"]
 
@@ -77,7 +79,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cache_path = args.cache_path
     if not cache_path:
-        cache_path = os.environ.get("AAC_METRICS_CACHE_PATH") or str(Path.home() / ".cache")
+        # The library's own rule, written down once, so that this probe
+        # looks for the parser where the metric stage will look for it.
+        cache_path = metric_cache_path()
     launcher_dir = (
         Path(args.launcher_dir) if args.launcher_dir else Path(cache_path).parent / "bin"
     )

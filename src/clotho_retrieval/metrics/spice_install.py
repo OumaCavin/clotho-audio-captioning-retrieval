@@ -47,6 +47,7 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.request
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from zipfile import ZipFile
@@ -147,6 +148,45 @@ class InstallResult:
 def spice_directory(cache_path: str | os.PathLike[str]) -> Path:
     """The directory the reference library keeps SPICE in."""
     return Path(cache_path).expanduser().joinpath(*SPICE_SUBDIRECTORY)
+
+
+def spice_jar_path(cache_path: str | os.PathLike[str]) -> Path:
+    """The path the reference library looks the parser jar up at."""
+    return spice_directory(cache_path).joinpath(SPICE_JAR_NAME)
+
+
+def metric_cache_path(env: Mapping[str, str] | None = None) -> str:
+    """The directory the reference library looks in for its jars.
+
+    The library resolves its cache in one order: the path it is handed, then
+    ``AAC_METRICS_CACHE_PATH``, then ``~/.cache``. This is that rule, written
+    down once, so that the installer, the setup script and the metric stage
+    cannot disagree about where a jar belongs.
+
+    The disagreement was not hypothetical. The installer defaulted to the
+    library's own default, ``~/.cache``, while the job ran with
+    ``AAC_METRICS_CACHE_PATH`` pointing at the scratch, so a parser installed
+    by hand went to one directory and the run looked in another. The parser
+    was reported missing, and the directory it was in was never named.
+
+    Args:
+        env: The environment to read the variable from. The process
+            environment is read when this is not given.
+
+    Returns:
+        The cache directory.
+    """
+    environ = os.environ if env is None else env
+    configured = (environ.get("AAC_METRICS_CACHE_PATH") or "").strip()
+    if configured:
+        # The library expands the value it reads, so the value written down
+        # here is expanded the same way. A path that reaches the metric as
+        # "~/.cache/aac_metrics" and one that reaches it as
+        # "/home/someone/.cache/aac_metrics" are the same directory, and the
+        # message a missing jar produces has to name the directory the metric
+        # will actually look in.
+        return os.path.expandvars(os.path.expanduser(configured))
+    return str(Path.home() / ".cache")
 
 
 def _library_check(cache_path: str) -> tuple[bool, str]:

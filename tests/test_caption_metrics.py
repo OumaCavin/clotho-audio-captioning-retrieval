@@ -19,20 +19,24 @@ from typing import Any
 
 import pytest
 
+from clotho_retrieval.metrics import caption_metrics as caption_metrics_module
 from clotho_retrieval.metrics.caption_metrics import (
     AAC_METRIC_NAMES,
     JAVA_METRICS,
     CaptionMetrics,
     _derive_spider,
+    _describe_bertscore_failure,
     _describe_metric_failure,
     _import_aac_metrics,
     _per_clip_metric_rows,
     _prepare_corpus,
     _run_aac_metrics,
     check_spice_prerequisites,
+    compute_caption_metrics,
     expected_score_ranges,
     flag_out_of_range,
 )
+from clotho_retrieval.metrics.spice_install import metric_cache_path
 
 #: Two clips, each with the five human captions Clotho ships.
 CANDIDATES = {
@@ -221,6 +225,55 @@ def test_a_missing_jar_says_how_to_fetch_it() -> None:
     assert "AAC_METRICS_CACHE_PATH" in reason
 
 
+def test_a_missing_jar_names_the_directory_it_was_looked_for_in() -> None:
+    """The directory is the part that is easy to get wrong.
+
+    A parser installed into one directory and looked for in another is a
+    metric that never gets measured, and a reader told only that a jar is
+    missing cannot tell which of the two is at fault.
+    """
+    reason = _describe_metric_failure(
+        "SPICE", FileNotFoundError("no jar"), "/scratch/cache/aac_metrics"
+    )
+    assert "/scratch/cache/aac_metrics" in reason
+    assert "install_spice.py" in reason
+
+
+def test_the_missing_jar_message_leads_with_the_command() -> None:
+    """The report prints the reason in a footnote, and truncates it."""
+    reason = _describe_metric_failure(
+        "SPICE", FileNotFoundError("no jar"), "/scratch/cache/aac_metrics"
+    )
+    assert reason.startswith("SPICE needs a jar file")
+    assert "install_spice.py --cache-path /scratch/cache/aac_metrics" in reason[:200]
+
+
+def test_the_meteor_jar_is_fetched_with_the_librarys_own_downloader() -> None:
+    """The METEOR jar is one file with one source, and this is that source."""
+    reason = _describe_metric_failure(
+        "METEOR", FileNotFoundError("no jar"), "/scratch/cache/aac_metrics"
+    )
+    assert "aac-metrics-download --cache_path /scratch/cache/aac_metrics" in reason[:200]
+
+
+def test_the_meteor_command_asks_for_the_tokenizer_and_not_for_spice() -> None:
+    """Two files, one host, and one file that would sink the whole fetch.
+
+    The METEOR jar and the Stanford PTB tokenizer arrive from the same place,
+    and the tokenizer's absence is the quieter of the two failures: without it
+    the suite falls back to whitespace tokenisation and every score moves
+    while nothing is reported as broken. SPICE is asked for separately,
+    because asking the library's downloader for it takes the whole fetch down
+    on a machine that cannot reach Stanford's server.
+    """
+    reason = _describe_metric_failure(
+        "METEOR", FileNotFoundError("no jar"), "/scratch/cache/aac_metrics"
+    )
+    assert "--ptb_tokenizer true" in reason
+    assert "--meteor true" in reason
+    assert "--spice false" in reason
+
+
 def test_a_java_metric_says_which_runtime_it_needs() -> None:
     """METEOR and SPICE need a Java 8 to 13 runtime, and that is the usual cause."""
     reason = _describe_metric_failure("METEOR", RuntimeError("java not found"))
@@ -232,6 +285,52 @@ def test_a_failure_that_is_not_a_missing_jar_keeps_its_own_message() -> None:
     reason = _describe_metric_failure("BLEU1", ValueError("the shapes disagree"))
     assert "ValueError" in reason
     assert "the shapes disagree" in reason
+
+
+# -- the cache directory the run used ----------------------------------------
+def test_the_cache_directory_the_run_used_is_recorded(monkeypatch) -> None:
+    """A reader has to be able to tell where the jars were looked for.
+
+    The run resolves the directory once, writes it into the environment and
+    records it, so that the metric stage, the installer and the report all
+    name the same one.
+    """
+    monkeypatch.setenv("AAC_METRICS_CACHE_PATH", "/scratch/cache/aac_metrics")
+    monkeypatch.setattr(
+        caption_metrics_module, "_run_fallback_metrics", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        caption_metrics_module, "_add_bertscore", lambda *args, **kwargs: None
+    )
+    result = compute_caption_metrics(CANDIDATES, REFERENCES, use_aac_metrics=False)
+    assert result.implementations["metric_cache_path"] == "/scratch/cache/aac_metrics"
+
+
+def test_the_cache_directory_follows_the_librarys_rule(monkeypatch) -> None:
+    """Without the variable, the directory is the home cache, as the library has it."""
+    monkeypatch.delenv("AAC_METRICS_CACHE_PATH", raising=False)
+    monkeypatch.setattr(
+        caption_metrics_module, "_run_fallback_metrics", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        caption_metrics_module, "_add_bertscore", lambda *args, **kwargs: None
+    )
+    result = compute_caption_metrics(CANDIDATES, REFERENCES, use_aac_metrics=False)
+    assert result.implementations["metric_cache_path"] == metric_cache_path({})
+
+
+# -- the BERTScore failure ---------------------------------------------------
+def test_an_overflowing_length_is_not_reported_as_a_missing_package() -> None:
+    """The packages were installed. The length was what could not be held."""
+    reason = _describe_bertscore_failure(OverflowError("int too big to convert"))
+    assert "int too big to convert" in reason
+    assert "pip install" not in reason
+
+
+def test_another_bertscore_failure_still_says_how_to_install_it() -> None:
+    reason = _describe_bertscore_failure(RuntimeError("no such checkpoint"))
+    assert "pip install" in reason
+    assert "no such checkpoint" in reason
 
 
 def test_both_java_metrics_are_named_as_such() -> None:

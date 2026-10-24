@@ -37,12 +37,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from clotho_retrieval.metrics.spice_install import (  # noqa: E402
     install,
+    metric_cache_path,
     selftest,
     spice_directory,
+    spice_jar_path,
     verify,
 )
 
-__all__ = ["main", "selftest", "spice_directory", "verify"]
+__all__ = ["main", "selftest", "spice_directory", "spice_jar_path", "verify"]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -92,13 +94,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     cache_path = args.cache_path
     if not cache_path:
-        cache_path = os.environ.get("AAC_METRICS_CACHE_PATH") or str(Path.home() / ".cache")
+        # The library's own rule, written down once: the path it is handed,
+        # then AAC_METRICS_CACHE_PATH, then ~/.cache. The metric stage
+        # resolves it the same way, so the directory this script writes to
+        # is the directory the metric will look in.
+        cache_path = metric_cache_path()
         print(f"install_spice: no cache path given, using {cache_path}")
 
     if args.check_only:
         installed, message = verify(cache_path)
         print(f"install_spice: {message}")
         print(f"install_spice: SPICE lives in {spice_directory(cache_path)}")
+        print(f"install_spice: the parser jar is {spice_jar_path(cache_path)}")
         return 0 if installed else 1
 
     result = install(
@@ -109,6 +116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(result.describe())
     print(f"install_spice: SPICE lives in {result.directory}")
+    print(f"install_spice: the parser jar is {spice_jar_path(cache_path)}")
 
     if not args.selftest:
         return 0 if result.installed else 1

@@ -49,6 +49,8 @@ from typing import Any
 from ..constants import BERTSCORE_MODEL
 from ..hub import ModelUnavailable, load_with_hub_guidance
 from . import java_runtime
+from .bertscore_compat import clamped_tokenizer_max_length, tokenizer_module
+from .spice_install import metric_cache_path
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +75,35 @@ AAC_METRIC_NAMES: dict[str, str] = {
 
 #: The metrics that need a Java runtime and a jar file of their own.
 JAVA_METRICS = ("METEOR", "SPICE")
+
+#: How the jar each Java metric needs is installed, and where it goes.
+#:
+#: The parser and the METEOR jar come from different places, so a metric that
+#: was skipped for a missing jar is told which command puts that jar where
+#: the library will look for it. The command names the directory, because the
+#: directory is the part that is easy to get wrong: the library's downloader
+#: writes to one place and the run looks in another when the environment
+#: variable is not exported.
+#:
+#: The SPICE parser is fetched by this project's own installer rather than by
+#: the library's downloader, because the library fetches the Stanford CoreNLP
+#: distribution as one archive from Stanford's server, and a cluster with no
+#: route out to the internet cannot reach it. The installer takes the same
+#: CoreNLP jars from Maven Central instead, one at a time.
+#:
+#: The library's downloader is still the right tool for METEOR, and it is asked
+#: for the PTB tokenizer at the same time, because the two arrive the same way
+#: and the tokeniser's absence is the quieter failure of the two: without it the
+#: suite falls back to whitespace tokenisation and every score moves while
+#: nothing is reported as broken. SPICE is turned off in the same command
+#: because asking for it there is what takes the whole fetch down.
+JAR_INSTALL_COMMANDS = {
+    "SPICE": "python scripts/install_spice.py --cache-path {cache_path}",
+    "METEOR": (
+        "aac-metrics-download --cache_path {cache_path} "
+        "--ptb_tokenizer true --meteor true --spice false"
+    ),
+}
 
 #: What to tell the reader when a metric could not be computed.
 INSTALL_HINT = (
@@ -318,8 +349,21 @@ def compute_caption_metrics(
     if not candidates:
         raise ValueError("compute_caption_metrics() requires at least one candidate.")
 
+    # The reference library looks for its jar files in one directory, and it
+    # resolves that directory in one order: the path it is handed, then
+    # AAC_METRICS_CACHE_PATH, then ~/.cache. The run resolves it once, here,
+    # and writes it into the environment, so that the metric stage, the
+    # installer and the message a missing jar produces all name the same
+    # directory. A parser installed by hand into one directory and looked for
+    # in another is what left SPICE out of the last measured run, and the
+    # report could not say which directory was at fault because the directory
+    # was never recorded.
+    cache_path = spice_cache_path or metric_cache_path()
+    os.environ.setdefault("AAC_METRICS_CACHE_PATH", cache_path)
+
     result = CaptionMetrics(condition=condition, split=split, n_clips=len(candidates))
     result.implementations["references_per_clip"] = _reference_convention(references)
+    result.implementations["metric_cache_path"] = cache_path
 
     if spice_java_path:
         os.environ.setdefault("AAC_METRICS_JAVA_PATH", spice_java_path)
@@ -336,7 +380,7 @@ def compute_caption_metrics(
                 result,
                 skip_spice=skip_spice,
                 java_path=spice_java_path,
-                cache_path=spice_cache_path,
+                cache_path=cache_path,
                 tmp_path=spice_tmp_path,
             )
 
@@ -407,7 +451,7 @@ def _run_aac_metrics(
             result.metrics[report_name] = float(corpus_scores[aac_name])
             result.implementations[f"{report_name}_implementation"] = "aac-metrics"
         except Exception as exc:  # one metric must not take the others with it
-            reason = _describe_metric_failure(report_name, exc)
+            reason = _describe_metric_failure(report_name, exc, cache_path)
             result.skipped[report_name] = reason
             result.implementations[f"{report_name}_implementation"] = "not computed"
             logger.warning("aac-metrics %s failed: %s", aac_name, exc)
@@ -420,14 +464,37 @@ def _run_aac_metrics(
     return True
 
 
-def _describe_metric_failure(name: str, exc: Exception) -> str:
-    """A sentence that says what went wrong and what to do about it."""
+def _describe_metric_failure(
+    name: str, exc: Exception, cache_path: str | None = None
+) -> str:
+    """A sentence that says what went wrong and what to do about it.
+
+    A missing jar is the failure this run has to explain, and the explanation
+    has to name the directory the metric looked in. The directory is the part
+    that is easy to get wrong: the library's downloader writes to one place
+    and the run looks in another when the environment variable is not
+    exported, and a reader told only that "a jar is missing" has no way to
+    tell which of the two is at fault.
+
+    The command comes first, because the report prints this reason in a
+    footnote and truncates it.
+    """
     detail = f"{type(exc).__name__}: {exc}"
     if isinstance(exc, FileNotFoundError):
+        directory = cache_path or metric_cache_path()
+        command = JAR_INSTALL_COMMANDS.get(name)
+        if command is None:
+            return (
+                f"{detail}. The reference suite reads the files it needs from "
+                f"{directory}; check that the directory holds them and that "
+                "AAC_METRICS_CACHE_PATH points at it."
+            )
         return (
-            f"{detail}. The reference suite needs its jar files; fetch them with "
-            "'aac-metrics-download' and point AAC_METRICS_CACHE_PATH at the "
-            "directory it writes to."
+            f"{name} needs a jar file that is not in {directory}. Install it with: "
+            f"{command.format(cache_path=directory)}. The library's own downloader "
+            "('aac-metrics-download') writes to the directory named by "
+            "AAC_METRICS_CACHE_PATH, so export that variable to the same "
+            f"directory first. The failure was: {detail}"
         )
     if name in JAVA_METRICS:
         return (
@@ -503,17 +570,28 @@ def _add_bertscore(
         # rescales against by language, and without one it raises rather than
         # scoring, so the metric dropped out of the report for a reason that
         # had nothing to do with the captions.
-        _, _, f1 = load_with_hub_guidance(
-            lambda: bert_score.score(
-                hyp,
-                refs,
-                model_type=model,
-                rescale_with_baseline=rescale,
-                batch_size=batch_size,
-                lang=lang,
-            ),
-            model_id=model,
-        )
+        #
+        # The tokenizer is given a maximum length it can hold while the score
+        # runs. bert-score passes the tokenizer's own limit to the encoder,
+        # and on transformers 5 a checkpoint whose configuration names no
+        # limit is handed a placeholder of about 10**30, which the tokenizer
+        # backend cannot represent. The score does not run at all in that
+        # case, and the run reports a number that is missing for a reason
+        # that has nothing to do with the captions.
+        with clamped_tokenizer_max_length(tokenizer_module(bert_score)) as max_length:
+            if max_length is not None:
+                result.implementations["BERTScore_max_length"] = str(max_length)
+            _, _, f1 = load_with_hub_guidance(
+                lambda: bert_score.score(
+                    hyp,
+                    refs,
+                    model_type=model,
+                    rescale_with_baseline=rescale,
+                    batch_size=batch_size,
+                    lang=lang,
+                ),
+                model_id=model,
+            )
         result.metrics["BERTScore_F1"] = float(f1.mean().item())
         result.implementations["BERTScore_model"] = model
         result.implementations["BERTScore_rescaled"] = str(rescale)
@@ -526,9 +604,29 @@ def _add_bertscore(
         # itself, and the run would look complete.
         raise
     except Exception as exc:
-        result.skipped["BERTScore_F1"] = (
-            f"{exc}. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'"
+        result.skipped["BERTScore_F1"] = _describe_bertscore_failure(exc)
+
+
+def _describe_bertscore_failure(exc: Exception) -> str:
+    """What went wrong with BERTScore, and what to do about it.
+
+    The failure this run hit was an overflow rather than a missing package:
+    the tokenizer was given a maximum length of about 10**30, which does not
+    fit the 32-bit length the tokenizer backend takes. The packages were
+    installed all along, so a message that says to install them sends the
+    reader after the wrong thing.
+    """
+    detail = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, OverflowError) or "int too big to convert" in str(exc):
+        return (
+            f"{detail}. The tokenizer was given a maximum length it cannot "
+            "hold, which happens on transformers 5 for a checkpoint whose "
+            "configuration names no limit of its own. The packages are "
+            "installed; the length is what has to change."
         )
+    return (
+        f"{detail}. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'"
+    )
 
 
 def _derive_spider(result: CaptionMetrics) -> None:
