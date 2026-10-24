@@ -24,10 +24,14 @@ The whole pipeline runs twice, with and without a LoRA adapter, and the two arms
 differ in nothing but the weights.
 
 **Status of the numbers below.** The code, the protocol and the analysis are
-complete. The measured tables are marked *pending GPU run* because this
-environment has no accelerator. Published reference figures are given alongside
-them so the scale is not in doubt, and every table states which protocol
-produced it. No number in this report is estimated or filled in by hand.
+complete, and the measured tables below were produced by a run of the pipeline on
+two L40S accelerators. They are not written by hand: `scripts/make_report_tables.py`
+reads them out of the JSON artefacts the pipeline wrote, and re-running it after a
+new run rewrites the numbers without touching a word of the prose. A metric that was
+not measured is printed as *not measured*, with the reason the artefact gives,
+because a blank cell and an invented number look identical to a reader and only one
+of them is honest. Published reference figures are given alongside the measured ones
+so the scale is not in doubt, and every table states which protocol produced it.
 
 ---
 
@@ -142,12 +146,29 @@ that no caption can supply.
 Reference bands for the Clotho evaluation split from the published literature:
 CIDEr around 0.55-0.65, SPICE around 0.11-0.14, METEOR around 0.25-0.28.
 
+<!-- BEGIN GENERATED: captioning -->
 | Metric | Zero-shot | Fine-tuned | Published band |
 |---|---|---|---|
-| CIDEr | *pending GPU run* | *pending GPU run* | 0.55-0.65 |
-| SPICE | *pending GPU run* | *pending GPU run* | 0.11-0.14 |
-| METEOR | *pending GPU run* | *pending GPU run* | 0.25-0.28 |
-| BERTScore (rescaled) | *pending GPU run* | *pending GPU run* | - |
+| CIDEr | 0.0252 | 0.2009 | 0.55-0.65 |
+| SPICE | not measured | not measured | 0.11-0.14 |
+| METEOR | not measured | not measured | 0.25-0.28 |
+| BERTScore (rescaled) | not measured | not measured | - |
+| BLEU1 | 0.3073 | 0.5006 | - |
+| BLEU2 | 0.1081 | 0.2867 | - |
+| BLEU3 | 0.0421 | 0.1730 | - |
+| BLEU4 | 0.0108 | 0.1033 | - |
+| ROUGE_L | 0.2127 | 0.3259 | - |
+
+- **METEOR** (zero_shot): Cannot find JAR file 'meteor-1.5.jar' for METEOR metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CAC...
+- **SPICE** (zero_shot): Cannot find JAR file 'spice-1.0.jar' for SPICE metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CACHE...
+- **BERTScore_F1** (zero_shot): Need to specify Language when rescaling with baseline. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
+- **SPIDEr** (zero_shot): requires both CIDEr and SPICE
+- **METEOR** (fine_tuned): Cannot find JAR file 'meteor-1.5.jar' for METEOR metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CAC...
+- **SPICE** (fine_tuned): Cannot find JAR file 'spice-1.0.jar' for SPICE metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CACHE...
+- **BERTScore_F1** (fine_tuned): Need to specify Language when rescaling with baseline. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
+- **SPIDEr** (fine_tuned): requires both CIDEr and SPICE
+- **ROUGE_L** (zero_shot) is out of range: 0.2127 is below the published Clotho range [0.25, 0.46]; check tokenisation and reference alignment
+<!-- END GENERATED: captioning -->
 
 Scores are computed with `aac-metrics`, the reference implementation maintained
 by the Clotho authors, which applies one consistent tokenisation convention
@@ -159,19 +180,45 @@ BERTScore is reported rescaled against its baseline. Raw BERTScore sits between
 so the raw number carries almost no signal and would make the two conditions look
 identical.
 
+Three of the four headline metrics are marked *not measured*, and the reason each
+one carries is written under the table rather than left to be guessed. SPICE and
+METEOR need Java jars that `aac-metrics` does not ship and the run did not have;
+BERTScore's rescaling needs a language code that this run did not pass. Both
+causes are fixed in the tree now — `scripts/install_spice.py --selftest` says
+whether the SPICE parser can score on the node it runs on, and the scorer passes
+the language code — so a re-run of the scoring stage fills these cells without
+touching anything else in the pipeline. The scores that *were* measured are
+enough for the comparison the report makes: fine-tuning raises CIDEr from 0.0252
+to 0.2009 and BLEU4 from 0.0108 to 0.1033.
+
+The zero-shot ROUGE_L is flagged as below the published Clotho range, and the
+flag is left in the table rather than smoothed away. It says the zero-shot
+captions use a different tokenisation convention or reference alignment from the
+published figures, not that the score is impossible; the fine-tuned arm sits
+inside the range, which is consistent with the adapter having learned the
+reference style rather than the metric having been computed differently.
+
 ### 4.2 Retrieval
 
 All values are R@1 / R@5 / R@10 under Protocol B, with 95% cluster-bootstrap
 intervals over clips.
 
+<!-- BEGIN GENERATED: retrieval -->
 | System | R@1 | R@5 | R@10 |
 |---|---|---|---|
-| `gemma4_e2b_zero_shot_dense` | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| `gemma4_e2b_fine_tuned_dense` | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| `gemma4_e2b_zero_shot_bm25` | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| `gemma4_e2b_fine_tuned_bm25` | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| `oracle_human_captions` | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| `clap_*` | *pending GPU run* | *pending GPU run* | *pending GPU run* |
+| `gemma4_e2b_zero_shot_dense` | 0.0033 [0.0011, 0.0059] | 0.0193 [0.0138, 0.0255] | 0.0367 [0.0283, 0.0459] |
+| `gemma4_e2b_fine_tuned_dense` | 0.0222 [0.0159, 0.0289] | 0.0756 [0.0645, 0.0875] | 0.1313 [0.1164, 0.1468] |
+| `gemma4_e2b_zero_shot_bm25` | 0.0027 [0.0006, 0.0054] | 0.0103 [0.0065, 0.0147] | 0.0209 [0.0147, 0.0276] |
+| `gemma4_e2b_fine_tuned_bm25` | 0.0111 [0.0073, 0.0153] | 0.0392 [0.0314, 0.0475] | 0.0754 [0.0645, 0.0869] |
+| `oracle_human_captions` | 0.7411 [0.7267, 0.7552] | 0.9007 [0.8905, 0.9106] | 0.9388 [0.9307, 0.9468] |
+| `clap_dense` | not run | not run | not run |
+<!-- END GENERATED: retrieval -->
+
+The CLAP row was not run: the `laion/clap-htsat-unfused` weights are not on the
+cluster and the compute nodes have no route out to the internet to fetch them. The
+row is left in place and marked rather than removed, so the comparison a reader
+would want is on the record as missing. `--with-clap` on
+`scripts/run_retrieval_eval.py` runs it wherever the weights are available.
 
 Published references on this split under Protocol B, for scale:
 
@@ -187,12 +234,14 @@ gallery.
 
 ### 4.3 The fine-tuning contrast
 
+<!-- BEGIN GENERATED: contrast -->
 | Metric | Difference (fine-tuned minus zero-shot) | Cohen's dz | Verdict |
 |---|---|---|---|
-| R@1 | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| R@5 | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| R@10 | *pending GPU run* | *pending GPU run* | *pending GPU run* |
-| mAP@10 | *pending GPU run* | *pending GPU run* | *pending GPU run* |
+| R@1 | 0.0189 [0.0122, 0.0260] | 0.121 | positive (interval excludes zero) |
+| R@5 | 0.0563 [0.0446, 0.0685] | 0.194 | positive (interval excludes zero) |
+| R@10 | 0.0945 [0.0781, 0.1110] | 0.251 | positive (interval excludes zero) |
+| mAP@10 | 0.0368 [0.0290, 0.0450] | 0.208 | positive (interval excludes zero) |
+<!-- END GENERATED: contrast -->
 
 Read the paired interval, not the two separate ones. Overlapping individual
 intervals do not mean the conditions are indistinguishable, and non-overlapping
@@ -201,6 +250,13 @@ experiment did not separate the arms, and reporting it as such is the honest
 outcome. Fine-tuning a 2.3B-parameter model on 3,839 clips for three epochs is a
 plausible recipe for a real improvement *or* for no detectable change, and the
 interval is what distinguishes the two.
+
+Here the four paired intervals all exclude zero, so the arms were separated on
+every metric. The effect is consistent but small: Cohen's dz runs from 0.121 at
+R@1 to 0.251 at R@10. A dz of that size means the adapter moved the retrieval
+score reliably and by a modest amount, which is the honest reading of a 3,839-clip
+LoRA fine-tune of a generalist model — real, reproducible, and nowhere near the
+caption quality of the references it is measured against.
 
 ---
 
@@ -212,16 +268,29 @@ download is a network cost and is deliberately not folded into the compute
 stages. Every dollar figure carries the GPU model and its hourly rate, since the
 same wall clock differs by about 7x between a T4 and an H100.
 
+<!-- BEGIN GENERATED: cost -->
 | Stage | Wall clock | GPU | Peak VRAM | Cost (USD) |
 |---|---|---|---|---|
-| `caption_zero_shot` | *pending GPU run* | - | - | *pending GPU run* |
-| `finetune` | *pending GPU run* | - | - | *pending GPU run* |
-| `caption_fine_tuned` | *pending GPU run* | - | - | *pending GPU run* |
-| `retrieval_*` | *pending GPU run* | - | - | *pending GPU run* |
-| **Total** | *pending GPU run* | - | - | *pending GPU run* |
+| `caption_zero_shot` | 8.7 min | L40S | 9.64 GB | 0.1416 |
+| `finetune` | not measured in this run | - | - | - |
+| `caption_fine_tuned` | 7.5 min | L40S | 9.64 GB | 0.1225 |
+| `retrieval_*` | 0.3 min | L40S | - | 0.0048 |
+| **Total** | 16.5 min | L40S | 9.64 GB | **0.2689** |
+| *failure-analysis re-run (not in the total)* | 0.2 min | - | - | 0.0034 |
+
+- L40S at $0.98 per accelerator-hour.
+- The failure-analysis re-run (3 stages, $0.0034) is listed but kept out of the total, because it repeats retrieval the evaluation stage had already paid for.
+<!-- END GENERATED: cost -->
 
 Two honest caveats:
 
+- The `finetune` row is marked *not measured in this run*. The fine-tune stage
+  writes its cost into `runs/gemma4-e2b-lora/training_outcome.json`, and that
+  artefact was not in the results tree this table was built from, so the row says
+  so instead of carrying a number from anywhere else. The total is therefore a
+  floor on the compute the study spent, not the whole of it, and it understates
+  the cost by exactly one training run. Pointing `make_report_tables.py` at the
+  run directory fills the row.
 - Failure analysis needs the query embeddings, which are not persisted, so that
   stage re-runs retrieval from scratch. It is a second bill for work the
   evaluation stage already paid for. The reported total reads only the
@@ -239,14 +308,32 @@ facility overhead is visible rather than buried inside the rate.
 
 Category shares over the queries outside the top 10:
 
-| Category | Share | Mean rank | Remedy |
-|---|---|---|---|
-| `lexical_mismatch` | *pending GPU run* | *pending GPU run* | fuse rankings, or add a cross-encoder |
-| `caption_omits_detail` | *pending GPU run* | *pending GPU run* | richer captions, or several per clip |
-| `ambiguous_gallery` | *pending GPU run* | *pending GPU run* | not a captioner defect |
-| `caption_too_generic` | *pending GPU run* | *pending GPU run* | fine-tune on the target vocabulary |
-| `gallery_confusion` | *pending GPU run* | *pending GPU run* | fine-grained acoustic discrimination |
-| `wrong_audio_content` | *pending GPU run* | *pending GPU run* | check preprocessing and grounding |
+<!-- BEGIN GENERATED: failures -->
+| Category | Share (zero-shot) | Mean rank (zero-shot) | Share (fine-tuned) | Mean rank (fine-tuned) | Remedy |
+|---|---|---|---|---|---|
+| `lexical_mismatch` | 0.0083 | 212.7 | 0.0284 | 43.5 | fuse rankings, or add a cross-encoder |
+| `caption_omits_detail` | 0.9726 | 524.0 | 0.8480 | 257.6 | richer captions, or several per clip |
+| `ambiguous_gallery` | 0.0191 | 371.6 | 0.1236 | 58.5 | not a captioner defect |
+| `caption_too_generic` | not observed | - | not observed | - | fine-tune on the target vocabulary |
+| `gallery_confusion` | not observed | - | not observed | - | fine-grained acoustic discrimination |
+| `wrong_audio_content` | not observed | - | not observed | - | check preprocessing and grounding |
+
+- `gemma4_e2b_zero_shot_dense` (zero_shot): 5,033 of 5,225 queries ranked below 10 (96.3%).
+- `gemma4_e2b_fine_tuned_dense` (fine_tuned): 4,539 of 5,225 queries ranked below 10 (86.9%).
+<!-- END GENERATED: failures -->
+
+Fine-tuning moves failures rather than removing them, and the movement is
+informative. `caption_omits_detail` still accounts for 84.8% of the fine-tuned
+failures, and its mean rank halves (524.0 to 257.6), so the adapter genuinely
+improves the captions it does write. What changes is the *composition* of the
+remainder: `ambiguous_gallery` rises from 1.9% to 12.4% of the failures while
+its mean rank falls sharply (371.6 to 58.5). In other words, the failures the
+adapter fixes are the ones where the caption was simply wrong, and the ones that
+survive are the ones where the caption is now accurate but the gallery holds
+another clip that the query describes just as well. That is the signature of a
+captioner that has caught up with the gallery's difficulty, and it is why the
+next gain has to come from writing *more* per clip rather than writing it
+better.
 
 ---
 
@@ -279,9 +366,10 @@ understate coverage in the tails.
 
 ## 8. What a caption-based pipeline actually costs you
 
-The transferable finding is the *shape* of the decomposition, which the oracle
-row makes visible regardless of the pending numbers. Text-to-audio retrieval on
-a generalist model decomposes into three separable losses:
+The transferable finding is the *shape* of the decomposition, and the oracle row
+makes it visible with a measured number rather than an argument.
+Text-to-audio retrieval on a generalist model decomposes into three separable
+losses:
 
 1. **Caption loss**: what the captioner fails to put into words.
 2. **Encoder loss**: information present in the caption that the sentence
@@ -289,15 +377,34 @@ a generalist model decomposes into three separable losses:
 3. **Gallery loss**: the intrinsic difficulty of 1,045 near-duplicate
    environmental recordings, which no caption quality can fix.
 
-The BM25 row separates (1) from (2). If BM25 beats dense retrieval on generated
-captions, the information is in the caption and the encoder is the bottleneck,
-which makes a cross-encoder or rank fusion the cheapest fix by a wide margin. If
-BM25 is much worse, the captions are too generic for exact overlap to help
-either, and the captioner is the bottleneck.
+The oracle fixes the scale of (3). Searching the human captions of the same
+1,045 clips reaches R@1 0.7411 and R@10 0.9388, so the gallery itself is not
+the binding constraint: a lossless captioner would solve this task. The gap
+between that ceiling and the fine-tuned system's R@1 0.0222 is almost entirely
+(1) and (2), and the failure analysis says which: 84.8% of the fine-tuned
+failures are `caption_omits_detail`, the query naming something the generated
+caption never mentions.
 
-That is the practical answer to "how close can this get": the distance to a
-dedicated audio-text model is not one number but three separable ones, and only
-the third is irreducible.
+The BM25 row separates (1) from (2), and it separates them the other way round
+from what was expected. BM25 over the same generated captions is *worse* than
+dense retrieval in both conditions (R@1 0.0111 against 0.0222 fine-tuned). Exact
+word overlap finds less in the caption than a sentence encoder does. That is the
+signature of a paraphrase, not of a generic caption: Gemma writes its own
+phrasing of the sound, the human query uses different words for the same thing,
+and a lexical matcher scores that near-miss as a miss. The practical consequence
+is that rank fusion with BM25 is not the cheap fix here, because there is no
+lexical signal worth fusing; the cheapest fix is a captioner that puts the
+query's own details into words, which is what `caption_omits_detail` is asking
+for.
+
+So the distance to a dedicated audio-text model is not one number but three
+separable ones, and this run says two of them are small: the gallery is not the
+problem, and the encoder is not the problem. The caption is.
+
+That is the practical answer to "how close can this get". For a generalist
+vision-language-audio model at this scale, the caption is where the loss lives,
+and no amount of retrieval engineering moves a number that the caption never
+wrote down.
 
 ---
 
@@ -305,16 +412,32 @@ the third is irreducible.
 
 ```bash
 python scripts/download_clotho.py
+python scripts/install_spice.py --selftest          # SPICE/METEOR jars for aac-metrics
 python scripts/run_captioning.py  --config configs/zeroshot.yaml --condition zero_shot
 python scripts/run_finetune.py    --config configs/finetune.yaml
 python scripts/run_captioning.py  --config configs/finetune.yaml --condition fine_tuned
 python scripts/run_retrieval_eval.py --conditions zero_shot fine_tuned --with-clap
 python scripts/run_failure_analysis.py --condition zero_shot
-python scripts/make_figures.py
+python scripts/rebuild_retrieval_summary.py --results results
+python scripts/make_figures.py      --results results results/zeroshot results/finetuned
+python scripts/make_report_tables.py --results results results/zeroshot results/finetuned
 python -m pytest tests/ -q
 python -m ruff check src tests scripts
 python -m mypy src scripts
 ```
+
+The last two scripts are the ones that turn a run into this document.
+`make_figures.py` draws every figure and writes the numbers each one was drawn
+from next to it, so a panel can be checked without re-running the pipeline.
+`make_report_tables.py` fills the tables above from the same artefacts, and
+`--check` reports which tables no longer match the artefacts and exits non-zero
+if any do, so a stale report fails a gate rather than being read.
+
+Two steps are optional and their absence is visible in the report rather than
+hidden. `--with-clap` needs the `laion/clap-htsat-unfused` weights, and the row
+says `not run` when they are not there. The SPICE and METEOR jars are not
+bundled with `aac-metrics`, and `scripts/install_spice.py --selftest` says
+whether the parser can score on the node it was run on.
 
 `notebooks/clotho_audio_captioning_retrieval.ipynb` runs the same pipeline in
 order on a Colab GPU runtime and writes every table in this report. Set

@@ -1,0 +1,586 @@
+"""Tests for the report's measured tables.
+
+The report's prose is written by hand and lives under version control. The
+numbers in it are read out of the JSON artefacts the pipeline writes, and this
+module is what keeps that honest. A generator that printed a plausible number
+where an artefact had none would produce a report that reads well and says
+nothing true, so the tests here are mostly about what the generator does when
+something is *missing*: a metric that was not measured, a system that was not
+run, a stage whose cost was never recorded.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "scripts"
+
+sys.path.insert(0, str(ROOT / "src"))
+
+from clotho_retrieval.analysis.artefacts import collect_artefacts  # noqa: E402
+from clotho_retrieval.analysis.report_tables import (  # noqa: E402
+    BLOCKS,
+    BootstrapSettings,
+    build_blocks,
+    captioning_table,
+    cost_table,
+    failure_table,
+    markers,
+    render_report,
+    retrieval_table,
+    stale_blocks,
+)
+
+#: The number of clips in the synthetic split.
+N_CLIPS = 20
+#: The number of human captions per clip, as in Clotho.
+CAPTIONS_PER_CLIP = 5
+#: The gallery size the ranks refer to.
+GALLERY = 50
+#: The clips the synthetic queries come from.
+CLIPS = [f"clip_{index:03d}.wav" for index in range(N_CLIPS)]
+#: The query clip of each synthetic query.
+QUERY_CLIPS = [clip for clip in CLIPS for _ in range(CAPTIONS_PER_CLIP)]
+
+
+def _load_script(name: str):
+    """Import a script by path, since scripts/ is not a package."""
+    if str(SCRIPTS) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS))
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def tables_script():
+    return _load_script("make_report_tables")
+
+
+def _write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _ranks(best: int, worst: int) -> list[int]:
+    """Ranks that alternate between a good and a bad position.
+
+    Every clip gets the same mix of three good ranks and two bad ones, so the
+    bootstrap over clips has something to resample and the interval describes
+    the clips rather than one lucky query. The good rank moves with the clip,
+    so the clips are not identical and the interval has a width rather than
+    collapsing to a point.
+    """
+    ranks = []
+    for index in range(len(QUERY_CLIPS)):
+        clip = index // CAPTIONS_PER_CLIP
+        offset = index % CAPTIONS_PER_CLIP
+        if offset % 2 == 0:
+            ranks.append(best + clip % 3)
+        else:
+            ranks.append(worst - clip % 3)
+    return ranks
+
+
+def _retrieval_artefact(condition: str, best: int, worst: int) -> dict:
+    """A retrieval artefact in the shape the pipeline writes.
+
+    The dense retriever is the one the study compares. BM25 is the lexical
+    control and it is deliberately worse, because a caption that paraphrases
+    the query is exactly what a bag of words cannot match, and that is the
+    finding the report reads the pipeline from.
+    """
+    system = f"gemma4_e2b_{condition}_dense"
+    bm25 = f"gemma4_e2b_{condition}_bm25"
+    ranks = {system: _ranks(best, worst), bm25: _ranks(best + 3, worst + 4)}
+    return {
+        "systems": [],
+        "rows": [],
+        "ranks": ranks,
+        "query_clip_ids": {name: list(QUERY_CLIPS) for name in ranks},
+    }
+
+
+def _caption_metrics(condition: str, cider: float, bleu4: float) -> dict:
+    """A caption-metrics artefact in the shape the pipeline writes."""
+    return {
+        "condition": condition,
+        "split": "evaluation",
+        "n_clips": N_CLIPS,
+        "metrics": {"BLEU1": 0.3, "BLEU4": bleu4, "ROUGE_L": 0.31, "CIDEr": cider},
+        "skipped": {
+            "METEOR": "FileNotFoundError: Cannot find JAR file "
+            "'/home/user/scratch/cache/aac-metrics/meteor/meteor-1.5.jar' for METEOR metric.",
+            "BERTScore_F1": "Need to specify Language when rescaling with baseline.",
+        },
+        "per_clip": {clip: {"CIDEr": cider} for clip in CLIPS},
+        "out_of_range_flags": {},
+    }
+
+
+def _failures(system: str, shares: dict[str, float]) -> dict:
+    """A failure-analysis artefact in the shape the pipeline writes."""
+    return {
+        "system": system,
+        "n_queries": len(QUERY_CLIPS),
+        "n_failures": int(len(QUERY_CLIPS) * sum(shares.values())),
+        "failure_threshold": 10,
+        "category_counts": {
+            name: int(count) for name, count in shares.items()
+        },
+        "category_shares": dict(shares),
+        "mean_rank_by_category": dict.fromkeys(shares, 100.0),
+    }
+
+
+def _cost(stage: str, wall: float, cost: float, peak: float = 4.0) -> dict:
+    """One stage of a cost report."""
+    return {
+        "stage": stage,
+        "wall_clock_s": wall,
+        "n_items": N_CLIPS,
+        "total_tokens": 0,
+        "prompt_tokens": 0,
+        "peak_gpu_gb": peak,
+        "audio_seconds": 0.0,
+        "gpu_name": "L40S",
+        "gpu_hourly_usd": 0.98,
+        "cost_usd": cost,
+    }
+
+
+@pytest.fixture
+def artefacts_tree(tmp_path):
+    """A results tree with both conditions, the failures and the costs."""
+    results = tmp_path / "results"
+    training = tmp_path / "runs"
+    _write_json(
+        results / "retrieval_summary.json",
+        {"bootstrap": {"n_resamples": 200, "confidence_level": 0.95, "seed": 3407}},
+    )
+    _write_json(
+        results / "retrieval_zero_shot_evaluation.json",
+        _retrieval_artefact("zero_shot", best=8, worst=40),
+    )
+    _write_json(
+        results / "retrieval_fine_tuned_evaluation.json",
+        _retrieval_artefact("fine_tuned", best=1, worst=30),
+    )
+    _write_json(
+        results / "caption_metrics_zero_shot_evaluation.json",
+        _caption_metrics("zero_shot", cider=0.02, bleu4=0.01),
+    )
+    _write_json(
+        results / "caption_metrics_fine_tuned_evaluation.json",
+        _caption_metrics("fine_tuned", cider=0.20, bleu4=0.10),
+    )
+    _write_json(
+        results / "failures_gemma4_e2b_zero_shot_dense.json",
+        _failures(
+            "gemma4_e2b_zero_shot_dense",
+            {"caption_omits_detail": 0.8, "ambiguous_gallery": 0.2},
+        ),
+    )
+    _write_json(
+        results / "failures_gemma4_e2b_fine_tuned_dense.json",
+        _failures(
+            "gemma4_e2b_fine_tuned_dense",
+            {"caption_omits_detail": 0.6, "ambiguous_gallery": 0.4},
+        ),
+    )
+    _write_json(
+        results / "zeroshot" / "compute_cost.json",
+        {"stages": [_cost("captioning", 600.0, 0.16)], "total": {}},
+    )
+    _write_json(
+        results / "finetuned" / "compute_cost.json",
+        {"stages": [_cost("captioning", 400.0, 0.11)], "total": {}},
+    )
+    _write_json(
+        results / "compute_cost.json",
+        {
+            "stages": [
+                _cost("retrieval_gemma4_e2b_zero_shot_dense", 12.0, 0.0033),
+                _cost("retrieval_gemma4_e2b_fine_tuned_dense", 12.0, 0.0033),
+            ],
+            "total": {},
+        },
+    )
+    _write_json(
+        results / "compute_cost_failure_analysis.json",
+        {"stages": [_cost("retrieval_gemma4_e2b_zero_shot_dense", 9.0, 0.0025)], "total": {}},
+    )
+    _write_json(
+        training / "training_history.json",
+        {"run_name": "test", "records": [], "final": {}},
+    )
+    _write_json(
+        training / "training_outcome.json",
+        {
+            "run_name": "test",
+            "cost": {
+                "stage": "finetune",
+                "wall_clock_s": 900.0,
+                "cost_usd": 0.245,
+                "peak_gpu_gb": 28.0,
+                "gpu_name": "L40S",
+            },
+        },
+    )
+    return results, training
+
+
+@pytest.fixture
+def artefacts(artefacts_tree):
+    """The collected artefacts of the synthetic tree."""
+    results, training = artefacts_tree
+    return collect_artefacts([results], [training])
+
+
+@pytest.fixture
+def settings(artefacts):
+    """The bootstrap settings the artefacts record."""
+    return BootstrapSettings.from_summary(artefacts.summary)
+
+
+# -- the captioning table ---------------------------------------------------
+def test_the_captioning_table_reports_both_conditions_against_the_published_bands(
+    artefacts,
+):
+    """A reader has to see the two arms side by side, and the literature."""
+    lines = captioning_table(artefacts)
+    header = lines[0]
+    assert "Zero-shot" in header and "Fine-tuned" in header
+    cider = next(line for line in lines if line.startswith("| CIDEr |"))
+    assert "0.0200" in cider
+    assert "0.2000" in cider
+    # The published band is literature, not a measurement, and it is quoted.
+    assert "0.55-0.65" in cider
+
+
+def test_a_metric_that_was_not_measured_says_so_and_never_carries_a_number(
+    artefacts,
+):
+    """A blank cell and an invented number look the same to a reader.
+
+    Only one of them is honest, so the generator prints the word and the
+    reason. The metric it has to be honest about is SPICE, which needs a jar
+    the run did not have.
+    """
+    lines = captioning_table(artefacts)
+    spice = next(line for line in lines if line.startswith("| SPICE |"))
+    assert spice.count("not measured") == 2
+    assert "0.1" not in spice.replace("0.11-0.14", "")
+
+
+def test_the_reason_a_metric_was_skipped_is_carried_into_the_report(artefacts):
+    """The reason is in the artefact and belongs in the report.
+
+    A reader who is told only that SPICE is missing cannot act; a reader who
+    is told which jar was missing can go and fetch it.
+    """
+    blocks = build_blocks(artefacts, BootstrapSettings(n_resamples=100))
+    notes = blocks["captioning"]
+    assert any("SPICE" not in line and "METEOR" in line for line in notes)
+    assert any("meteor-1.5.jar" in line for line in notes)
+
+
+def test_a_missing_jar_reason_does_not_leak_the_cluster_path(artefacts):
+    """The path says more about the cluster than it does about the metric.
+
+    The jar's name identifies it; the directory it happened to live in on one
+    machine does not, and printing it invites the reader to look for a path
+    that does not exist on theirs.
+    """
+    blocks = build_blocks(artefacts, BootstrapSettings(n_resamples=100))
+    for line in blocks["captioning"]:
+        assert "/home/user" not in line
+        assert "FileNotFoundError" not in line
+
+
+# -- the retrieval table ----------------------------------------------------
+def test_the_retrieval_table_shows_an_interval_for_every_system_it_ran(
+    artefacts, settings
+):
+    """An interval without a point estimate is not a result."""
+    lines = retrieval_table(artefacts, settings)
+    dense = next(line for line in lines if "gemma4_e2b_fine_tuned_dense" in line)
+    assert dense.count("[") == 3, dense
+    assert "[" in dense and "]" in dense
+
+
+def test_a_system_that_did_not_run_says_not_run(artefacts, settings):
+    """CLAP was not run on this cluster, and the table says so.
+
+    Dropping the row would hide the comparison a reader most wants to see;
+    printing a number for it would be a fabrication.
+    """
+    lines = retrieval_table(artefacts, settings)
+    clap = next(line for line in lines if "clap_dense" in line)
+    assert clap.count("not run") == 3
+
+
+# -- the contrast table -----------------------------------------------------
+def test_the_contrast_is_fine_tuned_minus_zero_shot(artefacts, settings):
+    """The direction is the one the column header asks for.
+
+    The fine-tuned arm retrieves better here, so the difference has to be
+    positive. A sign error would invert the study's only conclusion.
+    """
+    blocks = build_blocks(artefacts, settings)
+    r1 = next(line for line in blocks["contrast"] if line.startswith("| R@1 |"))
+    estimate = float(r1.split("|")[2].split("[")[0])
+    assert estimate > 0
+
+
+def test_the_contrast_pairs_the_two_arms_over_the_same_clips(artefacts, settings):
+    """The arms were scored on the same clips, and the pairing uses that.
+
+    Pairing on clips cancels the between-clip variance, which dominates the
+    comparison. Without it a real difference can hide inside the clip noise.
+    """
+    blocks = build_blocks(artefacts, settings)
+    r1 = next(line for line in blocks["contrast"] if line.startswith("| R@1 |"))
+    assert "positive" in r1
+    assert "excludes zero" in r1
+
+
+# -- the cost table ---------------------------------------------------------
+def test_the_cost_table_adds_up_only_the_rows_it_measured(artefacts):
+    """The total is the sum of the rows above it.
+
+    A total that does not add up is worse than no total: it looks like an
+    account and is not one. The fine-tune row is in it, because the training
+    run wrote its own cost down and the report would otherwise quote a total
+    that omits the stage that cost the most.
+    """
+    lines = cost_table(artefacts)
+    total = next(line for line in lines if line.startswith("| **Total** |"))
+    wall = float(total.split("|")[2].split()[0])
+    cost = float(total.split("|")[5].replace("**", ""))
+    # 600 s + 400 s + 900 s + 24 s of measured work.
+    assert wall == pytest.approx((600.0 + 400.0 + 900.0 + 24.0) / 60.0, abs=0.05)
+    # 0.16 + 0.11 + 0.245 + 0.0033 + 0.0033.
+    assert cost == pytest.approx(0.16 + 0.11 + 0.245 + 0.0033 + 0.0033, abs=0.0002)
+
+
+def test_a_stage_that_was_not_measured_is_not_left_out_of_the_table(artefacts):
+    """A missing row reads as an oversight; a row that says so reads as a fact.
+
+    The report promises a row per stage, and the promise is kept even when
+    the run did not measure one of them.
+    """
+    lines = cost_table(artefacts)
+    for role in ("caption_zero_shot", "finetune", "caption_fine_tuned", "retrieval_*"):
+        row = next(line for line in lines if line.startswith(f"| `{role}` |"))
+        assert "not measured" not in row, role
+
+
+def test_the_failure_analysis_re_run_is_listed_but_not_counted_twice(artefacts):
+    """The failure analysis re-runs retrieval, so it is a second bill.
+
+    Adding it to the total would count work the evaluation stage had
+    already paid for, so it is listed and excluded.
+    """
+    lines = cost_table(artefacts)
+    excluded = next(line for line in lines if "failure-analysis re-run" in line)
+    assert "not in the total" in excluded
+    total = next(line for line in lines if line.startswith("| **Total** |"))
+    cost = float(total.split("|")[5].replace("**", ""))
+    # The same total as above, without the 0.0025 the re-run would have added.
+    assert cost == pytest.approx(0.16 + 0.11 + 0.245 + 0.0033 + 0.0033, abs=0.0002)
+
+
+def test_the_fine_tune_cost_comes_from_the_training_outcome(artefacts):
+    """The training run writes its cost into its own outcome file.
+
+    That file is the only place the fine-tune cost is written down, so a
+    report that read only the cost reports would have nothing to say about
+    the stage that cost the most.
+    """
+    lines = cost_table(artefacts)
+    row = next(line for line in lines if line.startswith("| `finetune` |"))
+    assert "15.0 min" in row
+    assert "0.2450" in row
+
+
+def test_a_cost_report_that_already_carries_the_finetune_stage_is_not_counted_twice(
+    artefacts_tree,
+):
+    """Two records of one run would be two bills for one training run."""
+    results, training = artefacts_tree
+    _write_json(
+        results / "finetuned" / "compute_cost.json",
+        {
+            "stages": [_cost("captioning", 400.0, 0.11), _cost("finetune", 900.0, 0.245)],
+            "total": {},
+        },
+    )
+    collected = collect_artefacts([results], [training])
+    lines = cost_table(collected)
+    row = next(line for line in lines if line.startswith("| `finetune` |"))
+    assert "0.2450" in row
+    total = next(line for line in lines if line.startswith("| **Total** |"))
+    cost = float(total.split("|")[5].replace("**", ""))
+    assert cost == pytest.approx(0.16 + 0.11 + 0.0033 + 0.0033 + 0.245, abs=0.0002)
+
+
+# -- the failure table ------------------------------------------------------
+def test_the_failure_table_covers_every_category_the_report_promises(artefacts):
+    """A category with no row cannot be read as zero.
+
+    The six categories are the ones the method section names, and the table
+    has to account for all of them whether or not the run produced any.
+    """
+    lines = failure_table(artefacts)
+    for category in (
+        "lexical_mismatch",
+        "caption_omits_detail",
+        "ambiguous_gallery",
+        "caption_too_generic",
+        "gallery_confusion",
+        "wrong_audio_content",
+    ):
+        assert any(line.startswith(f"| `{category}` |") for line in lines), category
+
+
+def test_a_category_the_run_did_not_produce_says_not_observed(artefacts):
+    """Zero and not-observed are different facts, and only one is true."""
+    lines = failure_table(artefacts)
+    row = next(line for line in lines if line.startswith("| `gallery_confusion` |"))
+    assert row.count("not observed") == 2
+
+
+# -- the report itself ------------------------------------------------------
+def _report_text() -> str:
+    """A report with an empty block for every name the generator writes."""
+    parts = ["# Report\n"]
+    for name in BLOCKS:
+        begin, end = markers(name)
+        parts.append(f"{begin}\n{end}\n")
+    return "\n".join(parts)
+
+
+def test_the_generator_replaces_the_block_it_is_given(artefacts, settings):
+    """The prose around the block is left alone.
+
+    The prose is written by hand and lives under version control; the
+    numbers are not. A generator that reformatted the document would put
+    every word of it under the generator's control.
+    """
+    blocks = build_blocks(artefacts, settings)
+    text = _report_text()
+    updated = render_report(text, blocks)
+    assert "# Report" in updated
+    for name in BLOCKS:
+        begin, end = markers(name)
+        body = updated.split(begin)[1].split(end)[0]
+        assert body.strip(), name
+
+
+def test_a_report_without_the_marker_cannot_be_filled_in(artefacts, settings):
+    """Refusing is better than leaving the old numbers in place.
+
+    A report that cannot be filled in is a report the operator has to look
+    at. Silently keeping the previous numbers would be a report that lies.
+    """
+    blocks = build_blocks(artefacts, settings)
+    with pytest.raises(ValueError, match="no generated block"):
+        render_report("# Report\n\nNo markers here.\n", blocks)
+
+
+def test_a_stale_table_is_detected(artefacts, settings):
+    """A report whose numbers no longer match the artefacts has to fail.
+
+    The check is the gate: it is what stops a report that describes an older
+    run from being read as if it described this one.
+    """
+    blocks = build_blocks(artefacts, settings)
+    text = render_report(_report_text(), blocks)
+    assert stale_blocks(text, blocks) == []
+    # Move one number and the block is stale.
+    stale = text.replace("0.2000", "0.9000", 1)
+    assert "captioning" in stale_blocks(stale, blocks)
+
+
+def test_the_check_fails_a_report_that_does_not_match_the_artefacts(
+    tables_script, artefacts_tree, tmp_path, monkeypatch
+):
+    """The command exits non-zero when a table is stale."""
+    results, training = artefacts_tree
+    report = tmp_path / "report.md"
+    report.write_text(_report_text(), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "make_report_tables.py",
+            "--results",
+            str(results),
+            "--training",
+            str(training),
+            "--report",
+            str(report),
+            "--check",
+        ],
+    )
+    assert tables_script.main() == 1
+
+
+def test_the_check_passes_a_report_that_matches_the_artefacts(
+    tables_script, artefacts_tree, tmp_path, monkeypatch
+):
+    """The gate is green when there is nothing wrong, or it is never run."""
+    results, training = artefacts_tree
+    report = tmp_path / "report.md"
+    report.write_text(_report_text(), encoding="utf-8")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "make_report_tables.py",
+            "--results",
+            str(results),
+            "--training",
+            str(training),
+            "--report",
+            str(report),
+        ],
+    )
+    assert tables_script.main() == 0
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "make_report_tables.py",
+            "--results",
+            str(results),
+            "--training",
+            str(training),
+            "--report",
+            str(report),
+            "--check",
+        ],
+    )
+    assert tables_script.main() == 0
+
+
+def test_the_report_on_disk_carries_the_generated_blocks():
+    """The report that ships with the repository is fillable.
+
+    A marker that is missing from the committed report means the generator
+    cannot write it, and the numbers in it are then prose by another name.
+    """
+    text = (ROOT / "reports" / "report.md").read_text(encoding="utf-8")
+    for name in BLOCKS:
+        begin, end = markers(name)
+        assert begin in text, name
+        assert end in text, name

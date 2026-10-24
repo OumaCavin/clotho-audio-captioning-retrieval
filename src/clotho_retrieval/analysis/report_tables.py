@@ -1,0 +1,635 @@
+"""The report's measured tables, rendered from the artefacts.
+
+Every number the report prints is produced here from a file on disk. The
+report states the structure of each table; this module supplies the numbers,
+and it will only print a number it found in an artefact. A metric that was
+not measured is printed as such, with the reason the artefact gives, because
+a blank cell and an invented number look the same to a reader and only one of
+them is honest.
+
+The tables sit in the report between HTML comments, so the generator can
+replace them without touching the prose around them. That keeps the prose
+under version control and the numbers under the artefacts' version control,
+which is the arrangement a reviewer can check: every figure in the report
+can be traced to a file, and a file that changes changes the report.
+
+The retrieval intervals are bootstrapped here rather than read from the
+summary, because the summary bootstraps the dense retriever of each
+condition and the report also shows a BM25 control and an oracle. The
+settings come from the summary when there is one, so the intervals printed
+here are the same intervals the summary holds, computed the same way.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from ..metrics.stats import BootstrapResult, bootstrap_ci
+from .artefacts import Artefacts, condition_of_system
+from .summary import compare_pair, per_query_scores
+
+logger = logging.getLogger(__name__)
+
+#: The conditions the report compares, in report order.
+CONDITIONS = ("zero_shot", "fine_tuned")
+
+#: How a condition is named in a table header.
+CONDITION_LABELS = {"zero_shot": "Zero-shot", "fine_tuned": "Fine-tuned"}
+
+#: The caption metrics the results table leads with, and how they are named.
+CAPTION_METRICS: tuple[tuple[str, str], ...] = (
+    ("CIDEr", "CIDEr"),
+    ("SPICE", "SPICE"),
+    ("METEOR", "METEOR"),
+    ("BERTScore_F1", "BERTScore (rescaled)"),
+)
+
+#: The published reference bands for the Clotho evaluation split, as quoted in
+#: the report. These are literature values, not measurements, so they are
+#: written down here rather than read from an artefact.
+PUBLISHED_BANDS = {
+    "CIDEr": "0.55-0.65",
+    "SPICE": "0.11-0.14",
+    "METEOR": "0.25-0.28",
+}
+
+#: The retrieval systems the results table reports, in report order.
+REPORTED_SYSTEMS = (
+    "gemma4_e2b_zero_shot_dense",
+    "gemma4_e2b_fine_tuned_dense",
+    "gemma4_e2b_zero_shot_bm25",
+    "gemma4_e2b_fine_tuned_bm25",
+    "oracle_human_captions",
+    "clap_dense",
+)
+
+#: The retrieval metrics the results table shows.
+RETRIEVAL_METRICS = ("R@1", "R@5", "R@10")
+
+#: The metrics the fine-tuning contrast shows.
+CONTRAST_METRICS = ("R@1", "R@5", "R@10", "mAP@10")
+
+#: The K values the scores are computed at.
+RECALL_AT = (1, 5, 10)
+MAP_AT = (10,)
+
+#: The failure categories, in the order the report lists them, with the
+#: remedy the report gives for each.
+FAILURE_CATEGORIES: tuple[tuple[str, str], ...] = (
+    ("lexical_mismatch", "fuse rankings, or add a cross-encoder"),
+    ("caption_omits_detail", "richer captions, or several per clip"),
+    ("ambiguous_gallery", "not a captioner defect"),
+    ("caption_too_generic", "fine-tune on the target vocabulary"),
+    ("gallery_confusion", "fine-grained acoustic discrimination"),
+    ("wrong_audio_content", "check preprocessing and grounding"),
+)
+
+#: The cost rows the report leads with, in order. A row that was not measured
+#: is printed as such rather than dropped, so the reader can see which parts
+#: of the pipeline the accounting covers.
+COST_ROLES = ("caption_zero_shot", "finetune", "caption_fine_tuned", "retrieval_*")
+
+#: The cost reports that are measured but kept out of the total.
+#:
+#: The failure analysis re-runs retrieval from scratch because the query
+#: embeddings are not persisted, so its bill is a second payment for work the
+#: evaluation stage already paid for. Adding it to the total would count
+#: that work twice.
+EXCLUDED_COST_MARKER = "failure_analysis"
+
+#: The generated blocks of the report, in the order they appear.
+BLOCKS = ("captioning", "retrieval", "contrast", "cost", "failures")
+
+
+@dataclass(frozen=True)
+class BootstrapSettings:
+    """The bootstrap settings the intervals are built with.
+
+    The settings have to match the ones the evaluation used, or the interval
+    printed in the report is not the interval the summary holds. The summary
+    records them, so they are read from it when it is there.
+    """
+
+    n_resamples: int = 10_000
+    confidence_level: float = 0.95
+    seed: int = 3407
+    unit: str = "clip"
+
+    @classmethod
+    def from_summary(cls, summary: Mapping[str, Any] | None) -> BootstrapSettings:
+        """The settings the saved summary was built with."""
+        if not summary:
+            return cls()
+        block = summary.get("bootstrap") or {}
+        return cls(
+            n_resamples=int(block.get("n_resamples", 10_000)),
+            confidence_level=float(block.get("confidence_level", 0.95)),
+            seed=int(block.get("seed", 3407)),
+            unit=str(block.get("unit_of_resampling", "clip")),
+        )
+
+
+def _short_reason(reason: str, limit: int = 240) -> str:
+    """A reason short enough to read in a footnote but long enough to act on.
+
+    The scorer reports a missing jar with the whole path to it, and the path
+    says more about the cluster the run happened on than it does about the
+    metric that could not be scored. The file name is what identifies it, so
+    the directory part is dropped. The exception class is dropped for the
+    same reason: "FileNotFoundError:" in front of "Cannot find JAR file"
+    tells a reader nothing the sentence after it does not already say.
+    """
+    text = " ".join(reason.split())
+    text = re.sub(r"/[\w.\-/]*?([\w.\-]+\.jar)", r"\1", text)
+    text = re.sub(r"^\w*(?:Error|Exception|Warning):\s*", "", text)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "..."
+
+
+def _caption_metrics(artefacts: Artefacts) -> list[tuple[str, str]]:
+    """The caption metrics the table reports, the headline ones first."""
+    ordered: list[tuple[str, str]] = list(CAPTION_METRICS)
+    seen = {key for key, _ in ordered}
+    for payload in artefacts.caption_metrics.values():
+        for key in payload.get("metrics") or {}:
+            if key in seen:
+                continue
+            seen.add(key)
+            ordered.append((str(key), str(key)))
+    return ordered
+
+
+def _caption_value(artefacts: Artefacts, condition: str, metric: str) -> str:
+    """One cell of the captioning table."""
+    payload = artefacts.caption_metrics.get(condition)
+    if payload is None:
+        return "not measured"
+    metrics = payload.get("metrics") or {}
+    if metric not in metrics:
+        return "not measured"
+    try:
+        return f"{float(metrics[metric]):.4f}"
+    except (TypeError, ValueError):
+        return "not measured"
+
+
+def captioning_table(artefacts: Artefacts) -> list[str]:
+    """The captioning table: both conditions against the published bands."""
+    lines = [
+        "| Metric | Zero-shot | Fine-tuned | Published band |",
+        "|---|---|---|---|",
+    ]
+    for key, label in _caption_metrics(artefacts):
+        cells = [_caption_value(artefacts, condition, key) for condition in CONDITIONS]
+        band = PUBLISHED_BANDS.get(key, "-")
+        lines.append(f"| {label} | " + " | ".join(cells) + f" | {band} |")
+    return lines
+
+
+def captioning_notes(artefacts: Artefacts) -> list[str]:
+    """Why each metric was skipped, and what the scorer flagged."""
+    notes: list[str] = []
+    for condition in CONDITIONS:
+        payload = artefacts.caption_metrics.get(condition)
+        if payload is None:
+            continue
+        skipped = payload.get("skipped") or {}
+        for metric, reason in skipped.items():
+            notes.append(f"- **{metric}** ({condition}): {_short_reason(str(reason))}")
+    for condition in CONDITIONS:
+        payload = artefacts.caption_metrics.get(condition)
+        if payload is None:
+            continue
+        for metric, flag in (payload.get("out_of_range_flags") or {}).items():
+            notes.append(f"- **{metric}** ({condition}) is out of range: {_short_reason(str(flag))}")
+    return notes
+
+
+def _system_scores(
+    artefacts: Artefacts, system: str
+) -> tuple[dict[str, np.ndarray] | None, list[str]]:
+    """The per-query scores of a system and the clip each query came from."""
+    for payload in artefacts.retrieval_runs.values():
+        ranks = (payload.get("ranks") or {}).get(system)
+        clips = (payload.get("query_clip_ids") or {}).get(system)
+        if not ranks or not clips or len(ranks) != len(clips):
+            continue
+        scores = per_query_scores(ranks, RECALL_AT, MAP_AT)
+        return scores, [str(clip) for clip in clips]
+    return None, []
+
+
+def _reported_systems(artefacts: Artefacts) -> list[str]:
+    """The systems the table reports: the known ones, then any it finds."""
+    systems = list(REPORTED_SYSTEMS)
+    for payload in artefacts.retrieval_runs.values():
+        for system in payload.get("ranks") or {}:
+            if system not in systems:
+                systems.append(str(system))
+    return systems
+
+
+def retrieval_intervals(
+    artefacts: Artefacts, settings: BootstrapSettings
+) -> dict[str, dict[str, BootstrapResult]]:
+    """The bootstrap interval of every reported system and metric."""
+    intervals: dict[str, dict[str, BootstrapResult]] = {}
+    for system in _reported_systems(artefacts):
+        scores, groups = _system_scores(artefacts, system)
+        if scores is None:
+            continue
+        per_metric: dict[str, BootstrapResult] = {}
+        for metric in RETRIEVAL_METRICS:
+            values = scores.get(metric)
+            if values is None:
+                continue
+            per_metric[metric] = bootstrap_ci(
+                values,
+                name=f"{system}:{metric}",
+                groups=groups,
+                n_resamples=settings.n_resamples,
+                confidence_level=settings.confidence_level,
+                seed=settings.seed,
+                unit=settings.unit,
+            )
+        intervals[system] = per_metric
+    return intervals
+
+
+def retrieval_table(
+    artefacts: Artefacts, settings: BootstrapSettings
+) -> list[str]:
+    """The retrieval table: every system under Protocol B, with intervals."""
+    intervals = retrieval_intervals(artefacts, settings)
+    lines = [
+        "| System | R@1 | R@5 | R@10 |",
+        "|---|---|---|---|",
+    ]
+    for system in _reported_systems(artefacts):
+        cells = []
+        for metric in RETRIEVAL_METRICS:
+            result = intervals.get(system, {}).get(metric)
+            if result is None:
+                cells.append("not run")
+                continue
+            cells.append(
+                f"{result.estimate:.4f} "
+                f"[{result.ci_low:.4f}, {result.ci_high:.4f}]"
+            )
+        lines.append(f"| `{system}` | " + " | ".join(cells) + " |")
+    return lines
+
+
+def contrast_table(artefacts: Artefacts, settings: BootstrapSettings) -> list[str]:
+    """The paired contrast between the two conditions.
+
+    The difference is taken fine-tuned minus zero-shot, and the pairing is
+    over clips, because both arms were scored on the same clips and the
+    between-clip variance dominates the comparison.
+    """
+    lines = [
+        "| Metric | Difference (fine-tuned minus zero-shot) | Cohen's dz | Verdict |",
+        "|---|---|---|---|",
+    ]
+    scores_a, groups_a = _system_scores(artefacts, "gemma4_e2b_fine_tuned_dense")
+    scores_b, groups_b = _system_scores(artefacts, "gemma4_e2b_zero_shot_dense")
+    if scores_a is None or scores_b is None or groups_a != groups_b:
+        for metric in CONTRAST_METRICS:
+            lines.append(f"| {metric} | not measured | - | - |")
+        return lines
+
+    comparison = compare_pair(
+        scores_a,
+        scores_b,
+        groups_a,
+        label_a="fine_tuned",
+        label_b="zero_shot",
+        n_resamples=settings.n_resamples,
+        confidence_level=settings.confidence_level,
+        seed=settings.seed,
+    )
+    delta_key = "delta_fine_tuned_minus_zero_shot"
+    for metric in CONTRAST_METRICS:
+        entry = comparison.get(metric)
+        if entry is None:
+            lines.append(f"| {metric} | not measured | - | - |")
+            continue
+        delta = entry["per_condition"][delta_key]
+        lines.append(
+            f"| {metric} | {delta['estimate']:.4f} "
+            f"[{delta['ci_low']:.4f}, {delta['ci_high']:.4f}] | "
+            f"{entry['cohen_dz']:.3f} | {entry['verdict']} |"
+        )
+    return lines
+
+
+def _condition_in(text: str) -> str | None:
+    """The condition named in a piece of text, if any."""
+    lowered = text.lower()
+    if "zero_shot" in lowered or "zeroshot" in lowered or "zero-shot" in lowered:
+        return "zero_shot"
+    if "fine_tuned" in lowered or "finetuned" in lowered or "fine-tuned" in lowered:
+        return "fine_tuned"
+    return None
+
+
+def _cost_role(stage: str, path: str) -> str:
+    """The report row a cost stage belongs to."""
+    lowered = stage.lower()
+    if lowered.startswith("retrieval"):
+        return "retrieval_*"
+    if "finetune" in lowered or "fine_tune" in lowered:
+        return "finetune"
+    if "caption" in lowered:
+        condition = _condition_in(stage) or _condition_in(path)
+        return f"caption_{condition}" if condition else "caption"
+    return stage
+
+
+def _empty_cost_row() -> dict[str, Any]:
+    """A cost row with nothing measured in it yet."""
+    return {
+        "wall_clock_s": 0.0,
+        "cost_usd": 0.0,
+        "peak_gpu_gb": 0.0,
+        "gpu": "-",
+        "stages": 0,
+    }
+
+
+def _cost_rows(artefacts: Artefacts) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    """The cost rows that enter the total, and the ones kept out of it.
+
+    A stage is identified by the report it came from and by its own name, so
+    two conditions that each keep a file called ``compute_cost.json`` do not
+    collapse into one row.
+    """
+    rows: dict[str, dict[str, Any]] = {}
+    excluded: dict[str, Any] = _empty_cost_row()
+    for path, payload in artefacts.cost_reports.items():
+        for stage in payload.get("stages") or []:
+            if not isinstance(stage, Mapping):
+                continue
+            name = str(stage.get("stage") or "")
+            wall_clock = float(stage.get("wall_clock_s") or 0.0)
+            cost = float(stage.get("cost_usd") or 0.0)
+            peak = float(stage.get("peak_gpu_gb") or 0.0)
+            gpu = str(stage.get("gpu_name") or "-")
+            if EXCLUDED_COST_MARKER in path:
+                excluded["wall_clock_s"] += wall_clock
+                excluded["cost_usd"] += cost
+                excluded["peak_gpu_gb"] = max(excluded["peak_gpu_gb"], peak)
+                excluded["stages"] += 1
+                continue
+            role = _cost_role(name, path)
+            row = rows.setdefault(role, _empty_cost_row())
+            row["wall_clock_s"] += wall_clock
+            row["cost_usd"] += cost
+            row["peak_gpu_gb"] = max(row["peak_gpu_gb"], peak)
+            row["stages"] += 1
+            if row["gpu"] == "-" and gpu != "-":
+                row["gpu"] = gpu
+
+    # The training run writes its cost into its own outcome file rather than
+    # into a cost report, so it is read from there. It is added only when no
+    # cost report already carries a fine-tune stage, because two records of
+    # the same run would be counted twice.
+    outcome = artefacts.training_outcome or {}
+    stage_cost = outcome.get("cost")
+    if isinstance(stage_cost, Mapping) and "finetune" not in rows:
+        rows["finetune"] = {
+            "wall_clock_s": float(stage_cost.get("wall_clock_s") or 0.0),
+            "cost_usd": float(stage_cost.get("cost_usd") or 0.0),
+            "peak_gpu_gb": float(stage_cost.get("peak_gpu_gb") or 0.0),
+            "gpu": str(stage_cost.get("gpu_name") or "-"),
+            "stages": 1,
+        }
+    return rows, excluded
+
+
+def _cost_cell(row: Mapping[str, Any] | None) -> tuple[str, str, str, str]:
+    """The four measured cells of a cost row."""
+    if row is None:
+        return ("not measured in this run", "-", "-", "-")
+    minutes = row["wall_clock_s"] / 60.0
+    peak = row["peak_gpu_gb"]
+    return (
+        f"{minutes:.1f} min",
+        str(row["gpu"]),
+        f"{peak:.2f} GB" if peak else "-",
+        f"{row['cost_usd']:.4f}",
+    )
+
+
+def cost_table(artefacts: Artefacts) -> list[str]:
+    """The compute cost table: what each stage cost, and the total.
+
+    Every row the report promises is printed, whether or not it was measured.
+    A row that was not measured says so, because a missing row reads as an
+    oversight while a row that says it was not measured reads as a fact about
+    the run.
+    """
+    rows, excluded = _cost_rows(artefacts)
+    roles = list(COST_ROLES)
+    roles += [role for role in sorted(rows) if role not in COST_ROLES]
+
+    lines = [
+        "| Stage | Wall clock | GPU | Peak VRAM | Cost (USD) |",
+        "|---|---|---|---|---|",
+    ]
+    total_wall = 0.0
+    total_cost = 0.0
+    total_peak = 0.0
+    total_gpu = "-"
+    for role in roles:
+        row = rows.get(role)
+        wall, gpu, peak, cost = _cost_cell(row)
+        lines.append(f"| `{role}` | {wall} | {gpu} | {peak} | {cost} |")
+        if row is None:
+            continue
+        total_wall += row["wall_clock_s"]
+        total_cost += row["cost_usd"]
+        total_peak = max(total_peak, row["peak_gpu_gb"])
+        if total_gpu == "-" and str(row["gpu"]) != "-":
+            total_gpu = str(row["gpu"])
+    lines.append(
+        f"| **Total** | {total_wall / 60.0:.1f} min | {total_gpu} | "
+        f"{total_peak:.2f} GB | **{total_cost:.4f}** |"
+    )
+    if excluded["stages"]:
+        wall, gpu, peak, cost = _cost_cell(excluded)
+        lines.append(
+            "| *failure-analysis re-run (not in the total)* | "
+            f"{wall} | {gpu} | {peak} | {cost} |"
+        )
+    return lines
+
+
+def cost_notes(artefacts: Artefacts) -> list[str]:
+    """The rate the dollars were computed at, and what the total excludes."""
+    notes: list[str] = []
+    rates: dict[str, float] = {}
+    for payload in artefacts.cost_reports.values():
+        for stage in payload.get("stages") or []:
+            if not isinstance(stage, Mapping):
+                continue
+            gpu = str(stage.get("gpu_name") or "")
+            rate = stage.get("gpu_hourly_usd")
+            if gpu and rate is not None:
+                rates[gpu] = float(rate)
+    for gpu, rate in sorted(rates.items()):
+        notes.append(f"- {gpu} at ${rate:.2f} per accelerator-hour.")
+    _, excluded = _cost_rows(artefacts)
+    if excluded["stages"]:
+        notes.append(
+            f"- The failure-analysis re-run ({excluded['stages']} stages, "
+            f"${excluded['cost_usd']:.4f}) is listed but kept out of the total, "
+            "because it repeats retrieval the evaluation stage had already paid "
+            "for."
+        )
+    return notes
+
+
+def _failure_reports(artefacts: Artefacts) -> dict[str, dict[str, Any]]:
+    """The failure reports, keyed by the condition they belong to."""
+    reports: dict[str, dict[str, Any]] = {}
+    for stem, payload in artefacts.failure_reports.items():
+        system = stem[len("failures_") :] if stem.startswith("failures_") else stem
+        reports.setdefault(condition_of_system(system), payload)
+    return reports
+
+
+def _failure_categories(reports: Mapping[str, dict[str, Any]]) -> list[str]:
+    """The categories the table reports, the known ones first."""
+    ordered = [name for name, _ in FAILURE_CATEGORIES]
+    for payload in reports.values():
+        for name in payload.get("category_shares") or {}:
+            if name not in ordered:
+                ordered.append(str(name))
+    return ordered
+
+
+def failure_table(artefacts: Artefacts) -> list[str]:
+    """The failure table: the share of failures in each category."""
+    reports = _failure_reports(artefacts)
+    remedies = dict(FAILURE_CATEGORIES)
+    lines = [
+        "| Category | Share (zero-shot) | Mean rank (zero-shot) "
+        "| Share (fine-tuned) | Mean rank (fine-tuned) | Remedy |",
+        "|---|---|---|---|---|---|",
+    ]
+    for category in _failure_categories(reports):
+        cells = []
+        for condition in CONDITIONS:
+            payload = reports.get(condition) or {}
+            shares = payload.get("category_shares") or {}
+            ranks = payload.get("mean_rank_by_category") or {}
+            if category not in shares:
+                cells.append("not observed")
+                cells.append("-")
+                continue
+            cells.append(f"{float(shares[category]):.4f}")
+            if category in ranks:
+                cells.append(f"{float(ranks[category]):.1f}")
+            else:
+                cells.append("-")
+        remedy = remedies.get(category, "-")
+        lines.append(f"| `{category}` | " + " | ".join(cells) + f" | {remedy} |")
+    return lines
+
+
+def failure_notes(artefacts: Artefacts) -> list[str]:
+    """How many queries failed, and over how many, for each condition."""
+    notes: list[str] = []
+    for condition in CONDITIONS:
+        payload = _failure_reports(artefacts).get(condition)
+        if payload is None:
+            continue
+        failures = int(payload.get("n_failures") or 0)
+        queries = int(payload.get("n_queries") or 0)
+        threshold = int(payload.get("failure_threshold") or 10)
+        system = str(payload.get("system") or "the dense retriever")
+        if queries:
+            share = failures / queries
+            notes.append(
+                f"- `{system}` ({condition}): {failures:,} of {queries:,} queries "
+                f"ranked below {threshold} ({share:.1%})."
+            )
+        else:
+            notes.append(f"- `{system}` ({condition}): {failures:,} failures.")
+    return notes
+
+
+def build_blocks(
+    artefacts: Artefacts, settings: BootstrapSettings | None = None
+) -> dict[str, list[str]]:
+    """Every generated block of the report."""
+    settings = settings or BootstrapSettings.from_summary(artefacts.summary)
+    captioning = captioning_table(artefacts)
+    notes = captioning_notes(artefacts)
+    failures = failure_table(artefacts)
+    failure_notes_lines = failure_notes(artefacts)
+    cost = cost_table(artefacts)
+    cost_notes_lines = cost_notes(artefacts)
+    return {
+        "captioning": captioning + ([""] + notes if notes else []),
+        "retrieval": retrieval_table(artefacts, settings),
+        "contrast": contrast_table(artefacts, settings),
+        "cost": cost + ([""] + cost_notes_lines if cost_notes_lines else []),
+        "failures": failures + ([""] + failure_notes_lines if failure_notes_lines else []),
+    }
+
+
+def markers(name: str) -> tuple[str, str]:
+    """The comment pair that delimits a generated block."""
+    return f"<!-- BEGIN GENERATED: {name} -->", f"<!-- END GENERATED: {name} -->"
+
+
+def render_report(text: str, blocks: Mapping[str, Sequence[str]]) -> str:
+    """Replace every generated block in the report with the rendered tables.
+
+    Raises:
+        ValueError: If the report does not carry the block. A report without
+            the marker cannot be filled in, and silently leaving the old
+            numbers in place would be worse than refusing.
+    """
+    for name, lines in blocks.items():
+        begin, end = markers(name)
+        start = text.find(begin)
+        stop = text.find(end)
+        if start < 0 or stop < 0:
+            raise ValueError(
+                f"The report has no generated block for {name!r}. It needs "
+                f"the line {begin} and the line {end}."
+            )
+        if stop < start:
+            raise ValueError(
+                f"The generated block for {name!r} closes before it opens."
+            )
+        body = "\n".join(lines)
+        text = text[: start + len(begin)] + "\n" + body + "\n" + text[stop:]
+    return text
+
+
+def stale_blocks(text: str, blocks: Mapping[str, Sequence[str]]) -> list[str]:
+    """The generated blocks whose content does not match the artefacts."""
+    stale: list[str] = []
+    for name in blocks:
+        begin, end = markers(name)
+        start = text.find(begin)
+        stop = text.find(end)
+        if start < 0 or stop < 0:
+            stale.append(name)
+            continue
+        current = text[start + len(begin) : stop].strip("\n")
+        wanted = "\n".join(blocks[name]).strip("\n")
+        if current != wanted:
+            stale.append(name)
+    return stale
