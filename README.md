@@ -179,6 +179,28 @@ python scripts/run_failure_analysis.py --condition zero_shot
 python scripts/make_figures.py
 ```
 
+### Recovering the training curve from a printed log
+
+The trainer prints every record it logs, so a log file holds the whole history
+of a run even when the run predates the code that persists the curve. That
+history can be recovered from the log without repeating any GPU work:
+
+```bash
+python scripts/recover_training_history.py \
+    --log logs/stage_finetune.log \
+    --out runs/gemma4-e2b-lora \
+    --run-name gemma4-e2b-clotho-lora
+```
+
+It writes `training_history.json`, the curve `training_history.png` and the
+numbers the picture was drawn from into `data/training_history.json`.
+
+The trainer does not log the step, so the step is recovered from the progress
+bar printed immediately before each record. Where no bar is available the
+scale falls back to the epoch, and then to the ordinal of the record, and the
+history says which source it used. The figure labels its horizontal axis to
+match, so a curve whose axis counts log events is never labelled "Step".
+
 Do **not** install the `metrics` extra. `aac-metrics` depends on `msclap`,
 and `msclap` pins `transformers<5.0.0`, which is below the floor Gemma 4
 needs. Installing the extra normally silently downgrades `transformers`

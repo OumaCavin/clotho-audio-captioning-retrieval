@@ -24,13 +24,23 @@ This module keeps the log in two places:
 Neither is allowed to break the run. A missing matplotlib or a read-only
 output directory costs the picture and nothing else: the training itself is
 the deliverable, and the picture is an explanation of it.
+
+A third source exists for the same file. The trainer prints every record it
+logs, so a log file holds the whole history of a run even when the run was
+started before the code that persists the history existed. That is the case
+:func:`parse_trainer_log` and :func:`recover_training_history` exist for:
+the run is over, the log is what is left, and the curve can still be
+recovered from it.
 """
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
+import re
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -288,3 +298,333 @@ def write_training_history(
     except Exception as exc:  # noqa: BLE001 - the picture is optional
         logger.warning("The training curve could not be drawn (%s).", exc)
     return path
+
+
+# --------------------------------------------------------------------------
+# Recovering the history from a printed log
+# --------------------------------------------------------------------------
+
+#: The trainer prints each log event as a dict literal.
+_RECORD_RE = re.compile(r"\{[^{}]*\}")
+
+#: The trainer's progress bar prints "10/3600 [00:26<2:23:10,  2.39s/it]".
+_COUNTER_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*\[")
+
+#: The keys that mark the trainer's closing summary rather than a log event.
+_SUMMARY_KEYS = (
+    "train_loss",
+    "train_runtime",
+    "train_samples_per_second",
+    "train_steps_per_second",
+)
+
+#: The numbers the run's own outcome file holds, and that the history
+#: records as well.
+_OUTCOME_KEYS = (
+    "train_loss",
+    "eval_loss",
+    "train_runtime_s",
+    "peak_gpu_gb",
+    "samples_per_second",
+    "n_train_records",
+    "n_eval_records",
+    "effective_batch_size",
+    "measured_tokens_per_record",
+)
+
+
+@dataclass
+class ParsedTrainerLog:
+    """What a printed training log says about the run it recorded.
+
+    The records are in the order the trainer logged them, so the training
+    and the evaluation events are interleaved the way they happened.
+    """
+
+    records: list[dict[str, float]] = field(default_factory=list)
+    final: dict[str, Any] = field(default_factory=dict)
+    total_steps: int | None = None
+    epochs: float | None = None
+    step_source: str = "none"
+
+    def to_history(self, run_name: str) -> TrainingHistory:
+        """The recovered history, ready to be written."""
+        return TrainingHistory(
+            run_name=run_name,
+            records=[dict(record) for record in self.records],
+            final=dict(self.final),
+        )
+
+
+def _literal_dicts(text: str) -> list[tuple[int, dict[str, Any]]]:
+    """Every dict literal in the text, with where it was found.
+
+    The trainer writes its records with ``str`` formatting, so the literal
+    is a valid Python dict of strings. Anything that is not one is not a
+    record and is passed over.
+    """
+    found: list[tuple[int, dict[str, Any]]] = []
+    for match in _RECORD_RE.finditer(text):
+        try:
+            value = ast.literal_eval(match.group(0))
+        except (ValueError, SyntaxError):
+            continue
+        if isinstance(value, dict) and all(isinstance(key, str) for key in value):
+            found.append((match.start(), value))
+    return found
+
+
+def _progress_counters(text: str) -> list[tuple[int, int, int]]:
+    """Every progress-bar counter in the text: where, the count, the total."""
+    return [
+        (match.start(), int(match.group(1)), int(match.group(2)))
+        for match in _COUNTER_RE.finditer(text)
+    ]
+
+
+def _to_float(value: Any) -> float | None:
+    """The value as a number, or ``None`` when it is not one."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if number != number:  # NaN, which is not a measurement.
+        return None
+    return number
+
+
+def _most_common(values: Sequence[int]) -> int | None:
+    """The value that appears most often, and the larger one on a tie."""
+    counts: dict[int, int] = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    if not counts:
+        return None
+    return max(counts.items(), key=lambda item: (item[1], item[0]))[0]
+
+
+def _step_source(sources: set[str]) -> str:
+    """One word for where the step axis came from.
+
+    The history says which of the three it used, so a reader looking at
+    the curve is never left guessing what the axis means.
+    """
+    if not sources:
+        return "none"
+    if len(sources) == 1:
+        return next(iter(sources))
+    return "mixed"
+
+
+def parse_trainer_log(text: str) -> ParsedTrainerLog:
+    """Recover the trainer's records from a printed training log.
+
+    Two things have to be recovered rather than read.
+
+    The values
+        The trainer prints its numbers as strings, because it writes the
+        dict with ``str`` formatting. :func:`clean_record` converts them,
+        and drops the ones that are not numbers.
+
+    The step
+        The trainer does not log the step at all, so the progress bar is
+        read instead. The bar's counter is the step the run had reached
+        when the event was logged, and the counter printed immediately
+        before a record is that record's step. This is exact.
+
+        Where a record has no counter before it, the step is recovered
+        from the epoch instead. The run's total steps come from the bar's
+        total and the run's epoch count comes from the trainer's closing
+        summary, so a record's epoch says which step it was. That scale is
+        only used when it adds up: the last record of the run has to land
+        on the run's total, or the total is not the total and the scale
+        is discarded.
+
+        Where neither is available the records are numbered in order,
+        which keeps the curve monotonic even though the axis is then a
+        count of log events rather than a count of steps. The history says
+        which of the three it used, so a reader is never left guessing
+        what the axis means.
+    """
+    events = _literal_dicts(text)
+    counters = _progress_counters(text)
+    counter_starts = [start for start, _, _ in counters]
+
+    summary: dict[str, Any] = {}
+    training: list[tuple[int, dict[str, Any]]] = []
+    evaluation: list[tuple[int, dict[str, Any]]] = []
+    for position, event in events:
+        if any(key in event for key in _SUMMARY_KEYS):
+            # The trainer's closing summary. The last one wins, because a
+            # log may hold more than one run.
+            summary = dict(event)
+        elif "eval_loss" in event:
+            evaluation.append((position, event))
+        elif "loss" in event:
+            training.append((position, event))
+
+    # The step of each training record, read off the progress bar.
+    bar_steps: dict[int, int] = {}
+    bar_totals: list[int] = []
+    for position, _ in training:
+        index = bisect_left(counter_starts, position) - 1
+        if index < 0:
+            continue
+        count, total = counters[index][1], counters[index][2]
+        bar_steps[position] = count
+        bar_totals.append(total)
+    total_steps = _most_common(bar_totals)
+    if total_steps is None and counters:
+        # No record was preceded by a counter, which is what a log looks
+        # like when its two streams were interleaved out of order. The
+        # training bar still says how many steps the run had.
+        total_steps = _most_common([total for _, _, total in counters])
+
+    epochs: float | None = None
+    if summary.get("epoch") is not None:
+        candidate = _to_float(summary.get("epoch"))
+        if candidate is not None and candidate > 0:
+            epochs = candidate
+    if epochs is None:
+        for _, event in reversed(evaluation):
+            candidate = _to_float(event.get("epoch"))
+            if candidate is not None and candidate > 0:
+                epochs = candidate
+                break
+
+    steps_per_epoch = None
+    if total_steps is not None and epochs:
+        candidate = total_steps / epochs
+        # The scale is only used if the last record of the run lands on the
+        # run's total number of steps. A total that belongs to another
+        # progress bar in the log would give a plausible but wrong scale,
+        # and a wrong scale is worse than no scale.
+        last_epoch = _to_float(training[-1][1].get("epoch")) if training else None
+        if last_epoch is not None and abs(last_epoch * candidate - total_steps) <= max(
+            1.0, 0.01 * total_steps
+        ):
+            steps_per_epoch = candidate
+        else:
+            logger.warning(
+                "The epoch scale implied by %d total steps does not add up; "
+                "the step axis falls back to the order of the records.",
+                total_steps,
+            )
+
+    # The records, in the order the trainer logged them.
+    records: list[dict[str, float]] = []
+    sources: set[str] = set()
+    ordinal = 0
+    for position, event in sorted(training + evaluation, key=lambda item: item[0]):
+        record = clean_record(event)
+        if not record:
+            continue
+        if "loss" in record:
+            ordinal += 1
+            step: float | None = None
+            source = "record ordinal"
+            bar_total = None
+            index = bisect_left(counter_starts, position) - 1
+            if index >= 0:
+                bar_total = counters[index][2]
+            if position in bar_steps and (total_steps is None or bar_total == total_steps):
+                step = float(bar_steps[position])
+                source = "progress bar"
+            elif steps_per_epoch is not None and record.get("epoch") is not None:
+                step = float(round(record["epoch"] * steps_per_epoch))
+                source = "epoch"
+            if step is None:
+                step = float(ordinal)
+            record["step"] = step
+            sources.add(source)
+        records.append(record)
+
+    step_source = _step_source(sources)
+
+    final: dict[str, Any] = {}
+    train_loss = _to_float(summary.get("train_loss"))
+    if train_loss is not None:
+        final["train_loss"] = train_loss
+    runtime = _to_float(summary.get("train_runtime"))
+    if runtime is not None:
+        final["train_runtime_s"] = runtime
+    rate = _to_float(summary.get("train_samples_per_second"))
+    if rate is not None:
+        final["samples_per_second"] = rate
+    if evaluation:
+        last_eval = _to_float(evaluation[-1][1].get("eval_loss"))
+        if last_eval is not None:
+            final["eval_loss"] = last_eval
+    if epochs is not None:
+        final["epochs"] = epochs
+    if total_steps is not None:
+        final["total_steps"] = total_steps
+    final["step_source"] = step_source
+
+    logger.info(
+        "Recovered %d records from the printed log (%d training, %d evaluation).",
+        len(records),
+        len(training),
+        len(evaluation),
+    )
+    return ParsedTrainerLog(
+        records=records,
+        final=final,
+        total_steps=total_steps,
+        epochs=epochs,
+        step_source=step_source,
+    )
+
+
+def history_from_log_text(text: str, *, run_name: str) -> TrainingHistory:
+    """The history a printed training log describes."""
+    return parse_trainer_log(text).to_history(run_name)
+
+
+def _outcome_numbers(run_dir: Path) -> dict[str, Any]:
+    """The numbers the run's own outcome file holds, if it is there.
+
+    The outcome file was written by the run itself, so it is the better
+    source for the closing numbers than a log that has to be parsed.
+    """
+    path = run_dir / "training_outcome.json"
+    if not path.exists():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("The outcome file could not be read (%s).", exc)
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {
+        key: payload[key] for key in _OUTCOME_KEYS if payload.get(key) is not None
+    }
+
+
+def recover_training_history(
+    log_path: Path | str,
+    output_dir: Path | str,
+    *,
+    run_name: str,
+    final: Mapping[str, Any] | None = None,
+) -> Path:
+    """Rebuild the history and the curve from a printed training log.
+
+    This is the third way to write the same two files. The run it recovers
+    was started before the code that persists the history existed, so the
+    log is the only record of what happened during it, and the curve can
+    still be recovered from it.
+
+    The numbers the run's outcome file already holds win over the ones
+    read from the log, and the caller's ``final`` mapping wins over both.
+    """
+    output_dir = Path(output_dir)
+    text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    parsed = parse_trainer_log(text)
+    merged = dict(parsed.final)
+    merged.update(_outcome_numbers(output_dir))
+    merged.update(final or {})
+    return write_training_history(
+        parsed.records, output_dir, run_name=run_name, final=merged
+    )
