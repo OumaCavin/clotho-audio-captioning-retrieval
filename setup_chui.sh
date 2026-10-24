@@ -567,6 +567,133 @@ pip_install install "${PIP_ARGS[@]}" \
   "torchlibrosa>=0.1.0,<0.2.0" \
   "scikit-learn>=1.3.1"
 
+# --------------------------------------------------------------------------
+# The Java runtime and the metric jars
+# --------------------------------------------------------------------------
+
+print_step "Resolving a Java runtime for METEOR and SPICE"
+# METEOR and SPICE are Java programs, and so is the Stanford PTB tokeniser
+# that the published Clotho captioning numbers were produced with. Without a
+# usable JVM the captioning stage still runs, but it scores on whitespace
+# tokenisation, which is not the convention the literature used, and METEOR
+# and SPICE are recorded as skipped.
+#
+# The setup script does not decide what a usable runtime is. The metric
+# library keeps the acceptable range in one place and refuses a JVM outside
+# it, so scripts/resolve_java.py asks the library rather than parsing a
+# version string here. One definition is easier to trust than two, and the
+# metric stage asks the same module, so the runtime installed here is the
+# runtime the metric stage accepts.
+RESOLVED_JAVA=""
+RESOLVED_JAVA_HOME=""
+
+read_the_java_runtime() {
+  local resolved=""
+  local status=0
+  resolved="$(python "${REPO_DIR}/scripts/resolve_java.py" --env-path "${CONDA_ENV_PATH}")" \
+    || status=$?
+  if [ "${status}" -ne 0 ]; then
+    return "${status}"
+  fi
+  RESOLVED_JAVA="$(printf '%s\n' "${resolved}" | sed -n '1p')"
+  RESOLVED_JAVA_HOME="$(printf '%s\n' "${resolved}" | sed -n '2p')"
+  return 0
+}
+
+JAVA_STATUS=0
+read_the_java_runtime || JAVA_STATUS=$?
+if [ "${JAVA_STATUS}" -eq 0 ]; then
+  print_success "Java runtime: ${RESOLVED_JAVA}"
+elif [ "${JAVA_STATUS}" -eq 2 ]; then
+  print_warning "the metric suite could not be imported, so no runtime was judged"
+else
+  print_info "no Java runtime the metric suite accepts was found on this node"
+  print_step "Installing one into the environment with conda"
+  # The range is the metric library's own, not a preference. aac-metrics
+  # refuses a JVM whose major version is outside 8 to 13, because the
+  # Stanford Scene Graph Parser that SPICE uses fails on a newer one. It is
+  # a constraint of the metric in the same way the transformers floor above
+  # is a constraint of Gemma 4.
+  if conda install -y -p "${CONDA_ENV_PATH}" -c conda-forge "openjdk>=8,<14"; then
+    print_success "Installed a Java runtime into ${CONDA_ENV_PATH}"
+    JAVA_STATUS=0
+    read_the_java_runtime || JAVA_STATUS=$?
+    if [ "${JAVA_STATUS}" -eq 0 ]; then
+      print_success "Java runtime: ${RESOLVED_JAVA}"
+    else
+      print_warning "the installed runtime is not one the metric suite accepts"
+    fi
+  else
+    print_warning "conda could not install a Java runtime"
+  fi
+fi
+
+if [ -z "${RESOLVED_JAVA}" ]; then
+  print_warning "no Java runtime is available"
+  print_info "METEOR and SPICE will be recorded as skipped, and the captions will be"
+  print_info "scored on whitespace tokenisation, which is not the convention the"
+  print_info "published Clotho numbers were produced with"
+fi
+
+print_step "Fetching the PTB tokenizer, the METEOR jar and the SPICE parser"
+# The three are Java programs that are not part of the Python package, and
+# the downloader that ships with the package fetches them into its cache
+# directory, which the setup script has already pointed at scratch.
+#
+# They are fetched one at a time on purpose. A download that fails costs the
+# metric it belongs to and not the other two, which is the rule the metric
+# stage follows when it calls the metrics one at a time.
+#
+# The model downloads are turned off. The FENSE, BERTScore and CLAP models
+# are gigabytes of weights for metrics this project does not report, and the
+# compute nodes of this cluster have no route out to the internet to fetch
+# them later.
+DOWNLOADER=""
+if command -v aac-metrics-download >/dev/null 2>&1; then
+  DOWNLOADER="$(command -v aac-metrics-download)"
+elif [ -x "${CONDA_ENV_PATH}/bin/aac-metrics-download" ]; then
+  DOWNLOADER="${CONDA_ENV_PATH}/bin/aac-metrics-download"
+fi
+
+fetch_a_metric() {
+  local what="$1"
+  shift
+  if "${DOWNLOADER}" --cache_path "${AAC_METRICS_CACHE_PATH}" \
+       --tmp_path "${AAC_METRICS_TMP_PATH}" \
+       --fense false --bert_score false --clap false "$@"; then
+    print_success "fetched ${what}"
+  else
+    print_warning "could not fetch ${what}; the metrics that need it will be skipped"
+  fi
+}
+
+if [ -z "${DOWNLOADER}" ]; then
+  print_warning "the aac-metrics downloader is not installed, so the jars were not fetched"
+else
+  fetch_a_metric "the PTB tokenizer" --ptb_tokenizer true --meteor false --spice false
+  fetch_a_metric "the METEOR jar" --ptb_tokenizer false --meteor true --spice false
+  fetch_a_metric "the SPICE parser" --ptb_tokenizer false --meteor false --spice true
+fi
+
+print_step "Checking what the metric suite can now compute"
+# The three paths are the ones the library itself uses, so a check here and
+# a lookup at run time cannot disagree about where a jar belongs.
+check_a_jar() {
+  local what="$1"
+  local path="$2"
+  if [ -f "${path}" ]; then
+    print_success "${what}: ${path}"
+  else
+    print_warning "${what} is missing: ${path}"
+  fi
+}
+check_a_jar "the PTB tokenizer" \
+  "${AAC_METRICS_CACHE_PATH}/aac-metrics/stanford_nlp/stanford-corenlp-3.4.1.jar"
+check_a_jar "the METEOR jar" \
+  "${AAC_METRICS_CACHE_PATH}/aac-metrics/meteor/meteor-1.5.jar"
+check_a_jar "the SPICE parser" \
+  "${AAC_METRICS_CACHE_PATH}/aac-metrics/spice/spice-1.0.jar"
+
 print_step "Verifying the environment"
 # pip check compares the declared requirements of the installed packages with
 # each other. Three of the conflicts it reports are deliberate, and the old
@@ -633,6 +760,27 @@ else
   print_info "no proxy is set on this node; the job will use a direct route"
 fi
 
+# The Java runtime is carried into the job for the same reason the proxy is:
+# the metric stage runs on a compute node, and the runtime the setup checked
+# is the one the job has to use. A job that found a different java, or none,
+# would score the captions on a different tokenisation from the one the
+# setup reported.
+#
+# An empty value is not written out. aac-metrics reads the variable and
+# treats an empty string as a path, so exporting an empty one would be
+# worse than exporting nothing.
+JAVA_EXPORTS=""
+if [ -n "${RESOLVED_JAVA}" ]; then
+  printf -v java_quoted '%q' "${RESOLVED_JAVA}"
+  JAVA_EXPORTS="export AAC_METRICS_JAVA_PATH=${java_quoted}
+"
+  if [ -n "${RESOLVED_JAVA_HOME}" ]; then
+    printf -v java_home_quoted '%q' "${RESOLVED_JAVA_HOME}"
+    JAVA_EXPORTS="${JAVA_EXPORTS}export JAVA_HOME=${java_home_quoted}
+"
+  fi
+fi
+
 cat > "${ENV_FILE}" <<EOF
 # Written by setup_chui.sh. Source it before running anything by hand:
 #   source ${ENV_FILE}
@@ -675,6 +823,10 @@ export MPLCONFIGDIR="${SCRATCH_ROOT}/cache/matplotlib"
 export AAC_METRICS_CACHE_PATH="${SCRATCH_ROOT}/cache/aac_metrics"
 export AAC_METRICS_TMP_PATH="${SCRATCH_ROOT}/tmp"
 export NLTK_DATA="${SCRATCH_ROOT}/cache/nltk"
+
+# The Java runtime the setup script checked, so the job scores the captions
+# on the same tokenisation the setup reported.
+${JAVA_EXPORTS}
 
 export TMPDIR="${SCRATCH_ROOT}/tmp"
 export TEMP="${SCRATCH_ROOT}/tmp"
