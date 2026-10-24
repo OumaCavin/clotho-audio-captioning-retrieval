@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+import types
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -104,3 +106,55 @@ def sample_split(synthetic_clotho_csv: Path):
     from clotho_retrieval.data.clotho import load_split
 
     return load_split(synthetic_clotho_csv, "evaluation", require_audio=False)
+
+
+# -- putting stand-ins where the library looks for them ------------------------
+
+
+@pytest.fixture
+def install_transformers_classes(monkeypatch: pytest.MonkeyPatch):
+    """Install stand-in classes as the ``transformers`` module itself.
+
+    The fixture hands back a callable. Give it the classes to put in place,
+    keyed by the name they are exported under, and it installs them where
+    ``from transformers import ...`` finds them::
+
+        install_transformers_classes(ClapModel=StandIn, ClapProcessor=StandIn)
+
+    Why a module and not a patched attribute
+    ---------------------------------------
+
+    Patching ``transformers.ClapModel`` does not put a stand-in where the
+    encoder looks for one, and the failure is silent.
+
+    ``transformers`` is a lazy module: reading an attribute that has not been
+    resolved yet imports the module that defines it. The first such read also
+    imports ``transformers.processing_utils``, which re-executes
+    ``transformers/__init__.py`` in a fresh namespace to collect the processor
+    attribute classes. That re-execution ends with
+    ``sys.modules["transformers"] = _LazyModule(...)``, so the entry in
+    ``sys.modules`` is replaced by a new object while the name ``transformers``
+    still refers to the old one.
+
+    A patch applied to the name therefore lands on a module the import system
+    no longer consults. The encoder's ``from transformers import ClapModel``
+    then reads the real class, the real checkpoint is downloaded, and the test
+    still passes, because the real model is in evaluation mode as well.
+
+    Installing the stand-in as ``sys.modules["transformers"]`` puts it where
+    the import statement looks, which is the only place that matters. The
+    stand-in carries the real package's ``__path__`` as well, so that a
+    submodule imported inside a test still resolves.
+    """
+
+    def install(**classes: Any) -> types.ModuleType:
+        import transformers
+
+        stand_in = types.ModuleType("transformers")
+        stand_in.__path__ = list(getattr(transformers, "__path__", []))
+        for name, value in classes.items():
+            setattr(stand_in, name, value)
+        monkeypatch.setitem(sys.modules, "transformers", stand_in)
+        return stand_in
+
+    return install

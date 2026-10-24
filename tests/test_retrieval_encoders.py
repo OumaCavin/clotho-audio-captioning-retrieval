@@ -10,6 +10,12 @@ anyone noticing.
 The stand-ins here stand in for the weights, which cannot be downloaded in a
 test, and not for the model itself: the module that gets moved and switched
 to evaluation mode is a real one.
+
+They are installed as the ``transformers`` module rather than patched onto it.
+A patch on the name does not reach an import statement, and the failure is
+silent: the encoder loads the real checkpoint, which is in evaluation mode as
+well, so the test passes. The ``install_transformers_classes`` fixture in
+``conftest.py`` sets out the whole of the reason.
 """
 
 from __future__ import annotations
@@ -48,10 +54,11 @@ def test_naming_no_device_leaves_the_model_where_it_was() -> None:
     assert moved.training is False
 
 
-def test_the_encoder_loads_its_model_ready_to_encode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_encoder_loads_its_model_ready_to_encode(
+    install_transformers_classes, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The wiring, not only the helper: the encoder's own model is ready."""
     torch = pytest.importorskip("torch")
-    import transformers
 
     class _StandInWeights:
         @classmethod
@@ -63,8 +70,9 @@ def test_the_encoder_loads_its_model_ready_to_encode(monkeypatch: pytest.MonkeyP
         def from_pretrained(cls, *args: object, **kwargs: object) -> object:
             return object()
 
-    monkeypatch.setattr(transformers, "ClapModel", _StandInWeights)
-    monkeypatch.setattr(transformers, "ClapProcessor", _StandInProcessor)
+    install_transformers_classes(
+        ClapModel=_StandInWeights, ClapProcessor=_StandInProcessor
+    )
     monkeypatch.setattr(
         "clotho_retrieval.retrieval.encoders.load_with_hub_guidance",
         lambda loader, *, model_id: loader(),
@@ -73,4 +81,8 @@ def test_the_encoder_loads_its_model_ready_to_encode(monkeypatch: pytest.MonkeyP
     encoder = AudioTextEncoder("laion/clap-htsat-unfused")
     encoder.load()
 
+    # The stand-in is checked for as well as the mode. A model in evaluation
+    # mode is what the real checkpoint gives too, so the mode alone cannot
+    # tell that the stand-in was used rather than the real weights.
+    assert isinstance(encoder._model, torch.nn.Linear)
     assert encoder._model.training is False
