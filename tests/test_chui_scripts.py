@@ -2339,6 +2339,180 @@ def _run_the_verdict(root: Path, present: set[str]) -> subprocess.CompletedProce
     )
 
 
+# -- the failures stage -------------------------------------------------------
+#: A fixed time, so the ages of the artefacts do not depend on when the test
+#: runs. The three artefacts of a condition are laid out at three moments:
+#: the captions, the retrieval evaluation derived from them, and the failure
+#: report derived from the evaluation.
+_BASE_TIME = 1_700_000_000.0
+
+
+def _run_the_failures_stage(root: Path, *, stale: bool) -> tuple[int, str, str, str]:
+    """Run the pipeline's own failures stage against a fake interpreter.
+
+    The artefacts are laid out the way the pipeline lays them out. ``stale``
+    makes the failure report older than the retrieval evaluation, so the
+    report describes ranks that are no longer on disk.
+
+    Returns the exit status of the stage, its standard output, its standard
+    error, and what the fake interpreter was asked to do.
+    """
+    results = root / "results"
+    results.mkdir(parents=True, exist_ok=True)
+    captions_zero = results / "captions_zero_shot_evaluation.json"
+    captions_ft = results / "captions_fine_tuned_evaluation.json"
+    retrieval_zero = results / "retrieval_zero_shot_evaluation.json"
+    retrieval_ft = results / "retrieval_fine_tuned_evaluation.json"
+    failures_zero = results / "failures_gemma4_e2b_zero_shot_dense.json"
+    failures_ft = results / "failures_gemma4_e2b_fine_tuned_dense.json"
+
+    for path in (captions_zero, captions_ft, retrieval_zero, retrieval_ft):
+        path.write_text("{}\n", encoding="utf-8")
+    for path in (failures_zero, failures_ft):
+        path.write_text("{}\n", encoding="utf-8")
+
+    # The captions are the oldest, the evaluation comes after them, and the
+    # report after that. A stale report is written before the evaluation.
+    for path in (captions_zero, captions_ft):
+        os.utime(path, (_BASE_TIME, _BASE_TIME))
+    for path in (retrieval_zero, retrieval_ft):
+        os.utime(path, (_BASE_TIME + 100, _BASE_TIME + 100))
+    report_time = _BASE_TIME + 50 if stale else _BASE_TIME + 200
+    for path in (failures_zero, failures_ft):
+        os.utime(path, (report_time, report_time))
+
+    fakebin = _fake_interpreter(root, probe_status=0)
+    harness = root / "failures_stage.sh"
+    harness.write_text(
+        "\n".join(
+            [
+                "set -uo pipefail",
+                f'REPO_DIR="{ROOT}"',
+                f'cd "{ROOT}"',
+                f'CAPTIONS_ZERO="{captions_zero}"',
+                f'CAPTIONS_FT="{captions_ft}"',
+                f'RETRIEVAL_ZERO="{retrieval_zero}"',
+                f'RETRIEVAL_FT="{retrieval_ft}"',
+                f'FAILURES_ZERO="{failures_zero}"',
+                f'FAILURES_FT="{failures_ft}"',
+                _shell_function(PIPELINE, "log"),
+                _shell_function(PIPELINE, "fail"),
+                _shell_function(PIPELINE, "failure_report_is_current"),
+                _shell_function(PIPELINE, "stage_failures"),
+                "stage_failures",
+                'status=$?',
+                'echo "stage_status=${status}"',
+                "exit 0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        ["bash", str(harness)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(root)},
+    )
+    calls = root / "calls.log"
+    recorded = calls.read_text(encoding="utf-8") if calls.exists() else ""
+    return result.returncode, result.stdout, result.stderr, recorded
+
+
+def test_the_failures_stage_skips_a_report_that_still_describes_the_retrieval() -> None:
+    """A report that is already there is the truth, and need not be redone.
+
+    The failure analysis reads the captions and the retrieval evaluation and
+    writes a report. Re-deriving a report that is already on disk and still
+    describes the current retrieval costs the accelerator for nothing.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        status, out, err, calls = _run_the_failures_stage(Path(tmp), stale=False)
+
+    assert status == 0, f"{out}\n{err}"
+    assert "stage_status=0" in out
+    assert "run_failure_analysis.py" not in calls, (
+        f"the failure analysis was run again: {calls}"
+    )
+    assert "describes the current retrieval" in out
+
+
+def test_the_failures_stage_runs_again_when_the_retrieval_has_been_redone() -> None:
+    """A report older than the retrieval describes ranks that are gone.
+
+    Leaving it in place would put a description of the wrong retrieval into
+    the report, and the analysis of the failures is one of the things the
+    report is for.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        status, out, err, calls = _run_the_failures_stage(Path(tmp), stale=True)
+
+    assert status == 0, f"{out}\n{err}"
+    assert "run_failure_analysis.py" in calls, (
+        f"the stale failure report was left in place: {calls}"
+    )
+    assert "--condition zero_shot" in calls
+    assert "--condition fine_tuned" in calls
+
+
+def test_the_failures_stage_fails_when_there_are_no_captions_to_analyse() -> None:
+    """Nothing to analyse is a failure, not a quiet success."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        fakebin = _fake_interpreter(root, probe_status=0)
+        harness = root / "failures_stage.sh"
+        harness.write_text(
+            "\n".join(
+                [
+                    "set -uo pipefail",
+                    f'REPO_DIR="{ROOT}"',
+                    f'cd "{ROOT}"',
+                    'CAPTIONS_ZERO="/nonexistent/captions_zero.json"',
+                    'CAPTIONS_FT="/nonexistent/captions_ft.json"',
+                    'RETRIEVAL_ZERO="/nonexistent/retrieval_zero.json"',
+                    'RETRIEVAL_FT="/nonexistent/retrieval_ft.json"',
+                    'FAILURES_ZERO="/nonexistent/failures_zero.json"',
+                    'FAILURES_FT="/nonexistent/failures_ft.json"',
+                    _shell_function(PIPELINE, "log"),
+                    _shell_function(PIPELINE, "fail"),
+                    _shell_function(PIPELINE, "failure_report_is_current"),
+                    _shell_function(PIPELINE, "stage_failures"),
+                    "stage_failures",
+                    'status=$?',
+                    'echo "stage_status=${status}"',
+                    "exit 0",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        result = subprocess.run(
+            ["bash", str(harness)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env={"PATH": f"{fakebin}:/usr/bin:/bin", "HOME": str(root)},
+        )
+
+    assert "stage_status=1" in result.stdout
+    assert "there are no captions to analyse" in result.stderr
+
+
+def test_the_failures_stage_checks_its_own_report_rather_than_being_told() -> None:
+    """The skip belongs where the report is produced.
+
+    The report is derived from the evaluation, so the check belongs in the
+    stage that produces it, which is what lets the stage behave the same way
+    as every other one in the pipeline.
+    """
+    function = _shell_function(PIPELINE, "stage_failures")
+    assert "failure_report_is_current" in function, (
+        "the failures stage does not check whether its report is current"
+    )
+    assert "run_failure_analysis.py" in function
+
+
 def test_the_job_fails_when_the_captioning_scores_are_missing(tmp_path: Path) -> None:
     """A report without the captioning scores is half a report.
 

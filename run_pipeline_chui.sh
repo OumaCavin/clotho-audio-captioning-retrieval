@@ -154,6 +154,25 @@ evaluation_is_current() {
   return 0
 }
 
+# Whether a failure report still describes the retrieval it was computed from.
+#
+# The report is derived from the retrieval evaluation and the captions, so a
+# report older than either of them describes a run that is no longer on disk.
+# The stage is then run again rather than left to describe the wrong ranks,
+# and the report that is already there is kept when it is still the truth.
+failure_report_is_current() {
+  local report="$1" evaluation="$2" captions="$3"
+  [ -e "${report}" ] || return 1
+  [ -e "${evaluation}" ] || return 1
+  if [ "${evaluation}" -nt "${report}" ]; then
+    return 1
+  fi
+  if [ -e "${captions}" ] && [ "${captions}" -nt "${report}" ]; then
+    return 1
+  fi
+  return 0
+}
+
 mark_done() { COMPLETED_STAGES="${COMPLETED_STAGES} $1"; }
 mark_failed() { FAILED_STAGES="${FAILED_STAGES} $1"; }
 
@@ -595,14 +614,38 @@ stage_retrieve() {
 stage_failures() {
   log "failures: categorising the retrieval failures"
   local status=0
+  local conditions=()
   if [ -e "${CAPTIONS_ZERO}" ]; then
-    python scripts/run_failure_analysis.py --config configs/default.yaml \
-      --condition zero_shot --captions "${CAPTIONS_ZERO}" || status=1
+    conditions+=(zero_shot)
   fi
   if [ -e "${CAPTIONS_FT}" ]; then
-    python scripts/run_failure_analysis.py --config configs/default.yaml \
-      --condition fine_tuned --captions "${CAPTIONS_FT}" || status=1
+    conditions+=(fine_tuned)
   fi
+  if [ "${#conditions[@]}" -eq 0 ]; then
+    fail "failures: there are no captions to analyse"
+    return 1
+  fi
+  for condition in "${conditions[@]}"; do
+    local report evaluation captions
+    case "${condition}" in
+      zero_shot)
+        report="${FAILURES_ZERO}"
+        evaluation="${RETRIEVAL_ZERO}"
+        captions="${CAPTIONS_ZERO}"
+        ;;
+      fine_tuned)
+        report="${FAILURES_FT}"
+        evaluation="${RETRIEVAL_FT}"
+        captions="${CAPTIONS_FT}"
+        ;;
+    esac
+    if failure_report_is_current "${report}" "${evaluation}" "${captions}"; then
+      log "failures: ${report} is on disk and describes the current retrieval, skipping ${condition}"
+      continue
+    fi
+    python scripts/run_failure_analysis.py --config configs/default.yaml \
+      --condition "${condition}" --captions "${captions}" || status=1
+  done
   if [ "${status}" -ne 0 ]; then
     fail "failures: the failure analysis failed for at least one condition"
   fi
