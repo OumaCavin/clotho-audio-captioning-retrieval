@@ -83,6 +83,25 @@ REJECTED_FIGURES: dict[str, str] = {
         "captions and ranks audio; it has no image regions and no phrase "
         "grounding to localise."
     ),
+    "confusion_matrix.png": (
+        "A confusion matrix needs two independent labelings of the same "
+        "items. The failure analysis assigns exactly one category to each "
+        "failed query, and the tests are ordered so that a query explained by "
+        "a lexical mismatch is not also counted as a generic caption, so the "
+        "matrix would be diagonal by construction and would say nothing the "
+        "category counts do not already say. failure_modes.png carries the "
+        "same tally in a form that can be read."
+    ),
+    "correlation_matrix.png": (
+        "A correlation matrix needs enough variables for the pairwise "
+        "structure to mean something. There are three retrieval systems and "
+        "four headline metrics, so the matrix would be a dozen cells over "
+        "quantities that are fixed relations of one another: recall at 10 is "
+        "recall at 5 plus the queries ranked between them. The question the "
+        "reader actually has, whether the two conditions fail on the same "
+        "clips, is answered by the paired per-clip comparison in "
+        "condition_gap.png and by the category breakdown in failure_modes.png."
+    ),
 }
 
 
@@ -756,6 +775,93 @@ def render_rank_distribution(
             for system in systems
             if len(list(ranks_by_system[system]))
         },
+    }
+
+
+def render_score_distribution(
+    reports: Mapping[str, Mapping[str, Any]], out: Path
+) -> dict[str, Any] | None:
+    """How far the top-scoring clip beat the correct clip, per system.
+
+    The rank says where the answer landed. The margin says by how much it
+    missed. A query whose wrong answer barely outscored the right one is a
+    near miss that a re-ranker could plausibly recover, and a query that lost
+    by a wide margin is a confusion that no amount of re-ranking would fix.
+    The two populations are the same size in a recall number and very
+    different in this one, which is what makes the failure analysis
+    actionable rather than a tally.
+
+    The zero line is where the correct clip and the best competing clip score
+    the same. To the left the correct clip won outright, which is exactly
+    recall at 1 as the metrics compute it, because a rank of one requires the
+    correct clip to beat every competitor outright. To the right some other
+    clip scored higher.
+    """
+    plt = setup_plotting()
+    drawn: list[tuple[str, dict[str, Any]]] = []
+    for key, report in reports.items():
+        margin = report.get("score_margin") or {}
+        if not margin.get("edges"):
+            continue
+        system = str(report.get("system") or key)
+        drawn.append((system, margin))
+
+    if not drawn:
+        logger.warning("No score-margin distribution to plot.")
+        return None
+
+    panels = len(drawn)
+    figure, axes = plt.subplots(1, panels, figsize=(4.4 * panels, 3.8), squeeze=False)
+    summary: dict[str, Any] = {}
+
+    for index, (system, margin) in enumerate(drawn):
+        axis = axes[0][index]
+        edges = [float(edge) for edge in margin["edges"]]
+        counts = [float(count) for count in margin["counts"]]
+        colour = PALETTE[index % len(PALETTE)]
+        axis.stairs(counts, edges, fill=True, alpha=0.55, color=colour)
+        axis.axvline(0.0, color=PALETTE[1], linewidth=1.2, linestyle="--")
+        axis.set_xlabel("Best competing clip score minus correct clip score")
+        axis.set_title(system.replace("gemma4_e2b_", ""))
+        if index == 0:
+            axis.set_ylabel("Queries")
+        beaten = float(margin.get("share_distractor_won") or 0.0)
+        axis.text(
+            0.02,
+            0.96,
+            f"{beaten:.1%} of queries beaten by a distractor",
+            transform=axis.transAxes,
+            va="top",
+            fontsize=8,
+        )
+        summary[system] = {
+            "n_queries": margin.get("n_queries"),
+            "edges": edges,
+            "counts": counts,
+            "share_correct_clip_won_outright": margin.get("share_correct_clip_won_outright"),
+            "share_correct_clip_tied_at_top": margin.get("share_correct_clip_tied_at_top"),
+            "share_distractor_won": margin.get("share_distractor_won"),
+            "median": margin.get("median"),
+            "mean": margin.get("mean"),
+            "min": margin.get("min"),
+            "max": margin.get("max"),
+        }
+
+    figure.savefig(out, bbox_inches="tight")
+    plt.close(figure)
+    logger.info("Wrote %s", out)
+    return {
+        "figure": out.name,
+        "definition": (
+            "score of the best competing clip minus the score of the correct "
+            "clip, for every query; positive means another clip won"
+        ),
+        "note": (
+            "The share to the left of zero is the correct clip beating every "
+            "competitor outright, which is recall at 1 as the metrics "
+            "compute it. A query just right of zero is a near miss."
+        ),
+        "systems": summary,
     }
 
 

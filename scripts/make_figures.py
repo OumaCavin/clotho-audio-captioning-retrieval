@@ -25,6 +25,7 @@ Figures produced:
     retrieval_comparison.png    Recall at k, every system, with published refs
     condition_gap.png           Zero-shot versus fine-tuned, with paired intervals
     failure_modes.png           Failure categories as a share of all failures
+    score_distribution.png      How far the top-scoring clip beat the correct one
     caption_examples.png        Caption length and specificity, per condition
     caption_metrics.png         Captioning scores, zero-shot against fine-tuned
     training_history.png        Training loss, evaluation loss, learning rate
@@ -64,6 +65,7 @@ from clotho_retrieval.analysis.figures import (  # noqa: E402
     render_failure_rank_matrix,
     render_rank_distribution,
     render_retrieval_comparison,
+    render_score_distribution,
     render_training_history,
     write_dataset,
 )
@@ -294,6 +296,14 @@ def build_figures(artefacts: Artefacts, out: Path) -> list[str]:
                 out,
                 written,
             )
+        _write_figure(
+            "score_distribution.png",
+            render_score_distribution(
+                artefacts.failure_reports, out / "score_distribution.png"
+            ),
+            out,
+            written,
+        )
 
     if artefacts.caption_payloads:
         _write_figure(

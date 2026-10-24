@@ -32,6 +32,7 @@ from clotho_retrieval.analysis.figures import (
     render_failure_rank_matrix,
     render_rank_distribution,
     render_retrieval_comparison,
+    render_score_distribution,
     render_training_history,
     write_dataset,
 )
@@ -580,6 +581,84 @@ def test_the_dataset_is_written_as_json_with_sorted_keys(tmp_path: Path) -> None
     )
 
 
+# -- the score distribution --------------------------------------------------
+def _failure_report_with_margins() -> dict:
+    """A failure report carrying the score-margin distribution."""
+    report = _failure_report()
+    report["score_margin"] = {
+        "definition": (
+            "score of the best competing clip minus the score of the correct "
+            "clip, for every query; positive means another clip won"
+        ),
+        "n_queries": 60,
+        "edges": [-0.4, -0.2, 0.0, 0.2, 0.4],
+        "counts": [10, 20, 15, 15],
+        "share_correct_clip_won_outright": 0.5,
+        "share_correct_clip_tied_at_top": 0.0,
+        "share_distractor_won": 0.5,
+        "median": 0.01,
+        "mean": 0.02,
+        "min": -0.4,
+        "max": 0.4,
+    }
+    return report
+
+
+def test_the_score_distribution_plots_the_counts_it_was_given(
+    tmp_path: Path,
+) -> None:
+    """The dataset has to carry the histogram the panel was drawn from."""
+    dataset = render_score_distribution(
+        {"failures_gemma4_e2b_dense": _failure_report_with_margins()},
+        tmp_path / "s.png",
+    )
+    assert dataset is not None
+    system = dataset["systems"]["gemma4_e2b_fine_tuned_dense"]
+    assert system["counts"] == [10, 20, 15, 15]
+    assert system["edges"] == [-0.4, -0.2, 0.0, 0.2, 0.4]
+    assert sum(system["counts"]) == 60
+
+
+def test_the_score_distribution_records_the_share_that_was_beaten(
+    tmp_path: Path,
+) -> None:
+    """The reader needs the share of queries a distractor beat."""
+    dataset = render_score_distribution(
+        {"failures_gemma4_e2b_dense": _failure_report_with_margins()},
+        tmp_path / "s.png",
+    )
+    assert dataset is not None
+    system = dataset["systems"]["gemma4_e2b_fine_tuned_dense"]
+    assert system["share_distractor_won"] == 0.5
+    assert system["share_correct_clip_won_outright"] == 0.5
+
+
+def test_the_score_distribution_draws_one_panel_per_system(
+    tmp_path: Path,
+) -> None:
+    """Two systems give two panels and two entries in the dataset."""
+    other = _failure_report_with_margins()
+    other["system"] = "gemma4_e2b_zero_shot_dense"
+    dataset = render_score_distribution(
+        {
+            "failures_a": _failure_report_with_margins(),
+            "failures_b": other,
+        },
+        tmp_path / "s.png",
+    )
+    assert dataset is not None
+    assert set(dataset["systems"]) == {
+        "gemma4_e2b_fine_tuned_dense",
+        "gemma4_e2b_zero_shot_dense",
+    }
+
+
+def test_the_score_distribution_returns_nothing_without_one(tmp_path: Path) -> None:
+    """A report with no distribution in it has nothing to draw."""
+    assert render_score_distribution({"failures": _failure_report()}, tmp_path / "s.png") is None
+    assert render_score_distribution({}, tmp_path / "s.png") is None
+
+
 # -- the rejected figures ----------------------------------------------------
 def test_every_rejected_figure_carries_a_reason() -> None:
     """An omission that is on the record is a decision; one that is not is a gap."""
@@ -596,6 +675,7 @@ def test_the_rejected_figures_are_not_the_ones_the_project_produces() -> None:
         "condition_gap.png",
         "bootstrap_distributions.png",
         "failure_modes.png",
+        "score_distribution.png",
         "caption_examples.png",
         "caption_metrics.png",
         "training_history.png",
@@ -605,3 +685,46 @@ def test_the_rejected_figures_are_not_the_ones_the_project_produces() -> None:
         "compute_cost.png",
     }
     assert not produced & set(REJECTED_FIGURES)
+
+
+def test_every_candidate_figure_is_either_made_or_declined() -> None:
+    """Each candidate is produced or declined with a reason, never silently dropped.
+
+    The candidate list came from outside the project, so the only way to be
+    sure none of them was quietly forgotten is to check every name against
+    both lists. A name in neither is an omission nobody decided on.
+    """
+    candidates = {
+        "bootstrap_distributions.png",
+        "calibration_comparison.png",
+        "confusion_matrix.png",
+        "correlation_matrix.png",
+        "eda_report.json",
+        "fairness_analysis.png",
+        "localizers_analysis.png",
+        "precision_recall_curve.png",
+        "reliability_diagram_calibrated.png",
+        "reliability_diagram_uncalibrated.png",
+        "roc_curve.png",
+        "score_distribution.png",
+        "training_history.png",
+    }
+    produced = {
+        "retrieval_comparison.png",
+        "condition_gap.png",
+        "bootstrap_distributions.png",
+        "failure_modes.png",
+        "score_distribution.png",
+        "caption_examples.png",
+        "caption_metrics.png",
+        "training_history.png",
+        "rank_distribution.png",
+        "caption_quality_vs_rank.png",
+        "failure_rank_matrix.png",
+        "compute_cost.png",
+        # The manifest is not a figure, but it is the artefact that names the
+        # figures and their datasets.
+        "eda_report.json",
+    }
+    declined = set(REJECTED_FIGURES)
+    assert not candidates - produced - declined, "a candidate was silently dropped"
