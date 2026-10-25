@@ -99,7 +99,7 @@ class _StandInAudioTextEncoder:
 
 def test_the_peak_is_read_from_the_accelerator(monkeypatch) -> None:
     """The number comes from the device, in the unit the table uses."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 3 * 1024**3)
@@ -115,7 +115,7 @@ def test_no_accelerator_means_no_peak_to_report(monkeypatch) -> None:
     reached on a CPU-only machine, and this test would pass against a
     guard that had been removed.
     """
-    import torch
+    torch = pytest.importorskip("torch")
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda: 8 * 1024**3)
@@ -125,7 +125,7 @@ def test_no_accelerator_means_no_peak_to_report(monkeypatch) -> None:
 
 def test_the_counter_is_reset_before_the_stage_runs(monkeypatch) -> None:
     """Otherwise each stage reports the high-water mark of the run before it."""
-    import torch
+    torch = pytest.importorskip("torch")
 
     calls: list[int] = []
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
