@@ -33,6 +33,7 @@ from clotho_retrieval.analysis.report_tables import (  # noqa: E402
     cost_notes,
     cost_table,
     failure_table,
+    lost_measurements,
     markers,
     render_report,
     retrieval_table,
@@ -753,3 +754,63 @@ def test_the_report_on_disk_carries_the_generated_blocks():
         begin, end = markers(name)
         assert begin in text, name
         assert end in text, name
+
+
+#: A retrieval table with a number in it.
+MEASURED_ROW = [
+    "| System | R@1 |",
+    "|---|---|",
+    "| `dense` | 0.2500 [0.1000, 0.4000] |",
+]
+#: The same table with nothing measured in it.
+EMPTY_ROW = [
+    "| System | R@1 |",
+    "|---|---|",
+    "| `dense` | not run |",
+]
+
+
+def _report_with_blocks(bodies: dict[str, list[str]]) -> str:
+    """A report carrying the given block bodies between the markers."""
+    parts = ["# The report\n"]
+    for name in BLOCKS:
+        begin, end = markers(name)
+        body = "\n".join(bodies.get(name, []))
+        parts.append(f"{begin}\n{body}\n{end}\n")
+    return "\n".join(parts)
+
+
+def test_a_block_that_would_lose_its_numbers_is_reported():
+    """The writer has to see the measurements a rebuild would take away.
+
+    The generator writes *not measured* for whatever it cannot find, so a
+    rebuild from part of a run replaces the numbers with cells that report
+    nothing. That is a loss of the deliverable, and the writer is the only
+    place that can notice it.
+    """
+    text = _report_with_blocks({"retrieval": MEASURED_ROW})
+    lost = lost_measurements(text, {"retrieval": EMPTY_ROW})
+    assert "retrieval" in lost
+    assert lost["retrieval"][0] > lost["retrieval"][1]
+
+
+def test_a_report_that_has_measured_nothing_yet_loses_nothing():
+    """A report that has not been filled in has nothing to lose.
+
+    The first build of a report has no measurements in it, and it must not
+    be refused for that.
+    """
+    text = _report_with_blocks({})
+    assert lost_measurements(text, {"retrieval": EMPTY_ROW}) == {}
+
+
+def test_a_table_that_gains_a_row_has_not_lost_anything():
+    """A row that was never in the report cannot be a loss.
+
+    A metric that only the newer artefacts have adds a row to the captioning
+    table, and the row has no measurement in it either. That is a wider
+    table, not a smaller one, and the guard has to tell the difference.
+    """
+    gained = MEASURED_ROW + ["| `bm25` | 0.1000 [0.0100, 0.2000] |"]
+    text = _report_with_blocks({"retrieval": MEASURED_ROW})
+    assert lost_measurements(text, {"retrieval": gained}) == {}

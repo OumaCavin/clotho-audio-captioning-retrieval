@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -764,3 +764,84 @@ def stale_blocks(text: str, blocks: Mapping[str, Sequence[str]]) -> list[str]:
         if current != wanted:
             stale.append(name)
     return stale
+
+
+#: The cells a table writes when the metric behind them was not measured. A
+#: table never leaves a cell blank, because a blank cell and a number look the
+#: same to a reader and only one of them is a fact.
+EMPTY_CELLS = frozenset(
+    {"not measured", "not measured in this run", "not observed", "not run"}
+)
+
+
+def _measured_cells(lines: Iterable[str]) -> int:
+    """The cells of a block that carry a measurement.
+
+    A cell counts when it holds something other than an empty state and
+    other than a rule, which is what the tables write for a cell they have
+    nothing to say about. The header and the rule under it count too, and
+    that is deliberate: they are the same in every version of a table, so
+    they cancel out of any comparison between two of them.
+    """
+    count = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        for cell in stripped.strip("|").split("|"):
+            text = cell.strip()
+            if not text or set(text) <= {"-"}:
+                continue
+            if text in EMPTY_CELLS:
+                continue
+            count += 1
+    return count
+
+
+def measured_cells(
+    text: str, blocks: Mapping[str, Sequence[str]]
+) -> dict[str, tuple[int, int]]:
+    """The measured cells of every block: the report's now, the artefacts'.
+
+    The pair is the count in the report as it stands and the count the
+    artefacts would produce. A block the report does not carry is left out,
+    because there is nothing to compare it against.
+    """
+    counts: dict[str, tuple[int, int]] = {}
+    for name, lines in blocks.items():
+        begin, end = markers(name)
+        start = text.find(begin)
+        stop = text.find(end)
+        if start < 0 or stop < 0:
+            continue
+        current = text[start + len(begin) : stop]
+        counts[name] = (
+            _measured_cells(current.splitlines()),
+            _measured_cells(lines),
+        )
+    return counts
+
+
+def lost_measurements(
+    text: str, blocks: Mapping[str, Sequence[str]]
+) -> dict[str, tuple[int, int]]:
+    """The blocks that would lose a measured cell if they were rewritten now.
+
+    This is the failure mode of rebuilding a report from a partial set of
+    artefacts. The generator is honest, so it writes *not measured* for
+    everything it cannot find, and a report rebuilt from a directory that
+    holds only the caption scores loses its retrieval intervals, its compute
+    cost and its failure analysis without ever saying that it did. The
+    numbers a full run produced are the deliverable, so the rebuild is
+    refused rather than allowed to replace them with cells that report
+    nothing.
+
+    The count is of cells rather than of tables, because a table can gain
+    rows: a metric that only the newer artefacts have adds a row, and a row
+    that was never in the report cannot be a loss.
+    """
+    return {
+        name: (before, after)
+        for name, (before, after) in measured_cells(text, blocks).items()
+        if after < before
+    }

@@ -39,6 +39,7 @@ from clotho_retrieval.analysis.report_tables import (  # noqa: E402
     BLOCKS,
     BootstrapSettings,
     build_blocks,
+    lost_measurements,
     render_report,
     stale_blocks,
 )
@@ -47,6 +48,28 @@ logger = logging.getLogger("make_report_tables")
 
 #: Where the training artefacts land, relative to the repository root.
 DEFAULT_TRAINING_DIRS = ("runs/gemma4-e2b-lora",)
+
+
+def _report_lost(
+    text: str, blocks: dict[str, list[str]]
+) -> dict[str, tuple[int, int]]:
+    """The blocks a rebuild would strip of measured cells, logged as it goes.
+
+    The generator never invents a number, so a rebuild from a partial set of
+    artefacts writes *not measured* for everything it cannot find. That is
+    the right thing to print in a report built from those artefacts, and the
+    wrong thing to print over a report that a full run already filled in.
+    """
+    lost = lost_measurements(text, blocks)
+    for name, (before, after) in sorted(lost.items()):
+        logger.error(
+            "The %s table holds %d measured cell(s) and the artefacts found "
+            "would measure %d.",
+            name,
+            before,
+            after,
+        )
+    return lost
 
 
 def main() -> int:
@@ -89,6 +112,17 @@ def main() -> int:
         action="store_true",
         help="Print the tables to standard output and leave the report alone.",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "Write even when the artefacts found would replace measured "
+            "numbers with cells that report nothing. The rebuild is refused "
+            "by default, because a report whose numbers came from a full run "
+            "is the deliverable and a partial set of artefacts cannot "
+            "reproduce it."
+        ),
+    )
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -124,15 +158,29 @@ def main() -> int:
 
     if args.check:
         stale = stale_blocks(text, blocks)
+        lost = _report_lost(text, blocks)
         if stale:
             logger.error(
                 "These tables in %s no longer match the artefacts: %s.",
                 args.report,
                 ", ".join(stale),
             )
+        if stale or lost:
             return 1
         print(f"Every table in {args.report} matches the artefacts.")
         return 0
+
+    lost = _report_lost(text, blocks)
+    if lost and not args.force:
+        logger.error(
+            "Nothing was written to %s. The artefacts found are not the ones "
+            "the report was built from, and rebuilding from them would "
+            "replace measured numbers with cells that report nothing. Point "
+            "--results at the artefacts of the run the report was built from, "
+            "or pass --force to write the smaller set anyway.",
+            args.report,
+        )
+        return 1
 
     try:
         updated = render_report(text, blocks)
