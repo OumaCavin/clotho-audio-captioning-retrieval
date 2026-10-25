@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from clotho_retrieval.analysis.artefacts import collect_artefacts  # noqa: E402
 from clotho_retrieval.analysis.report_tables import (  # noqa: E402
     BLOCKS,
     BootstrapSettings,
+    blank_blocks,
     build_blocks,
     captioning_table,
     cost_notes,
@@ -35,6 +37,7 @@ from clotho_retrieval.analysis.report_tables import (  # noqa: E402
     failure_table,
     lost_measurements,
     markers,
+    measured_cells,
     render_report,
     retrieval_table,
     stale_blocks,
@@ -814,3 +817,102 @@ def test_a_table_that_gains_a_row_has_not_lost_anything():
     gained = MEASURED_ROW + ["| `bm25` | 0.1000 [0.0100, 0.2000] |"]
     text = _report_with_blocks({"retrieval": MEASURED_ROW})
     assert lost_measurements(text, {"retrieval": gained}) == {}
+
+
+#: The body of a generated block, matched independently of the generator's own
+#: marker handling so that the two can be compared.
+_BLOCK_BODY = re.compile(
+    r"(<!-- BEGIN GENERATED: \w+ -->).*?(<!-- END GENERATED: \w+ -->)", re.S
+)
+
+
+def _outside_blocks(text: str) -> str:
+    """The report with every generated body removed and its markers kept.
+
+    This is the prose of the report: the parts of the document that no
+    generated block is allowed to touch.
+    """
+    return _BLOCK_BODY.sub(r"\1\n\2", text)
+
+
+def test_blanking_the_tables_leaves_the_prose_alone():
+    """Only the generated blocks are emptied.
+
+    The prose is the part a person wrote and the part that cannot be
+    regenerated, so emptying the tables must not touch a word of it. A
+    rebuild that rewrote the prose would put the argument of the report
+    under the generator's control.
+    """
+    text = _report_with_blocks({"retrieval": MEASURED_ROW}).replace(
+        "# The report\n", "# The report\n\nThe argument, in prose.\n", 1
+    )
+    blanked = blank_blocks(text)
+    assert blanked == _outside_blocks(text)
+    assert "The argument, in prose." in blanked
+    assert "0.2500" not in blanked
+    for name in BLOCKS:
+        begin, end = markers(name)
+        assert begin in blanked
+        assert end in blanked
+
+
+def test_a_blanked_report_can_be_filled_in_again(artefacts, settings):
+    """The tables come back, and they come back the same.
+
+    A report that was emptied and then refilled is the report the artefacts
+    describe, not a new one. The notebook rebuilds its report by blanking the
+    repository's prose and letting the artefacts fill it in, so this is the
+    path that notebook takes, and the filled report has to be identical
+    either way.
+    """
+    blocks = build_blocks(artefacts, settings)
+    filled = render_report(_report_text(), blocks)
+    assert render_report(blank_blocks(filled), blocks) == filled
+
+
+def test_a_blanked_report_has_lost_no_measurements(artefacts, settings):
+    """The guard does not refuse a rebuild that starts from the prose.
+
+    The guard refuses a rebuild that would take a measured cell away. A
+    report whose tables were emptied on purpose holds nothing to take away,
+    so the rebuild the emptying was for is allowed to happen. Without this,
+    a fresh run could never replace the numbers of an earlier run.
+    """
+    blocks = build_blocks(artefacts, settings)
+    filled = render_report(_report_text(), blocks)
+    blanked = blank_blocks(filled)
+    counts = measured_cells(blanked, blocks)
+    assert counts, "the report carries no generated block to compare"
+    assert all(before == 0 for before, _ in counts.values())
+    assert lost_measurements(blanked, blocks) == {}
+
+
+def test_a_report_without_every_block_cannot_be_blanked():
+    """A report of a different shape is not a report with empty tables.
+
+    Blanking a report that is missing a block would hide the fact that the
+    generator cannot fill it in, so the blanking refuses instead.
+    """
+    with pytest.raises(ValueError, match="no generated block"):
+        blank_blocks("# Report\n\nNo markers here.\n")
+
+
+def test_the_committed_report_can_be_blanked_for_a_fresh_run():
+    """The report in the repository is the starting point of a rebuild.
+
+    The notebook builds its report by blanking the repository's report and
+    letting the artefacts fill it in. That only works if the committed
+    report has every block the generator writes, so the shape is checked here
+    rather than at the end of a GPU run.
+    """
+    text = (ROOT / "reports" / "report.md").read_text(encoding="utf-8")
+    blanked = blank_blocks(text)
+    for name in BLOCKS:
+        begin, end = markers(name)
+        assert begin in blanked, name
+        assert end in blanked, name
+        body = blanked.split(begin)[1].split(end)[0]
+        assert body.strip() == "", name
+    # The prose is still there: the report is a document with empty tables,
+    # not an empty document.
+    assert blanked.count("\n#") >= text.count("\n#") - 1

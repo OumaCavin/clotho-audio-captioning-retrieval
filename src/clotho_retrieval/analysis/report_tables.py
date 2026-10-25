@@ -749,6 +749,42 @@ def render_report(text: str, blocks: Mapping[str, Sequence[str]]) -> str:
     return text
 
 
+def blank_blocks(text: str) -> str:
+    """The report with every generated block emptied and its markers kept.
+
+    A report that is about to be filled in from a fresh run must not carry the
+    numbers of an earlier one. The prose is the part that is written by hand
+    and the tables are the part the artefacts produce, so a rebuild starts
+    from the prose alone and lets the generator put its own numbers in.
+
+    This is also what makes the guard in ``make_report.py`` mean what it
+    says. The guard refuses a rebuild that would take measured cells away, so
+    a report built from the prose of a repository whose committed tables hold
+    a full run's numbers would be refused for exactly the reason it should
+    be: it was about to replace them with a different run's.
+
+    Raises:
+        ValueError: If the report does not carry every block. A report that
+            cannot be filled in is not a report with empty tables, it is a
+            report with a different shape, and blanking it would hide that.
+    """
+    for name in BLOCKS:
+        begin, end = markers(name)
+        start = text.find(begin)
+        stop = text.find(end)
+        if start < 0 or stop < 0:
+            raise ValueError(
+                f"The report has no generated block for {name!r}. It needs "
+                f"the line {begin} and the line {end}."
+            )
+        if stop < start:
+            raise ValueError(
+                f"The generated block for {name!r} closes before it opens."
+            )
+        text = text[: start + len(begin)] + "\n" + text[stop:]
+    return text
+
+
 def stale_blocks(text: str, blocks: Mapping[str, Sequence[str]]) -> list[str]:
     """The generated blocks whose content does not match the artefacts."""
     stale: list[str] = []
