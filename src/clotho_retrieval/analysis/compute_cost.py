@@ -33,6 +33,39 @@ USD_PER_KWH: float = 0.08
 #: Average grid carbon intensity in g CO2-equivalent per kWh.
 G_CO2_PER_KWH: float = 386.0
 
+#: The names that stand for the absence of a name.
+#:
+#: "unknown" is what a caller writes when it does not know which card a run
+#: was on, and it is not a card. The hourly rate is a property of the card,
+#: so a stage with one of these names has no rate to apply to its hours.
+UNNAMED_GPU_NAMES: frozenset[str] = frozenset(
+    {"", "-", "none", "unknown", "n/a", "not named"}
+)
+
+
+def named_gpu(name: str | None) -> str | None:
+    """The accelerator's name, or ``None`` when the name is only a placeholder.
+
+    A caller that does not know which card a run was on writes "unknown",
+    which is a statement about the operator's knowledge rather than about
+    the hardware. Passing that on as a name would price the hours at the
+    default rate, and the default rate is the A100 rate: a dollar figure
+    nobody measured and nobody quoted, sitting in a table whose other rows
+    were all priced on the card the run really used.
+
+    Args:
+        name: The name as it was written down, or ``None``.
+
+    Returns:
+        The cleaned name, or ``None`` when there is no card behind it.
+    """
+    if name is None:
+        return None
+    cleaned = str(name).strip()
+    if cleaned.lower() in UNNAMED_GPU_NAMES:
+        return None
+    return cleaned
+
 
 @dataclass
 class Stopwatch:

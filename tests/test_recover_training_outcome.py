@@ -177,6 +177,86 @@ def test_a_run_that_already_has_a_record_keeps_it(tmp_path: Path) -> None:
     assert payload["peak_gpu_gb"] == pytest.approx(11.0)
 
 
+def test_a_placeholder_card_name_is_not_priced(tmp_path: Path) -> None:
+    """"unknown" is not a card, so it must not become a price.
+
+    An operator who cannot say which card the job was given writes
+    "unknown", and that is a true statement about what they know rather
+    than a description of the hardware. Passed on as a name it would be
+    priced at the default rate, which is the A100 rate: a dollar figure
+    nobody measured, sitting in a table whose every other row was priced
+    on the card the run really used.
+    """
+    log = _write_log(tmp_path, _log())
+    out = tmp_path / "run"
+
+    path = recover_training_outcome(log, out, run_name="run", gpu_name="unknown")
+
+    assert path is not None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["train_runtime_s"] == pytest.approx(2.91 * 3600.0)
+    assert "cost" not in payload
+    assert any("accelerator was not named" in note for note in payload["warnings"])
+
+
+def test_a_recovered_record_is_rewritten_when_the_card_is_named_afterwards(
+    tmp_path: Path,
+) -> None:
+    """Naming the card later is how a wrong price gets corrected.
+
+    The record was parsed from a log, so it is the recovery's own record and
+    the recovery owns it. The file the training run wrote is a different
+    thing and is left alone.
+    """
+    log = _write_log(tmp_path, _log())
+    out = tmp_path / "run"
+    out.mkdir()
+    written = out / "training_outcome.json"
+    written.write_text(
+        json.dumps(
+            {
+                "run_name": "run",
+                "train_runtime_s": 2.91 * 3600.0,
+                "gpu_name": "unknown",
+                "warnings": ["Recovered from the printed log old.log, not written by the run."],
+                "cost": {
+                    "gpu_name": "unknown",
+                    "gpu_hourly_usd": 1.29,
+                    "cost_usd": 2.91 * 1.29,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    path = recover_training_outcome(log, out, run_name="run", gpu_name=GPU)
+
+    assert path == written
+    payload = json.loads(written.read_text(encoding="utf-8"))
+    assert payload["cost"]["gpu_name"] == GPU
+    assert payload["cost"]["cost_usd"] == pytest.approx(2.91 * HOURLY)
+
+
+def test_a_recovered_record_keeps_the_card_it_already_found(tmp_path: Path) -> None:
+    """Which machine a run was on does not become unknown again.
+
+    A second invocation that names no card must not un-price a record that
+    a previous one priced correctly.
+    """
+    log = _write_log(tmp_path, _log())
+    out = tmp_path / "run"
+
+    first = recover_training_outcome(log, out, run_name="run", gpu_name=GPU)
+    assert first is not None
+
+    second = recover_training_outcome(log, out, run_name="run")
+
+    assert second == first
+    payload = json.loads(first.read_text(encoding="utf-8"))
+    assert payload["cost"]["gpu_name"] == GPU
+    assert payload["cost"]["cost_usd"] == pytest.approx(2.91 * HOURLY)
+
+
 def test_a_log_that_does_not_say_how_long_the_run_took_gives_no_record(
     tmp_path: Path,
 ) -> None:

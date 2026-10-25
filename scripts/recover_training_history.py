@@ -31,7 +31,14 @@ A fourth file is written when the run did not write it itself:
 The cost needs the accelerator the run was on, because the hourly rate
 depends on it. The stage's log does not name it, so it is given on the
 command line; without it the hours are recorded and the cost is left out,
-rather than priced at a rate no other stage was priced at.
+rather than priced at a rate no other stage was priced at. A name that only
+says the card is unknown, such as "unknown", is treated as no name at all.
+
+A record this script wrote is rewritten when it is run again, so naming the
+card afterwards is enough to correct the price: the card is a fact about the
+machine, and once it is known there is no reason for a later run to forget
+it. A record the training run wrote itself is never touched, because that one
+is better evidence than a log parsed after the fact.
 
 The step is recovered, not read. The trainer does not log the step, so the
 progress bar is read instead: the counter printed immediately before a
@@ -95,7 +102,10 @@ def main() -> int:
         help=(
             "The accelerator the run was on, such as L40S. The hourly rate "
             "comes from it, so the cost of the run is only written when it is "
-            "named."
+            "named. A placeholder such as 'unknown' counts as not named: it "
+            "says what the operator knows rather than what the hardware was, "
+            "and pricing a stage at a rate nothing else was priced at is "
+            "worse than not pricing it."
         ),
     )
     parser.add_argument(

@@ -58,6 +58,7 @@ from ..analysis.compute_cost import (
     Stopwatch,
     detect_gpu_name,
     environment_fingerprint,
+    named_gpu,
 )
 from ..config import CaptionConfig, DataConfig, ModelConfig, TrainConfig, json_safe
 from ..hub import load_with_hub_guidance, offline_is_enabled
@@ -81,6 +82,11 @@ MAX_PLAUSIBLE_INITIAL_LOSS = 20.0
 #: never arrived settles near ln(V), about 12.5, and a healthy run settles
 #: near 1.8. Five sits between the two with room on either side.
 MAX_PLAUSIBLE_EVAL_LOSS = 5.0
+
+#: The note a recovered record carries, so a later invocation can tell a
+#: record it parsed from a log from one the run itself wrote. Only the
+#: former is rewritten when the recovery runs again.
+RECOVERY_MARKER = "Recovered from the printed log"
 
 #: Fraction of the expected audio-token span a training record has to carry
 #: for the run to count as audio-grounded.
@@ -201,6 +207,34 @@ class TrainingOutcome:
         return path
 
 
+def _read_outcome(path: Path) -> dict[str, Any] | None:
+    """The outcome file as it stands, or ``None`` when there is none to read.
+
+    A file that cannot be parsed is treated as no file at all. The recovery
+    is there to produce a record, and refusing to overwrite a document it
+    cannot read would leave the run with no record rather than with a
+    better one.
+    """
+    if not path.exists():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        logger.warning("Could not read %s (%s), so it is rebuilt.", path, error)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def _was_recovered(outcome: Mapping[str, Any]) -> bool:
+    """True when the record was parsed from a log rather than written by the run."""
+    notes = outcome.get("warnings")
+    if not isinstance(notes, (list, tuple)):
+        return False
+    return any(str(note).startswith(RECOVERY_MARKER) for note in notes)
+
+
 def recover_training_outcome(
     log_path: Path | str,
     output_dir: Path | str,
@@ -226,13 +260,22 @@ def recover_training_outcome(
     was priced at.
 
     A run that already has an outcome keeps it. The file the run wrote is
-    better evidence than a log parsed after the fact.
+    better evidence than a log parsed after the fact. A record this function
+    wrote is not that: it is a record parsed from a log, and re-running the
+    recovery with the card now named is how that record is corrected, so a
+    recovered record is rewritten rather than kept.
+
+    The card is remembered across invocations. Which machine a run was on is a
+    fact about the machine, and once it has been established there is no
+    reason for a later invocation to forget it, so a recovery that names no
+    card keeps the one the previous recovery found.
 
     Args:
         log_path: The printed log of the run.
         output_dir: The run directory to write the record into.
         run_name: The name the run is filed under.
-        gpu_name: The accelerator the run was on, when it is known.
+        gpu_name: The accelerator the run was on, when it is known. A
+            placeholder such as "unknown" means it is not known.
         gpu_hourly_usd: The hourly rate, when it is not the built-in one.
 
     Returns:
@@ -244,7 +287,8 @@ def recover_training_outcome(
     final = parse_trainer_log(text).final
 
     path = output_dir / "training_outcome.json"
-    if path.exists():
+    existing = _read_outcome(path)
+    if existing is not None and not _was_recovered(existing):
         logger.info("%s is already there, so the run's own record stands.", path)
         return path
 
@@ -253,8 +297,16 @@ def recover_training_outcome(
         logger.warning("The log does not say how long the run took.")
         return None
 
-    gpu = gpu_name or final.get("gpu_name")
-    notes = [f"Recovered from the printed log {log_path}, not written by the run."]
+    # A name that only says the card is unknown is not a name, so it is
+    # dropped here rather than priced further down. The hours of a stage
+    # whose accelerator was never identified are recorded, and the report
+    # says the stage was not priced.
+    gpu = (
+        named_gpu(gpu_name)
+        or named_gpu(final.get("gpu_name"))
+        or named_gpu((existing or {}).get("gpu_name"))
+    )
+    notes = [f"{RECOVERY_MARKER} {log_path}, not written by the run."]
     if final.get("stage_wall_clock_s") is None:
         notes.append(
             "The wall clock is the trainer's training loop, so it leaves out the "
