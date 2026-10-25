@@ -528,6 +528,10 @@ def test_the_per_clip_rows_carry_the_caption_length() -> None:
 
 def test_the_per_clip_rows_carry_a_bleu4_when_nltk_is_available() -> None:
     """A caption that matches a reference scores above one that does not."""
+    # NLTK is a metric dependency rather than a modelling one. The scoring
+    # code leaves the BLEU out rather than failing when it is missing, so the
+    # test that asks for the BLEU skips rather than fails.
+    pytest.importorskip("nltk")
     rows = _per_clip_metric_rows(CANDIDATES, REFERENCES)
     assert "BLEU4" in rows["a.wav"]
     assert rows["a.wav"]["BLEU4"] >= 0.0

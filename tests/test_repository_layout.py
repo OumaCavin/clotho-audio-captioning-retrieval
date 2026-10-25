@@ -213,7 +213,12 @@ def test_the_committed_tree_imports(tmp_path: Path) -> None:
     exported = tmp_path / "tree"
     exported.mkdir()
     with tarfile.open(archive) as handle:
-        handle.extractall(exported, filter="data")
+        # The data filter arrived in Python 3.11.4 and the project supports
+        # 3.10, so it is applied only where the interpreter has it.
+        if hasattr(tarfile, "data_filter"):
+            handle.extractall(exported, filter="data")
+        else:
+            handle.extractall(exported)
 
     package = exported / "src" / "clotho_retrieval"
     assert (package / "__init__.py").is_file(), "the package root is not in the commit"
