@@ -128,7 +128,7 @@ VERIFY_PARTITION=gpulong \
   results/finetuned/checkpoints/        the captions of a fine-tuned run in progress
   results/retrieval_summary.json        the numbers the report quotes
   runs/gemma4-e2b-lora/                 the LoRA adapter and the training outcome
-  figures/                              the report figures
+  figures/                              the scratch figures, the default output of make_figures.py
   logs/                                 the Slurm logs
   logs/stage_<name>.log                 the output of one stage, kept on its own
   cache/                                Hugging Face, torch, matplotlib, CoreNLP
@@ -1349,7 +1349,32 @@ kill and it will carry on from where it stopped.
 | `score` | `clotho-retrieval score` | `results/caption_metrics_*.json` |
 | `retrieve` | `scripts/run_retrieval_eval.py` | `results/retrieval_summary.json` |
 | `failures` | `scripts/run_failure_analysis.py` | `results/failures_*.json` |
-| `figures` | `scripts/make_figures.py` | `figures/*.png` |
+| `figures` | `scripts/make_figures.py` | `reports/figures/*.png` |
+
+The `figures` stage writes into `reports/figures/`, which is inside the repository
+rather than in scratch, because that is where the report reads its panels from
+and the only place the PNGs are tracked. The scratch `figures/` directory is
+where `scripts/make_figures.py` writes when it is called without `--out`.
+
+The run becomes the report with one command, which draws the figures, fills the
+measured tables from the same artefacts, and then checks that the two agree:
+
+```bash
+python scripts/make_report.py --results results results/zeroshot results/finetuned
+```
+
+The check is the point. The tables in the report have to match the artefacts
+and every panel the report shows has to be on disk, and either failing exits
+non-zero, so a report that does not add up is not committed by accident.
+`--check` runs the same two checks without writing anything.
+
+The command also refuses a rebuild that would take measurements away. It never
+invents a number, so it writes `not measured` for whatever it cannot find, and
+a rebuild pointed at a directory holding only part of a run would replace the
+intervals, the cost and the failure shares with cells that report nothing.
+That is a silent loss of the deliverable, so the report is left alone and the
+command says which tables would have lost what. `--force` writes it anyway for
+the case where the smaller set is what is wanted.
 
 The two captioning stages write into different directories, one per config,
 so the caption files are passed explicitly to the later stages rather than

@@ -28,6 +28,14 @@ from typing import Any
 
 import numpy as np
 
+from .artefacts import (
+    Artefacts,
+    per_clip_caption_metrics,
+    per_clip_ranks,
+    ranks_by_condition,
+    ranks_by_system,
+)
+
 logger = logging.getLogger(__name__)
 
 #: Colour-blind-safe categorical palette (Okabe-Ito), used for every series so
@@ -1267,6 +1275,174 @@ def render_compute_cost(cost_report: Mapping[str, Any], out: Path) -> dict[str, 
             for stage in stages
         ],
         "total": cost_report.get("total"),
+    }
+
+
+# --------------------------------------------------------------------------
+# The figure set
+# --------------------------------------------------------------------------
+# The code above draws one figure at a time. The code below decides which
+# figures the artefacts support and puts the set together. It lives here
+# rather than in a script because two entry points need it: the script that
+# draws the figures on their own, and the one that draws them and fills the
+# report's tables in a single command. A script that imported another script
+# to reach this would be the only such import in the repository, and the
+# package is where shared code belongs.
+
+
+def _write_figure(
+    name: str,
+    dataset: dict[str, Any] | None,
+    out: Path,
+    written: list[str],
+) -> None:
+    """Record a figure and its dataset, or say why there was not one."""
+    if dataset is None:
+        return
+    written.append(name)
+    write_dataset(dataset, out / "data" / f"{Path(name).stem}.json")
+
+
+def build_figures(artefacts: Artefacts, out: Path) -> list[str]:
+    """Draw every figure the artefacts support, and return their names.
+
+    A figure is skipped when the artefact it is drawn from is absent, so a
+    partial run produces the panels it can rather than failing outright.
+    The names that were written are returned so the caller can record them
+    in the manifest and name them on the console.
+    """
+    out.mkdir(parents=True, exist_ok=True)
+    written: list[str] = []
+    if artefacts.summary is not None:
+        summary = artefacts.summary
+        _write_figure(
+            "retrieval_comparison.png",
+            render_retrieval_comparison(summary, out / "retrieval_comparison.png"),
+            out,
+            written,
+        )
+        _write_figure(
+            "condition_gap.png",
+            render_condition_gap(summary, out / "condition_gap.png"),
+            out,
+            written,
+        )
+        _write_figure(
+            "bootstrap_distributions.png",
+            render_bootstrap_distributions(summary, out / "bootstrap_distributions.png"),
+            out,
+            written,
+        )
+    if artefacts.failure_reports:
+        # One figure per question, with one labelled row per condition inside
+        # it. The figure names its own conditions, so its identity does not
+        # depend on which condition happened to sort first.
+        _write_figure(
+            "failure_modes.png",
+            render_failure_modes(artefacts.failure_reports, out / "failure_modes.png"),
+            out,
+            written,
+        )
+        _write_figure(
+            "score_distribution.png",
+            render_score_distribution(
+                artefacts.failure_reports, out / "score_distribution.png"
+            ),
+            out,
+            written,
+        )
+    if artefacts.caption_payloads:
+        _write_figure(
+            "caption_examples.png",
+            render_caption_examples(
+                artefacts.caption_payloads, out / "caption_examples.png"
+            ),
+            out,
+            written,
+        )
+    if artefacts.caption_metrics:
+        _write_figure(
+            "caption_metrics.png",
+            render_caption_metrics(
+                artefacts.caption_metrics, out / "caption_metrics.png"
+            ),
+            out,
+            written,
+        )
+    if artefacts.training_history is not None:
+        _write_figure(
+            "training_history.png",
+            render_training_history(
+                artefacts.training_history, out / "training_history.png"
+            ),
+            out,
+            written,
+        )
+    systems = ranks_by_system(artefacts)
+    if systems:
+        _write_figure(
+            "rank_distribution.png",
+            render_rank_distribution(systems, out / "rank_distribution.png"),
+            out,
+            written,
+        )
+    quality = per_clip_caption_metrics(artefacts)
+    condition_ranks = ranks_by_condition(artefacts)
+    if quality and condition_ranks:
+        _write_figure(
+            "caption_quality_vs_rank.png",
+            render_caption_quality_vs_rank(
+                quality, condition_ranks, out / "caption_quality_vs_rank.png"
+            ),
+            out,
+            written,
+        )
+    system_ranks = per_clip_ranks(artefacts)
+    if artefacts.failure_reports and system_ranks:
+        _write_figure(
+            "failure_rank_matrix.png",
+            render_failure_rank_matrix(
+                artefacts.failure_reports, system_ranks, out / "failure_rank_matrix.png"
+            ),
+            out,
+            written,
+        )
+    if artefacts.cost_reports:
+        report = artefacts.cost_reports[sorted(artefacts.cost_reports)[0]]
+        _write_figure(
+            "compute_cost.png",
+            render_compute_cost(report, out / "compute_cost.png"),
+            out,
+            written,
+        )
+    return written
+
+
+def build_manifest(artefacts: Artefacts, written: Sequence[str]) -> dict[str, Any]:
+    """The manifest of the figures, their datasets and their inputs."""
+    return {
+        "figures": [
+            {
+                "figure": name,
+                "dataset": f"data/{Path(name).stem}.json",
+            }
+            for name in written
+        ],
+        "artefacts_read": sorted(set(artefacts.sources)),
+        "artefacts_missing": sorted(set(artefacts.missing)),
+        "conditions": {
+            "captions": sorted(artefacts.caption_payloads),
+            "caption_metrics": sorted(artefacts.caption_metrics),
+            "retrieval": sorted(artefacts.retrieval_runs),
+            "failures": sorted(artefacts.failure_reports),
+        },
+        "rejected_figures": REJECTED_FIGURES,
+        "note": (
+            "Each figure's dataset is the numbers it was drawn from. The "
+            "rejected figures were considered and not produced, with the "
+            "reason, so the omission is on the record rather than inferred "
+            "from a missing file."
+        ),
     }
 
 

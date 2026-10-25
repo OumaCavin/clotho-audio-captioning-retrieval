@@ -25,7 +25,7 @@ differ in nothing but the weights.
 
 **Status of the numbers below.** The code, the protocol and the analysis are
 complete, and the measured tables below were produced by a run of the pipeline on
-two L40S accelerators. They are not written by hand: `scripts/make_report_tables.py`
+two L40S accelerators. They are not written by hand: `scripts/make_report.py`
 reads them out of the JSON artefacts the pipeline wrote, and re-running it after a
 new run rewrites the numbers without touching a word of the prose. A metric that was
 not measured is printed as *not measured*, with the reason the artefact gives,
@@ -516,22 +516,33 @@ python scripts/run_captioning.py  --config configs/finetune.yaml --condition fin
 python scripts/run_retrieval_eval.py --conditions zero_shot fine_tuned --with-clap
 python scripts/run_failure_analysis.py --condition zero_shot
 python scripts/rebuild_retrieval_summary.py --results results
-python scripts/make_figures.py      --results results results/zeroshot results/finetuned --out reports/figures
-python scripts/make_report_tables.py --results results results/zeroshot results/finetuned
+python scripts/make_report.py        --results results results/zeroshot results/finetuned
 python -m pytest tests/ -q
 python -m ruff check src tests scripts
 python -m mypy src scripts
 ```
 
-The last two scripts are the ones that turn a run into this document.
-`make_figures.py` draws every figure and writes the numbers each one was drawn
-from next to it, so a panel can be checked without re-running the pipeline.
-`--out reports/figures` is where this document reads its figures from; the
-default `figures/` is scratch, and the figures in it are not tracked, so a run
-that stops at the default leaves the report with the panels missing.
-`make_report_tables.py` fills the tables above from the same artefacts, and
-`--check` reports which tables no longer match the artefacts and exits non-zero
-if any do, so a stale report fails a gate rather than being read.
+The last script is the one that turns a run into this document. `make_report.py`
+draws every figure and writes the numbers each one was drawn from next to it,
+so a panel can be checked without re-running the pipeline, and then it fills the
+tables above from the same artefacts. It then checks what it wrote: the tables
+have to match the artefacts, and every panel this document shows has to be on
+disk. Either check failing exits non-zero, so a report that does not add up is
+not committed by accident, and `--check` runs the same two checks without
+writing anything, which is what a gate wants.
+
+It also refuses a rebuild that would take measurements away. The generator
+never invents a number, so it writes `not measured` for whatever it cannot
+find, and a rebuild from a directory holding only part of a run would replace
+the intervals, the cost and the failure shares below with cells that report
+nothing. The document is left alone instead, and `--force` writes it anyway
+for the case where the smaller set is what is wanted.
+
+The figures go into the `figures/` directory beside this document, which is
+`reports/figures/`, because the panels are named `figures/<name>.png` and
+resolve against the report's own directory. Writing them anywhere else leaves
+the report pointing at nothing, and the top-level `figures/` is scratch whose
+contents are not tracked.
 
 Two steps are optional and their absence is visible in the report rather than
 hidden. `--with-clap` needs the `laion/clap-htsat-unfused` weights on the

@@ -803,14 +803,23 @@ def test_the_configs_the_batch_script_uses_all_exist() -> None:
 
 
 def _figures_the_script_writes() -> set[str]:
-    """The names of the panels ``scripts/make_figures.py`` can write.
+    """The names of the panels the pipeline can write.
 
     They are collected from the calls that write them, not from the list in
     the module docstring. The docstring is what a reader trusts; the calls are
     what runs, and a name that is in the docstring but in no call is a figure
     the report cannot show.
+
+    The calls live in the package, where the drawing code belongs, and the
+    two entry points reach them from there: the script that draws the figures
+    on their own, and the one that draws them and fills the report's tables
+    in a single command.
     """
-    tree = ast.parse((SCRIPTS / "make_figures.py").read_text(encoding="utf-8"))
+    tree = ast.parse(
+        (ROOT / "src" / "clotho_retrieval" / "analysis" / "figures.py").read_text(
+            encoding="utf-8"
+        )
+    )
     names: set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -823,7 +832,7 @@ def _figures_the_script_writes() -> set[str]:
         first = node.args[0]
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
             names.add(first.value)
-    assert names, "no figure is written by the figure script"
+    assert names, "no figure is written by the figure code"
     return names
 
 
@@ -845,8 +854,7 @@ def test_the_report_shows_only_figures_the_script_can_write() -> None:
     writable = _figures_the_script_writes()
     for reference in references:
         assert Path(reference).name in writable, (
-            f"the report references {reference}, "
-            "which scripts/make_figures.py never writes"
+            f"the report references {reference}, which the figure code never writes"
         )
 
 

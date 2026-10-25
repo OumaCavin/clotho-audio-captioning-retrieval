@@ -176,8 +176,24 @@ python scripts/run_finetune.py    --config configs/finetune.yaml
 python scripts/run_captioning.py  --config configs/finetune.yaml --condition fine_tuned
 python scripts/run_retrieval_eval.py --conditions zero_shot fine_tuned --with-clap
 python scripts/run_failure_analysis.py --condition zero_shot
-python scripts/make_figures.py
+python scripts/make_report.py
 ```
+
+`make_report.py` turns the run into the report: it draws every figure, writes
+the numbers each figure was drawn from next to it, fills the report's measured
+tables from the same artefacts, and then checks the result. The tables have to
+match the artefacts and every panel the report shows has to be on disk, and
+either check failing exits non-zero, so a report that does not add up is not
+committed by accident. `--check` runs the same two checks without writing
+anything.
+
+The script also refuses a rebuild that would take measurements away. It never
+invents a number, so it writes `not measured` for whatever it cannot find in
+the artefacts, and a report rebuilt from a directory that holds only part of a
+run would replace its retrieval intervals, its compute cost and its failure
+analysis with cells that report nothing. The report is left alone instead, and
+`--force` writes it anyway for the case where the smaller set is what is
+wanted.
 
 ### Recovering the training curve from a printed log
 
