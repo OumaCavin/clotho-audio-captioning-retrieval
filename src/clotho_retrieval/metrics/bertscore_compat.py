@@ -19,8 +19,33 @@ references are one sentence each, far below the limit, so no caption is
 truncated either way; what changes is that the encoder runs at all. The
 clamp is therefore made on the tokenizer, which is where the placeholder
 lives, and it is applied by wrapping the factory ``bert-score`` uses to build
-its tokenizer. The wrapper is put back when the score is done, so nothing
-leaks into the rest of the run.
+its tokenizer.
+
+Where the factory has to be wrapped is the part that is easy to get wrong.
+``bert-score`` copies its factory into each module that uses it, with a
+``from .utils import get_tokenizer`` at import time::
+
+    bert_score/utils.py    def get_tokenizer(model_type, use_fast=False): ...
+    bert_score/score.py    from .utils import get_tokenizer
+                           def score(...):
+                               tokenizer = get_tokenizer(model_type, use_fast)
+    bert_score/scorer.py   from .utils import get_tokenizer
+                           class BERTScorer:
+                               def __init__(...):
+                                   self._tokenizer = get_tokenizer(...)
+
+Each copy is a separate name in its own namespace, and a function looks its
+copy up in its own namespace. Replacing the factory in one of those
+namespaces therefore does nothing for the others, so a clamp installed on
+``bert_score.scorer`` leaves ``bert_score.score`` untouched, and
+``bert_score.score`` is the function this project calls.
+
+The namespace that matters is the one belonging to the function that runs,
+and a function carries that namespace with it in ``__globals__``. The search
+therefore starts there. The rest of the package is patched as well, so that
+the other entry points are covered too. Every patch is put back when the
+score is done, whether it worked or not, so nothing leaks into the rest of
+the run.
 
 The length that replaces the placeholder is the one the model can hold. The
 checkpoint this project scores with, ``microsoft/deberta-xlarge-mnli``, reads
@@ -32,10 +57,11 @@ Author: Cavin Otieno <cavin.otieno012@gmail.com>
 
 from __future__ import annotations
 
-import importlib
 import logging
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from types import ModuleType
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -88,61 +114,102 @@ def clamped_tokenizer_factory(
     tokenizer backend can take.
     """
 
-    def build(model_type: str, use_fast: bool = False) -> Any:
-        tokenizer = factory(model_type, use_fast)
+    def build(model_type: str, use_fast: bool = False, **kwargs: Any) -> Any:
+        tokenizer = factory(model_type, use_fast, **kwargs)
         clamp_model_max_length(tokenizer, max_length)
         return tokenizer
 
     return build
 
 
+def tokenizer_namespaces(bert_score: Any) -> list[dict[str, Any]]:
+    """Every namespace that holds a copy of ``bert-score``'s tokenizer factory.
+
+    A copy of the factory is a name in a namespace, and the code that runs
+    looks its copy up in its own namespace. Patching one namespace leaves
+    the others alone, so all of them are found here and patched together.
+
+    The search starts at the callable the package exposes, because a function
+    carries the namespace it was defined in and that is the copy the running
+    code will read. The modules the package is made of are added afterwards,
+    which covers the other entry points and any copy taken at import time.
+
+    Args:
+        bert_score: The ``bert-score`` package, or one of its modules.
+
+    Returns:
+        The namespaces that hold a copy of the factory, without duplicates.
+    """
+    namespaces: list[dict[str, Any]] = []
+    seen: set[int] = set()
+
+    def add(namespace: Any) -> None:
+        if not isinstance(namespace, dict) or id(namespace) in seen:
+            return
+        seen.add(id(namespace))
+        if "get_tokenizer" in namespace:
+            namespaces.append(namespace)
+
+    # The namespace of the callable that runs. This is the copy of the
+    # factory that the score actually reads.
+    for attribute in ("score", "get_score"):
+        target = getattr(bert_score, attribute, None)
+        add(getattr(target, "__globals__", None))
+        if isinstance(target, type):
+            # A class reads its copy of the factory from the namespace it
+            # was defined in, which is where its initialiser lives.
+            add(getattr(vars(target).get("__init__"), "__globals__", None))
+
+    # The modules the package is made of, so that the copies taken at import
+    # time are covered as well.
+    root = getattr(bert_score, "__name__", None)
+    if isinstance(root, str):
+        top = root.split(".")[0]
+        package = sys.modules.get(top)
+        if package is not None and (
+            package is bert_score or root.startswith(f"{top}.")
+        ):
+            for name, module in list(sys.modules.items()):
+                if name == top or name.startswith(f"{top}."):
+                    add(vars(module))
+
+    # The package's own namespace.
+    if isinstance(bert_score, ModuleType):
+        add(vars(bert_score))
+
+    return namespaces
+
+
 @contextmanager
 def clamped_tokenizer_max_length(
-    module: Any, max_length: int = DEFAULT_MAX_LENGTH
+    bert_score: Any, max_length: int = DEFAULT_MAX_LENGTH
 ) -> Iterator[int | None]:
     """Give ``bert-score``'s tokenizer a usable maximum length while it scores.
 
-    The module patched is the one that builds the tokenizer, which is where
-    ``bert-score`` looks it up, so the patched factory is the one that is
-    used. The original is put back when the block is left, whether the score
-    worked or not.
+    Every namespace that holds a copy of the tokenizer factory is wrapped, so
+    that the copy the running score reads is one of them. The originals are
+    put back when the block is left, whether the score worked or not.
 
     Args:
-        module: The module that holds the tokenizer factory. ``None`` is
-            accepted and means there is nothing to patch, which is the case
-            when ``bert-score`` is a stub.
+        bert_score: The ``bert-score`` package. ``None`` is accepted and means
+            there is nothing to patch, which is the case when ``bert-score``
+            is a stub.
         max_length: The length to use in place of the placeholder.
 
     Yields:
         The length in force, or ``None`` when nothing was patched.
     """
-    if module is None or not hasattr(module, "get_tokenizer"):
-        yield None
-        return
-    original = module.get_tokenizer
-    module.get_tokenizer = clamped_tokenizer_factory(original, max_length)
+    namespaces = tokenizer_namespaces(bert_score)
+    patched: list[tuple[dict[str, Any], Any]] = []
     try:
-        yield max_length
+        for namespace in namespaces:
+            original = namespace["get_tokenizer"]
+            namespace["get_tokenizer"] = clamped_tokenizer_factory(original, max_length)
+            patched.append((namespace, original))
+        yield max_length if patched else None
     finally:
-        module.get_tokenizer = original
-
-
-def tokenizer_module(bert_score: Any) -> Any | None:
-    """The module that builds ``bert-score``'s tokenizer, if there is one.
-
-    ``bert-score`` builds its tokenizer in its scorer module and looks the
-    factory up there, so that is the module that has to be patched. A stub of
-    the package, which is what the tests use, has no such module, and then
-    there is nothing to patch.
-    """
-    scorer = getattr(bert_score, "scorer", None)
-    if scorer is not None:
-        return scorer
-    try:
-        return importlib.import_module("bert_score.scorer")
-    except Exception as exc:  # pragma: no cover - depends on the install
-        logger.debug("bert-score's scorer module is unavailable (%s).", exc)
-        return None
+        for namespace, original in patched:
+            namespace["get_tokenizer"] = original
 
 
 def describe_max_length(tokenizer: Any) -> str:
@@ -158,5 +225,5 @@ __all__ = [
     "clamped_tokenizer_factory",
     "clamped_tokenizer_max_length",
     "describe_max_length",
-    "tokenizer_module",
+    "tokenizer_namespaces",
 ]

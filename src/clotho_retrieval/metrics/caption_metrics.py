@@ -49,7 +49,7 @@ from typing import Any
 from ..constants import BERTSCORE_MODEL
 from ..hub import ModelUnavailable, load_with_hub_guidance
 from . import java_runtime
-from .bertscore_compat import clamped_tokenizer_max_length, tokenizer_module
+from .bertscore_compat import clamped_tokenizer_max_length
 from .spice_install import metric_cache_path
 
 logger = logging.getLogger(__name__)
@@ -578,7 +578,13 @@ def _add_bertscore(
         # backend cannot represent. The score does not run at all in that
         # case, and the run reports a number that is missing for a reason
         # that has nothing to do with the captions.
-        with clamped_tokenizer_max_length(tokenizer_module(bert_score)) as max_length:
+        #
+        # The clamp is installed on every copy of bert-score's tokenizer
+        # factory, because bert-score takes one copy per module and the
+        # score reads the copy that belongs to it. A clamp installed on any
+        # single other copy leaves this one untouched, and the overflow
+        # stands.
+        with clamped_tokenizer_max_length(bert_score) as max_length:
             if max_length is not None:
                 result.implementations["BERTScore_max_length"] = str(max_length)
             _, _, f1 = load_with_hub_guidance(
