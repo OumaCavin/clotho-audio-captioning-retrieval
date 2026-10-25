@@ -52,6 +52,29 @@ checkpoint this project scores with, ``microsoft/deberta-xlarge-mnli``, reads
 512 tokens, and a caption is nowhere near that, so the clamp is a change to
 the run's plumbing and not to its numbers.
 
+A second thing changed with transformers 5, and it only shows up once the
+overflow is gone. Transformers 5 removed ``build_inputs_with_special_tokens``
+from the base tokenizer and from most of the models that inherited it.
+``bert-score`` calls that method for a sentence that is empty::
+
+    if sent == "":
+        return tokenizer.build_inputs_with_special_tokens([])
+
+An empty sentence is a real case here. The captioning model returns nothing at
+all for a few clips of the evaluation split: twenty-seven of them zero-shot
+and twenty-two of them fine-tuned. Without the method the score dies on the
+first of those with::
+
+    AttributeError: DebertaTokenizer has no attribute build_inputs_with_special_tokens
+
+The method is put back rather than worked around, and it is put back with the
+behaviour it had in transformers 4, where the DeBERTa tokenizer returned the
+classification token, the ids and the separator. The ids are read from the
+live tokenizer, so they are the ones the model itself uses, and the empty
+caption encodes to the same two ids the tokenizer gives any other empty
+sentence. An empty caption is a caption that says nothing, and the metric is
+supposed to say so.
+
 Author: Cavin Otieno <cavin.otieno012@gmail.com>
 """
 
@@ -104,19 +127,82 @@ def clamp_model_max_length(
     return max_length
 
 
-def clamped_tokenizer_factory(
+def restore_special_token_builder(tokenizer: Any) -> bool:
+    """Put back the method transformers 5 removed from the tokenizers.
+
+    Transformers 5 dropped ``build_inputs_with_special_tokens`` from the base
+    tokenizer and from most of the models that inherited it.
+    ``bert-score`` calls it for a sentence that is empty, and an empty caption
+    is a real case here: the captioning model returns nothing at all for a
+    few clips of the evaluation split.
+
+    The behaviour is restored rather than invented. In transformers 4 the
+    DeBERTa tokenizer returned the classification token, the ids and the
+    separator, and that is what this returns, built from the live tokenizer so
+    that the ids are the ones the model itself uses.
+
+    A tokenizer that still has the method is left alone, and so is one that
+    has no classification token and no separator: those models added nothing
+    to the ids in transformers 4 either, and they add nothing here.
+
+    Args:
+        tokenizer: The tokenizer to inspect and, if it needs it, to correct.
+
+    Returns:
+        Whether the method was missing and has been put back.
+    """
+    if hasattr(tokenizer, "build_inputs_with_special_tokens"):
+        return False
+
+    def build_inputs_with_special_tokens(
+        token_ids_0: list[int], token_ids_1: list[int] | None = None
+    ) -> list[int]:
+        cls = getattr(tokenizer, "cls_token_id", None)
+        sep = getattr(tokenizer, "sep_token_id", None)
+        if cls is None or sep is None:
+            if token_ids_1 is None:
+                return list(token_ids_0)
+            return list(token_ids_0) + list(token_ids_1)
+        if token_ids_1 is None:
+            return [cls, *token_ids_0, sep]
+        return [cls, *token_ids_0, sep, *token_ids_1, sep]
+
+    tokenizer.build_inputs_with_special_tokens = build_inputs_with_special_tokens
+    return True
+
+
+def prepare_tokenizer(tokenizer: Any, max_length: int = DEFAULT_MAX_LENGTH) -> Any:
+    """Make a tokenizer usable by the version of transformers in use.
+
+    Two things are corrected. The maximum length is one the tokenizer backend
+    can take, and the method transformers 5 removed is put back.
+
+    Args:
+        tokenizer: The tokenizer to prepare.
+        max_length: The length to use in place of the placeholder.
+
+    Returns:
+        The same tokenizer, prepared.
+    """
+    clamp_model_max_length(tokenizer, max_length)
+    restore_special_token_builder(tokenizer)
+    return tokenizer
+
+
+def prepared_tokenizer_factory(
     factory: Callable[..., Any], max_length: int = DEFAULT_MAX_LENGTH
 ) -> Callable[..., Any]:
-    """Wrap a tokenizer factory so the tokenizer it returns has a usable limit.
+    """Wrap a tokenizer factory so the tokenizer it returns works here.
 
     The wrapper takes the same arguments as the factory it wraps and returns
-    the same tokenizer, with one change: its maximum length is a length the
-    tokenizer backend can take.
+    the same tokenizer, with two changes: its maximum length is a length the
+    tokenizer backend can take, and the method transformers 5 removed is put
+    back.
     """
 
     def build(model_type: str, use_fast: bool = False, **kwargs: Any) -> Any:
         tokenizer = factory(model_type, use_fast, **kwargs)
-        clamp_model_max_length(tokenizer, max_length)
+        prepare_tokenizer(tokenizer, max_length)
         return tokenizer
 
     return build
@@ -181,14 +267,16 @@ def tokenizer_namespaces(bert_score: Any) -> list[dict[str, Any]]:
 
 
 @contextmanager
-def clamped_tokenizer_max_length(
+def prepare_bert_score_tokenizer(
     bert_score: Any, max_length: int = DEFAULT_MAX_LENGTH
 ) -> Iterator[int | None]:
-    """Give ``bert-score``'s tokenizer a usable maximum length while it scores.
+    """Make ``bert-score``'s tokenizer work while it scores.
 
     Every namespace that holds a copy of the tokenizer factory is wrapped, so
-    that the copy the running score reads is one of them. The originals are
-    put back when the block is left, whether the score worked or not.
+    that the copy the running score reads is one of them. The wrapper gives
+    the tokenizer a maximum length the backend can take and puts back the
+    method transformers 5 removed. The originals are put back when the block
+    is left, whether the score worked or not.
 
     Args:
         bert_score: The ``bert-score`` package. ``None`` is accepted and means
@@ -204,7 +292,7 @@ def clamped_tokenizer_max_length(
     try:
         for namespace in namespaces:
             original = namespace["get_tokenizer"]
-            namespace["get_tokenizer"] = clamped_tokenizer_factory(original, max_length)
+            namespace["get_tokenizer"] = prepared_tokenizer_factory(original, max_length)
             patched.append((namespace, original))
         yield max_length if patched else None
     finally:
@@ -222,8 +310,10 @@ __all__ = [
     "DEFAULT_MAX_LENGTH",
     "PLACEHOLDER_MAX_LENGTH",
     "clamp_model_max_length",
-    "clamped_tokenizer_factory",
-    "clamped_tokenizer_max_length",
     "describe_max_length",
+    "prepare_bert_score_tokenizer",
+    "prepare_tokenizer",
+    "prepared_tokenizer_factory",
+    "restore_special_token_builder",
     "tokenizer_namespaces",
 ]

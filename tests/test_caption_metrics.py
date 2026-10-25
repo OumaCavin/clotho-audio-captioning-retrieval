@@ -14,6 +14,7 @@ asked for together and one of them needed a jar that was not there.
 
 from __future__ import annotations
 
+import sys
 import types
 from typing import Any
 
@@ -24,6 +25,7 @@ from clotho_retrieval.metrics.caption_metrics import (
     AAC_METRIC_NAMES,
     JAVA_METRICS,
     CaptionMetrics,
+    _add_bertscore,
     _derive_spider,
     _describe_bertscore_failure,
     _describe_metric_failure,
@@ -327,10 +329,153 @@ def test_an_overflowing_length_is_not_reported_as_a_missing_package() -> None:
     assert "pip install" not in reason
 
 
+def test_a_removed_method_is_not_reported_as_a_missing_package() -> None:
+    """The packages were installed. The method was what transformers took."""
+    reason = _describe_bertscore_failure(
+        AttributeError(
+            "DebertaTokenizer has no attribute build_inputs_with_special_tokens"
+        )
+    )
+    assert "build_inputs_with_special_tokens" in reason
+    assert "pip install" not in reason
+
+
 def test_another_bertscore_failure_still_says_how_to_install_it() -> None:
     reason = _describe_bertscore_failure(RuntimeError("no such checkpoint"))
     assert "pip install" in reason
     assert "no such checkpoint" in reason
+
+
+# -- the BERTScore run --------------------------------------------------------
+class _Score:
+    """A stand-in for the tensor the score returns.
+
+    The score returns three tensors and the run reads the mean of the third
+    one, so the stand-in carries only what is read.
+    """
+
+    def __init__(self, value: float) -> None:
+        self.value = value
+
+    def mean(self) -> _Score:
+        return self
+
+    def item(self) -> float:
+        return self.value
+
+
+class _StubTokenizer:
+    """A tokenizer shaped like the one transformers 5 leaves behind.
+
+    It has no ``build_inputs_with_special_tokens``, because transformers 5
+    removed the method, and its maximum length is the placeholder, because
+    the checkpoint this project scores with names no limit of its own.
+    """
+
+    model_max_length = 10**30
+    cls_token_id = 1
+    sep_token_id = 2
+
+    def encode(self, sent: str, **kwargs: Any) -> list[int]:
+        return [3, 4]
+
+
+def _install_stub_bert_score(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Put a stand-in for ``bert-score`` where the metric stage looks.
+
+    The stand-in encodes the captions the way the real package does, by
+    asking the tokenizer for the ids of an empty sentence when the caption
+    is empty. That is the call that failed on the cluster, and the tokenizer
+    it builds has neither the method nor a length it can hold, so the run
+    has to put both back before the score can run.
+
+    Args:
+        monkeypatch: The fixture that undoes the registration.
+    """
+    package = types.ModuleType("stub_bert_score")
+    utils = types.ModuleType("stub_bert_score.utils")
+    score_module = types.ModuleType("stub_bert_score.score")
+
+    def get_tokenizer(model_type: str, use_fast: bool = False) -> _StubTokenizer:
+        return _StubTokenizer()
+
+    utils.get_tokenizer = get_tokenizer
+    score_module.__dict__["get_tokenizer"] = get_tokenizer
+    score_module.__dict__["_Score"] = _Score
+    source = (
+        "def score(cands, refs, model_type=None, **kwargs):\n"
+        "    tokenizer = get_tokenizer(model_type)\n"
+        "    for cand in cands:\n"
+        "        if cand.strip() == '':\n"
+        "            tokenizer.build_inputs_with_special_tokens([])\n"
+        "    return _Score(0.0), _Score(0.0), _Score(0.42)\n"
+    )
+    exec(compile(source, "<stub_bert_score.score>", "exec"), score_module.__dict__)
+
+    package.utils = utils
+    package.score = score_module.score
+    package.get_tokenizer = get_tokenizer
+
+    monkeypatch.setitem(sys.modules, "stub_bert_score", package)
+    monkeypatch.setitem(sys.modules, "stub_bert_score.utils", utils)
+    monkeypatch.setitem(sys.modules, "stub_bert_score.score", score_module)
+    monkeypatch.setitem(sys.modules, "bert_score", package)
+
+
+def test_a_working_score_is_reported_rather_than_skipped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The metric is written out when the score runs.
+
+    This is the case the run was missing: the score worked, and the report
+    said the metric was not computed.
+    """
+    pytest.importorskip("bert_score")
+    _install_stub_bert_score(monkeypatch)
+
+    result = CaptionMetrics(condition="zero_shot", split="evaluation", n_clips=2)
+    _add_bertscore(
+        result,
+        CANDIDATES,
+        REFERENCES,
+        model="microsoft/deberta-xlarge-mnli",
+        rescale=True,
+        batch_size=8,
+    )
+
+    assert result.metrics["BERTScore_F1"] == pytest.approx(0.42)
+    assert "BERTScore_F1" not in result.skipped
+    assert result.implementations["BERTScore_max_length"] == "512"
+
+
+def test_an_empty_caption_does_not_cost_the_whole_metric(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caption that says nothing is scored, not fatal.
+
+    The captioning model returns nothing at all for a few clips of the
+    evaluation split, and the score has to carry on past them.
+    """
+    pytest.importorskip("bert_score")
+    _install_stub_bert_score(monkeypatch)
+
+    candidates = dict(CANDIDATES)
+    candidates["c.wav"] = ""
+    references = dict(REFERENCES)
+    references["c.wav"] = list(REFERENCES["a.wav"])
+
+    result = CaptionMetrics(condition="zero_shot", split="evaluation", n_clips=3)
+    _add_bertscore(
+        result,
+        candidates,
+        references,
+        model="microsoft/deberta-xlarge-mnli",
+        rescale=True,
+        batch_size=8,
+    )
+
+    assert result.metrics["BERTScore_F1"] == pytest.approx(0.42)
+    assert "BERTScore_F1" not in result.skipped
 
 
 def test_both_java_metrics_are_named_as_such() -> None:

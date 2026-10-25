@@ -49,7 +49,7 @@ from typing import Any
 from ..constants import BERTSCORE_MODEL
 from ..hub import ModelUnavailable, load_with_hub_guidance
 from . import java_runtime
-from .bertscore_compat import clamped_tokenizer_max_length
+from .bertscore_compat import prepare_bert_score_tokenizer
 from .spice_install import metric_cache_path
 
 logger = logging.getLogger(__name__)
@@ -571,20 +571,26 @@ def _add_bertscore(
         # scoring, so the metric dropped out of the report for a reason that
         # had nothing to do with the captions.
         #
-        # The tokenizer is given a maximum length it can hold while the score
-        # runs. bert-score passes the tokenizer's own limit to the encoder,
-        # and on transformers 5 a checkpoint whose configuration names no
-        # limit is handed a placeholder of about 10**30, which the tokenizer
-        # backend cannot represent. The score does not run at all in that
-        # case, and the run reports a number that is missing for a reason
-        # that has nothing to do with the captions.
+        # The tokenizer is prepared for the transformers version in use while
+        # the score runs. bert-score passes the tokenizer's own limit to the
+        # encoder, and on transformers 5 a checkpoint whose configuration
+        # names no limit is handed a placeholder of about 10**30, which the
+        # tokenizer backend cannot represent. The score does not run at all
+        # in that case, and the run reports a number that is missing for a
+        # reason that has nothing to do with the captions.
         #
-        # The clamp is installed on every copy of bert-score's tokenizer
+        # The tokenizer is also missing a method that transformers 5 removed
+        # and that bert-score calls for an empty caption. The captioning
+        # model returns an empty caption for a few clips of the evaluation
+        # split, so that call is reached, and without the method the score
+        # dies on the first of them.
+        #
+        # Both repairs are installed on every copy of bert-score's tokenizer
         # factory, because bert-score takes one copy per module and the
-        # score reads the copy that belongs to it. A clamp installed on any
-        # single other copy leaves this one untouched, and the overflow
+        # score reads the copy that belongs to it. A repair installed on any
+        # single other copy leaves this one untouched, and the failure
         # stands.
-        with clamped_tokenizer_max_length(bert_score) as max_length:
+        with prepare_bert_score_tokenizer(bert_score) as max_length:
             if max_length is not None:
                 result.implementations["BERTScore_max_length"] = str(max_length)
             _, _, f1 = load_with_hub_guidance(
@@ -616,9 +622,11 @@ def _add_bertscore(
 def _describe_bertscore_failure(exc: Exception) -> str:
     """What went wrong with BERTScore, and what to do about it.
 
-    The failure this run hit was an overflow rather than a missing package:
-    the tokenizer was given a maximum length of about 10**30, which does not
-    fit the 32-bit length the tokenizer backend takes. The packages were
+    Neither failure this run hit was a missing package. The first was an
+    overflow: the tokenizer was given a maximum length of about 10**30, which
+    does not fit the 32-bit length the tokenizer backend takes. The second was
+    a method that transformers 5 removed from the tokenizers and that
+    ``bert-score`` calls for an empty caption. In both cases the packages were
     installed all along, so a message that says to install them sends the
     reader after the wrong thing.
     """
@@ -629,6 +637,14 @@ def _describe_bertscore_failure(exc: Exception) -> str:
             "hold, which happens on transformers 5 for a checkpoint whose "
             "configuration names no limit of its own. The packages are "
             "installed; the length is what has to change."
+        )
+    if "build_inputs_with_special_tokens" in str(exc):
+        return (
+            f"{detail}. The tokenizer lost a method that transformers 5 "
+            "removed and that bert-score calls for an empty caption, which "
+            "the captioning model produces for a few clips of the evaluation "
+            "split. The packages are installed; the method is what has to "
+            "come back."
         )
     return (
         f"{detail}. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'"
