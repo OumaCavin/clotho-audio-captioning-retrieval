@@ -237,6 +237,14 @@ clips from the BERTScore average moves the gap from 0.1722 to 0.1744, slightly
 *wider*, because the blanks pull the zero-shot average down harder than the
 fine-tuned one. The gain is in the captions that exist.
 
+![Captioning scores, zero-shot against fine-tuned](figures/caption_metrics.png)
+
+*Captioning scores, zero-shot against fine-tuned.*
+
+![Caption length and specificity, per condition](figures/caption_examples.png)
+
+*Caption length and specificity, per condition.*
+
 ### 4.2 Retrieval
 
 All values are R@1 / R@5 / R@10 under Protocol B, with 95% cluster-bootstrap
@@ -277,6 +285,22 @@ The DCASE row is Protocol A territory and is listed only to show how far apart t
 two conventions are: a score can move by a factor of five purely by choosing the
 gallery.
 
+![Recall at k, every system, with published references](figures/retrieval_comparison.png)
+
+*Recall at k, every system, with published references.*
+
+![Where the ranks sit, and recall against k](figures/rank_distribution.png)
+
+*Where the ranks sit, and recall against k.*
+
+![How far the top-scoring clip beat the correct one](figures/score_distribution.png)
+
+*How far the top-scoring clip beat the correct one.*
+
+![The replicates behind the confidence intervals](figures/bootstrap_distributions.png)
+
+*The replicates behind the confidence intervals.*
+
 ### 4.3 The fine-tuning contrast
 
 <!-- BEGIN GENERATED: contrast -->
@@ -302,6 +326,10 @@ R@1 to 0.251 at R@10. A dz of that size means the adapter moved the retrieval
 score reliably and by a modest amount, which is the honest reading of a 3,839-clip
 LoRA fine-tune of a generalist model — real, reproducible, and nowhere near the
 caption quality of the references it is measured against.
+
+![Zero-shot versus fine-tuned, with paired intervals](figures/condition_gap.png)
+
+*Zero-shot versus fine-tuned, with paired intervals.*
 
 ---
 
@@ -347,6 +375,10 @@ Three honest caveats:
 Reported CO2 is electricity at 386 g/kWh with a PUE of 1.1 applied separately, so
 facility overhead is visible rather than buried inside the rate.
 
+![Time and memory per stage](figures/compute_cost.png)
+
+*Time and memory per stage.*
+
 ---
 
 ## 6. Failure analysis
@@ -379,6 +411,18 @@ another clip that the query describes just as well. That is the signature of a
 captioner that has caught up with the gallery's difficulty, and it is why the
 next gain has to come from writing *more* per clip rather than writing it
 better.
+
+![Failure categories as a share of all failures](figures/failure_modes.png)
+
+*Failure categories as a share of all failures.*
+
+![Which failure mode sits at which depth](figures/failure_rank_matrix.png)
+
+*Which failure mode sits at which depth.*
+
+![Caption quality against the rank it earns](figures/caption_quality_vs_rank.png)
+
+*Caption quality against the rank it earns.*
 
 ---
 
@@ -472,7 +516,7 @@ python scripts/run_captioning.py  --config configs/finetune.yaml --condition fin
 python scripts/run_retrieval_eval.py --conditions zero_shot fine_tuned --with-clap
 python scripts/run_failure_analysis.py --condition zero_shot
 python scripts/rebuild_retrieval_summary.py --results results
-python scripts/make_figures.py      --results results results/zeroshot results/finetuned
+python scripts/make_figures.py      --results results results/zeroshot results/finetuned --out reports/figures
 python scripts/make_report_tables.py --results results results/zeroshot results/finetuned
 python -m pytest tests/ -q
 python -m ruff check src tests scripts
@@ -482,6 +526,9 @@ python -m mypy src scripts
 The last two scripts are the ones that turn a run into this document.
 `make_figures.py` draws every figure and writes the numbers each one was drawn
 from next to it, so a panel can be checked without re-running the pipeline.
+`--out reports/figures` is where this document reads its figures from; the
+default `figures/` is scratch, and the figures in it are not tracked, so a run
+that stops at the default leaves the report with the panels missing.
 `make_report_tables.py` fills the tables above from the same artefacts, and
 `--check` reports which tables no longer match the artefacts and exits non-zero
 if any do, so a stale report fails a gate rather than being read.
