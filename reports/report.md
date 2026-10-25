@@ -150,22 +150,17 @@ CIDEr around 0.55-0.65, SPICE around 0.11-0.14, METEOR around 0.25-0.28.
 | Metric | Zero-shot | Fine-tuned | Published band |
 |---|---|---|---|
 | CIDEr | 0.0346 | 0.2738 | 0.55-0.65 |
-| SPICE | not measured | not measured | 0.11-0.14 |
+| SPICE | 0.0491 | 0.1012 | 0.11-0.14 |
 | METEOR | 0.0928 | 0.1509 | 0.25-0.28 |
-| BERTScore (rescaled) | not measured | not measured | - |
+| BERTScore (rescaled) | 0.2940 | 0.4662 | - |
 | BLEU1 | 0.3185 | 0.5172 | - |
 | BLEU2 | 0.1166 | 0.3120 | - |
 | BLEU3 | 0.0474 | 0.1947 | - |
 | BLEU4 | 0.0131 | 0.1180 | - |
 | ROUGE_L | 0.2285 | 0.3446 | - |
+| SPIDEr | 0.0419 | 0.1875 | - |
 
 - The zero_shot, fine_tuned captions were scored with the Stanford PTB tokeniser.
-- **SPICE** (zero_shot): Cannot find JAR file 'spice-1.0.jar' for SPICE metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CACHE...
-- **BERTScore_F1** (zero_shot): int too big to convert. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
-- **SPIDEr** (zero_shot): requires both CIDEr and SPICE
-- **SPICE** (fine_tuned): Cannot find JAR file 'spice-1.0.jar' for SPICE metric. Maybe run 'aac-metrics-download' or specify another 'cache_path' directory.. The reference suite needs its jar files; fetch them with 'aac-metrics-download' and point AAC_METRICS_CACHE...
-- **BERTScore_F1** (fine_tuned): int too big to convert. Install with: pip install 'bert-score>=0.3.13' 'nltk>=3.8.1'
-- **SPIDEr** (fine_tuned): requires both CIDEr and SPICE
 - **ROUGE_L** (zero_shot) is out of range: 0.2285 is below the published Clotho range [0.25, 0.46]; check tokenisation and reference alignment
 <!-- END GENERATED: captioning -->
 
@@ -183,22 +178,38 @@ BERTScore is reported rescaled against its baseline. Raw BERTScore sits between
 so the raw number carries almost no signal and would make the two conditions look
 identical.
 
-Two of the four headline metrics are marked *not measured*, and the reason each
-one carries is written under the table rather than left to be guessed. They fail
-for two different reasons, and neither is a missing package. SPICE needs the
-Stanford scene-graph parser, a Java program the metric library does not ship and
-that the run's node did not have. BERTScore dies before it scores a single
-caption: on transformers 5 a tokenizer whose configuration names no maximum
-length is handed a placeholder of about 10\*\*30, which the tokenizer backend
-cannot represent, and the encoder raises `OverflowError: int too big to
-convert`. Both causes are fixed in the tree now — `scripts/install_spice.py
---selftest` says whether the SPICE parser can score on the node it runs on, and
-the scorer clamps the tokenizer's maximum length to 512 before the score runs,
-which no Clotho caption reaches — so a re-run of the scoring stage fills these
-cells without touching anything else in the pipeline. SPIDEr needs both CIDEr and
-SPICE, so it fills in with SPICE. The scores that *were* measured are enough for
-the comparison the report makes: fine-tuning raises CIDEr from 0.0346 to 0.2738,
-METEOR from 0.0928 to 0.1509, and BLEU4 from 0.0131 to 0.1180.
+Every metric in that table is measured. Two of them needed a fix before they could
+be, and both fixes are worth stating because neither was a missing package and
+neither was a property of the model.
+
+SPICE needs the Stanford scene-graph parser, a Java program the metric library
+does not ship. `scripts/install_spice.py --selftest` reports whether the parser
+can score on the node it runs on. BERTScore failed for a reason that had nothing
+to do with the metric: on transformers 5 a tokenizer whose configuration names no
+maximum length is handed a placeholder of about 10\*\*30, which the tokenizer
+backend cannot represent, and the encoder raises `OverflowError: int too big to
+convert`. The scorer clamps the tokenizer's maximum length to 512 before the score
+runs, which no Clotho caption reaches. A second incompatibility sat behind that
+one: transformers 5 also removed `build_inputs_with_special_tokens`, which
+bert-score calls on an empty sentence, so the score could not run even once the
+maximum length was clamped. `metrics/bertscore_compat.py` restores the method and
+reads the special-token ids from the live tokenizer, because they are model
+specific — the encoder behind this metric is DeBERTa, whose ids are not BERT's.
+SPIDEr needs both CIDEr and SPICE, so it fills in with SPICE.
+
+Fine-tuning raises every metric, and the size of the raise is not uniform. The
+n-gram overlap metrics move by an order of magnitude: CIDEr goes from 0.0346 to
+0.2738 and BLEU4 from 0.0131 to 0.1180. SPICE doubles, 0.0491 to 0.1012, and
+SPIDEr more than quadruples, 0.0419 to 0.1875. BERTScore rises from 0.2940 to
+0.4662, a gap of 0.1722.
+
+The adapter does not reach the published bands for CIDEr or SPICE. CIDEr stops
+at 0.2738 against 0.55-0.65, SPICE at 0.1012 against 0.11-0.14, and the
+fine-tuned captions are *shorter* than the zero-shot ones, 10.3 words against
+13.7 among the clips that were described at all. That direction is worth
+naming: the gain is not the model learning to say more, it is the model learning
+to say the right thing in fewer words, which is the reference style it was
+trained on.
 
 The zero-shot ROUGE_L is flagged as below the published Clotho range, and the
 flag is left in the table rather than smoothed away. The tokenisation is now the
@@ -207,6 +218,24 @@ captions overlap the references less than the published figures do. The
 fine-tuned arm sits inside the range, which is consistent with the adapter
 having learned the reference style rather than the metric having been computed
 differently.
+
+One thing in those numbers is not a metric result at all, and it is worth pulling
+out rather than leaving it buried inside an average. 27 of the 1,045 zero-shot
+captions are empty — the captioner produced no words at all for that clip — and 22
+of the 1,045 fine-tuned captions are empty, 2.6% and 2.1%. An empty caption is a
+gallery entry with nothing in it, so the five queries naming that clip cannot be
+answered by it: 135 queries in the zero-shot arm and 110 in the fine-tuned arm
+are unanswerable by construction, and the scoring log records them as 53
+"Empty candidate sentence detected" warnings across the two arms.
+
+The obvious worry is that this, and not the captions, is what separates the two
+arms. The arithmetic says it is not. Those 25 extra unanswerable queries are
+0.0048 of R@1, against an observed fine-tuned-minus-zero-shot R@1 gap of 0.0189,
+so about three quarters of the retrieval gain survives the unanswerable queries
+being accounted for. The captioning side holds the same way: dropping the empty
+clips from the BERTScore average moves the gap from 0.1722 to 0.1744, slightly
+*wider*, because the blanks pull the zero-shot average down harder than the
+fine-tuned one. The gain is in the captions that exist.
 
 ### 4.2 Retrieval
 
@@ -377,6 +406,13 @@ carries the words the query uses, not whether a hybrid would win.
 **The bootstrap is percentile, not BCa.** With 1,045 clusters this is adequate,
 but percentile intervals are slightly asymmetric for skewed statistics and would
 understate coverage in the tails.
+
+**A small fraction of clips get no caption at all.** 27 of the 1,045 zero-shot
+captions and 22 of the 1,045 fine-tuned captions are empty, and an empty caption
+cannot answer any query about that clip. Section 4.1 bounds the effect: it does
+not explain the fine-tuning gain, but it does mean every captioning figure above
+is an average over a corpus with a floor of guaranteed zeros in it, and it caps
+what this pipeline can reach on those clips no matter how good the encoder is.
 
 ---
 
