@@ -345,15 +345,15 @@ same wall clock differs by about 7x between a T4 and an H100.
 | Stage | Wall clock | GPU | Peak VRAM | Cost (USD) |
 |---|---|---|---|---|
 | `caption_zero_shot` | 8.7 min | L40S | 9.64 GB | 0.1416 |
-| `finetune` | not measured in this run | - | - | - |
+| `finetune` | 173.2 min | unknown | 11.02 GB | 3.7245 |
 | `caption_fine_tuned` | 7.5 min | L40S | 9.64 GB | 0.1225 |
-| `retrieval_*` | 0.3 min | L40S | - | 0.0048 |
-| **Total** | 16.5 min | L40S | 9.64 GB | **0.2689** (floor) |
-| *failure-analysis re-run (not in the total)* | 0.2 min | - | - | 0.0034 |
+| `retrieval_*` | 4.8 min | L40S | 6.45 GB | 0.0787 |
+| **Total** | 194.2 min | L40S | 11.02 GB | **4.0672** |
+| *failure-analysis re-run (not in the total)* | 0.7 min | - | 0.20 GB | 0.0107 |
 
 - L40S at $0.98 per accelerator-hour.
-- The training run's own record was not found, so the `finetune` row is marked not measured and the total is a floor on the compute this study spent.
-- The failure-analysis re-run (3 stages, $0.0034) is listed but kept out of the total, because it repeats retrieval the evaluation stage had already paid for.
+- The `finetune` row is the training run's own record, read from its `training_outcome.json`, so the training run is counted once and only once.
+- The failure-analysis re-run (3 stages, $0.0107) is listed but kept out of the total, because it repeats retrieval the evaluation stage had already paid for.
 <!-- END GENERATED: cost -->
 
 Three honest caveats:

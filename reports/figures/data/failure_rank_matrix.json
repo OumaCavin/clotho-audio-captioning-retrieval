@@ -1,0 +1,116 @@
+{
+  "figure": "failure_rank_matrix.png",
+  "note": "Each category is placed in the bucket that holds its mean rank, so a cell holds the category's failure count, not the count of failures that happened at that depth. One row per condition.",
+  "systems": {
+    "gemma4_e2b_fine_tuned_dense": {
+      "buckets": [
+        "1",
+        "2-3",
+        "4-10",
+        "11-50",
+        "51-100",
+        "101-500",
+        "501-1000",
+        "1000+"
+      ],
+      "categories": [
+        "caption_omits_detail",
+        "ambiguous_gallery",
+        "lexical_mismatch"
+      ],
+      "matrix": {
+        "ambiguous_gallery": {
+          "1": 0.0,
+          "1000+": 0.0,
+          "101-500": 0.0,
+          "11-50": 0.0,
+          "2-3": 0.0,
+          "4-10": 0.0,
+          "501-1000": 0.0,
+          "51-100": 561.0
+        },
+        "caption_omits_detail": {
+          "1": 0.0,
+          "1000+": 0.0,
+          "101-500": 3849.0,
+          "11-50": 0.0,
+          "2-3": 0.0,
+          "4-10": 0.0,
+          "501-1000": 0.0,
+          "51-100": 0.0
+        },
+        "lexical_mismatch": {
+          "1": 0.0,
+          "1000+": 0.0,
+          "101-500": 0.0,
+          "11-50": 129.0,
+          "2-3": 0.0,
+          "4-10": 0.0,
+          "501-1000": 0.0,
+          "51-100": 0.0
+        }
+      },
+      "mean_rank_by_category": {
+        "ambiguous_gallery": 58.4777183600713,
+        "caption_omits_detail": 257.61080800207844,
+        "lexical_mismatch": 43.49612403100775
+      },
+      "system": "gemma4_e2b_fine_tuned_dense"
+    },
+    "gemma4_e2b_zero_shot_dense": {
+      "buckets": [
+        "1",
+        "2-3",
+        "4-10",
+        "11-50",
+        "51-100",
+        "101-500",
+        "501-1000",
+        "1000+"
+      ],
+      "categories": [
+        "caption_omits_detail",
+        "ambiguous_gallery",
+        "lexical_mismatch"
+      ],
+      "matrix": {
+        "ambiguous_gallery": {
+          "1": 0.0,
+          "1000+": 0.0,
+          "101-500": 96.0,
+          "11-50": 0.0,
+          "2-3": 0.0,
+          "4-10": 0.0,
+          "501-1000": 0.0,
+          "51-100": 0.0
+        },
+        "caption_omits_detail": {
+          "1": 0.0,
+          "1000+": 0.0,
+          "101-500": 0.0,
+          "11-50": 0.0,
+          "2-3": 0.0,
+          "4-10": 0.0,
+          "501-1000": 4895.0,
+          "51-100": 0.0
+        },
+        "lexical_mismatch": {
+          "1": 0.0,
+          "1000+": 0.0,
+          "101-500": 42.0,
+          "11-50": 0.0,
+          "2-3": 0.0,
+          "4-10": 0.0,
+          "501-1000": 0.0,
+          "51-100": 0.0
+        }
+      },
+      "mean_rank_by_category": {
+        "ambiguous_gallery": 371.59375,
+        "caption_omits_detail": 524.0467824310521,
+        "lexical_mismatch": 212.6904761904762
+      },
+      "system": "gemma4_e2b_zero_shot_dense"
+    }
+  }
+}

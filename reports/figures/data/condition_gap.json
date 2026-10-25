@@ -1,0 +1,56 @@
+{
+  "conditions": [
+    "zero_shot",
+    "fine_tuned"
+  ],
+  "delta_key": "delta_zero_shot_minus_fine_tuned",
+  "design": "paired percentile bootstrap over clips",
+  "figure": "condition_gap.png",
+  "metrics": {
+    "R@1": {
+      "absolute": {
+        "fine_tuned": 0.022200956937799044,
+        "zero_shot": 0.0032535885167464117
+      },
+      "ci_high": -0.012248803827751197,
+      "ci_low": -0.026028708133971293,
+      "cohen_dz": -0.12051653712478613,
+      "difference": -0.018947368421052633,
+      "verdict": "negative (interval excludes zero)"
+    },
+    "R@10": {
+      "absolute": {
+        "fine_tuned": 0.13129186602870813,
+        "zero_shot": 0.03674641148325359
+      },
+      "ci_high": -0.07808612440191387,
+      "ci_low": -0.11100478468899522,
+      "cohen_dz": -0.25098446205138336,
+      "difference": -0.09454545454545454,
+      "verdict": "negative (interval excludes zero)"
+    },
+    "R@5": {
+      "absolute": {
+        "fine_tuned": 0.07559808612440191,
+        "zero_shot": 0.019330143540669857
+      },
+      "ci_high": -0.0445933014354067,
+      "ci_low": -0.06851674641148325,
+      "cohen_dz": -0.19356119974855523,
+      "difference": -0.05626794258373206,
+      "verdict": "negative (interval excludes zero)"
+    },
+    "mAP@10": {
+      "absolute": {
+        "fine_tuned": 0.047393635604161925,
+        "zero_shot": 0.010579479000531633
+      },
+      "ci_high": -0.028954556846662108,
+      "ci_low": -0.044999772157666894,
+      "cohen_dz": -0.2080611323706832,
+      "difference": -0.036814156603630285,
+      "verdict": "negative (interval excludes zero)"
+    }
+  },
+  "system": "dense"
+}

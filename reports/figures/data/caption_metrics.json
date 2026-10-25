@@ -1,0 +1,95 @@
+{
+  "conditions": {
+    "fine_tuned": {
+      "BERTScore_F1": 0.4661931097507477,
+      "BLEU1": 0.517177336945265,
+      "BLEU2": 0.3119563472517124,
+      "BLEU3": 0.19469893556117654,
+      "BLEU4": 0.11802973518735975,
+      "CIDEr": 0.27382043267943446,
+      "METEOR": 0.15094469619999346,
+      "ROUGE_L": 0.34460169760955256,
+      "SPICE": 0.10121162677003986,
+      "SPIDEr": 0.18751602972473716,
+      "_caption_length": {
+        "mean": 10.287390029325513,
+        "median": 10.0,
+        "n_clips": 1023
+      }
+    },
+    "zero_shot": {
+      "BERTScore_F1": 0.2939942181110382,
+      "BLEU1": 0.31847545219635953,
+      "BLEU2": 0.11656908562618426,
+      "BLEU3": 0.04736049769451622,
+      "BLEU4": 0.013082936794123212,
+      "CIDEr": 0.03460481271101487,
+      "METEOR": 0.09277519208943136,
+      "ROUGE_L": 0.22845376835176753,
+      "SPICE": 0.049147217968583914,
+      "SPIDEr": 0.04187601533979939,
+      "_caption_length": {
+        "mean": 13.68565815324165,
+        "median": 13.0,
+        "n_clips": 1018
+      }
+    }
+  },
+  "figure": "caption_metrics.png",
+  "implementations": {
+    "fine_tuned": {
+      "BERTScore_lang": "en",
+      "BERTScore_max_length": "512",
+      "BERTScore_model": "microsoft/deberta-xlarge-mnli",
+      "BERTScore_rescaled": "True",
+      "BLEU1_implementation": "aac-metrics",
+      "BLEU2_implementation": "aac-metrics",
+      "BLEU3_implementation": "aac-metrics",
+      "BLEU4_implementation": "aac-metrics",
+      "CIDEr_implementation": "aac-metrics",
+      "METEOR_implementation": "aac-metrics",
+      "ROUGE_L_implementation": "aac-metrics",
+      "SPICE_implementation": "aac-metrics",
+      "aac-metrics": "0.6.0",
+      "bert-score": "0.3.13",
+      "metric_cache_path": "/home/couma/scratch/clotho_retrieval/cache/aac_metrics",
+      "references_per_clip": "5",
+      "tokenisation": "Stanford PTB"
+    },
+    "zero_shot": {
+      "BERTScore_lang": "en",
+      "BERTScore_max_length": "512",
+      "BERTScore_model": "microsoft/deberta-xlarge-mnli",
+      "BERTScore_rescaled": "True",
+      "BLEU1_implementation": "aac-metrics",
+      "BLEU2_implementation": "aac-metrics",
+      "BLEU3_implementation": "aac-metrics",
+      "BLEU4_implementation": "aac-metrics",
+      "CIDEr_implementation": "aac-metrics",
+      "METEOR_implementation": "aac-metrics",
+      "ROUGE_L_implementation": "aac-metrics",
+      "SPICE_implementation": "aac-metrics",
+      "aac-metrics": "0.6.0",
+      "bert-score": "0.3.13",
+      "metric_cache_path": "/home/couma/scratch/clotho_retrieval/cache/aac_metrics",
+      "references_per_clip": "5",
+      "tokenisation": "Stanford PTB"
+    }
+  },
+  "metrics": [
+    "BLEU1",
+    "BLEU2",
+    "BLEU3",
+    "BLEU4",
+    "ROUGE_L",
+    "METEOR",
+    "CIDEr",
+    "SPICE",
+    "BERTScore_F1",
+    "SPIDEr"
+  ],
+  "skipped": {
+    "fine_tuned": {},
+    "zero_shot": {}
+  }
+}

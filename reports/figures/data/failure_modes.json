@@ -1,0 +1,60 @@
+{
+  "figure": "failure_modes.png",
+  "note": "One row per condition. The counts are that condition's failures and the shares are of that condition's failures, so the two rows do not add up to the same total.",
+  "systems": {
+    "gemma4_e2b_fine_tuned_dense": {
+      "categories": [
+        {
+          "category": "caption_omits_detail",
+          "count": 3849,
+          "mean_rank": 257.61080800207844,
+          "share": 0.8479841374752148
+        },
+        {
+          "category": "ambiguous_gallery",
+          "count": 561,
+          "mean_rank": 58.4777183600713,
+          "share": 0.12359550561797752
+        },
+        {
+          "category": "lexical_mismatch",
+          "count": 129,
+          "mean_rank": 43.49612403100775,
+          "share": 0.028420356906807668
+        }
+      ],
+      "mean_margin_failures": 0.2927467843120018,
+      "mean_margin_successes": 0.0734566604914815,
+      "n_failures": 4539,
+      "n_queries": 5225,
+      "system": "gemma4_e2b_fine_tuned_dense"
+    },
+    "gemma4_e2b_zero_shot_dense": {
+      "categories": [
+        {
+          "category": "caption_omits_detail",
+          "count": 4895,
+          "mean_rank": 524.0467824310521,
+          "share": 0.9725809656268627
+        },
+        {
+          "category": "ambiguous_gallery",
+          "count": 96,
+          "mean_rank": 371.59375,
+          "share": 0.019074110868269423
+        },
+        {
+          "category": "lexical_mismatch",
+          "count": 42,
+          "mean_rank": 212.6904761904762,
+          "share": 0.008344923504867872
+        }
+      ],
+      "mean_margin_failures": 0.29556128927302033,
+      "mean_margin_successes": 0.0672158589370029,
+      "n_failures": 5033,
+      "n_queries": 5225,
+      "system": "gemma4_e2b_zero_shot_dense"
+    }
+  }
+}

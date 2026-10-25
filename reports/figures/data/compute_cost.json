@@ -1,0 +1,86 @@
+{
+  "figure": "compute_cost.png",
+  "stages": [
+    {
+      "audio_seconds": 0.0,
+      "gpu_name": "L40S",
+      "peak_gpu_gb": 0.12878131866455078,
+      "stage": "retrieval_gemma4_e2b_zero_shot_dense",
+      "total_tokens": 0,
+      "wall_clock_s": 34.61449199356139
+    },
+    {
+      "audio_seconds": 0.0,
+      "gpu_name": "L40S",
+      "peak_gpu_gb": 0.0,
+      "stage": "retrieval_gemma4_e2b_zero_shot_bm25",
+      "total_tokens": 0,
+      "wall_clock_s": 1.6078428039327264
+    },
+    {
+      "audio_seconds": 0.0,
+      "gpu_name": "L40S",
+      "peak_gpu_gb": 0.20114898681640625,
+      "stage": "retrieval_oracle_human_captions",
+      "total_tokens": 0,
+      "wall_clock_s": 0.8600921463221312
+    },
+    {
+      "audio_seconds": 0.0,
+      "gpu_name": "L40S",
+      "peak_gpu_gb": 6.453022003173828,
+      "stage": "retrieval_clap",
+      "total_tokens": 0,
+      "wall_clock_s": 248.44815348926932
+    },
+    {
+      "audio_seconds": 0.0,
+      "gpu_name": "L40S",
+      "peak_gpu_gb": 0.21346330642700195,
+      "stage": "retrieval_gemma4_e2b_fine_tuned_dense",
+      "total_tokens": 0,
+      "wall_clock_s": 0.6809285916388035
+    },
+    {
+      "audio_seconds": 0.0,
+      "gpu_name": "L40S",
+      "peak_gpu_gb": 0.0,
+      "stage": "retrieval_gemma4_e2b_fine_tuned_bm25",
+      "total_tokens": 0,
+      "wall_clock_s": 2.2161121303215623
+    },
+    {
+      "audio_seconds": 0.0,
+      "gpu_name": "L40S",
+      "peak_gpu_gb": 0.2863802909851074,
+      "stage": "retrieval_oracle_human_captions",
+      "total_tokens": 0,
+      "wall_clock_s": 0.7100795805454254
+    }
+  ],
+  "total": {
+    "audio_seconds": 0.0,
+    "co2_kg": 0.01329985233766931,
+    "cost_electricity_usd": 0.0027564460803459713,
+    "cost_usd": 0.07870970742246654,
+    "gpu_hourly_usd": 0.98,
+    "gpu_name": "L40S",
+    "kwh_with_pue": 0.03445557600432464,
+    "n_items": 36575,
+    "notes": "aggregate of: retrieval_gemma4_e2b_zero_shot_dense, retrieval_gemma4_e2b_zero_shot_bm25, retrieval_oracle_human_captions, retrieval_clap, retrieval_gemma4_e2b_fine_tuned_dense, retrieval_gemma4_e2b_fine_tuned_bm25, retrieval_oracle_human_captions",
+    "peak_gpu_gb": 6.453022003173828,
+    "per_item": {
+      "co2_kg_per_item": 3.636323263887713e-07,
+      "seconds_per_item": 0.007905336998922525,
+      "usd_per_item": 2.152008405262243e-06
+    },
+    "prompt_tokens": 0,
+    "realtime_factor": 0.0,
+    "stage": "total",
+    "throughput_items_per_s": 126.49682108887922,
+    "tokens_per_s": 0.0,
+    "total_tokens": 0,
+    "wall_clock_h": 0.08031602798210871,
+    "wall_clock_s": 289.13770073559135
+  }
+}

@@ -1,0 +1,99 @@
+{
+  "artefacts_missing": [
+    "runs/gemma4-e2b-lora/training_history.json"
+  ],
+  "artefacts_read": [
+    "results/caption_metrics_fine_tuned_evaluation.json",
+    "results/caption_metrics_zero_shot_evaluation.json",
+    "results/compute_cost.json",
+    "results/compute_cost_failure_analysis.json",
+    "results/failures_gemma4_e2b_fine_tuned_dense.json",
+    "results/failures_gemma4_e2b_zero_shot_dense.json",
+    "results/finetuned/captions_fine_tuned_evaluation.json",
+    "results/finetuned/checkpoints/captions_fine_tuned_evaluation.json",
+    "results/finetuned/compute_cost.json",
+    "results/retrieval_fine_tuned_evaluation.json",
+    "results/retrieval_summary.json",
+    "results/retrieval_zero_shot_evaluation.json",
+    "results/zeroshot/captions_zero_shot_evaluation.json",
+    "results/zeroshot/checkpoints/captions_zero_shot_evaluation.json",
+    "results/zeroshot/compute_cost.json",
+    "runs/gemma4-e2b-lora/training_outcome.json"
+  ],
+  "conditions": {
+    "caption_metrics": [
+      "fine_tuned",
+      "zero_shot"
+    ],
+    "captions": [
+      "fine_tuned",
+      "zero_shot"
+    ],
+    "failures": [
+      "failures_gemma4_e2b_fine_tuned_dense",
+      "failures_gemma4_e2b_zero_shot_dense"
+    ],
+    "retrieval": [
+      "fine_tuned",
+      "zero_shot"
+    ]
+  },
+  "figures": [
+    {
+      "dataset": "data/retrieval_comparison.json",
+      "figure": "retrieval_comparison.png"
+    },
+    {
+      "dataset": "data/condition_gap.json",
+      "figure": "condition_gap.png"
+    },
+    {
+      "dataset": "data/bootstrap_distributions.json",
+      "figure": "bootstrap_distributions.png"
+    },
+    {
+      "dataset": "data/failure_modes.json",
+      "figure": "failure_modes.png"
+    },
+    {
+      "dataset": "data/score_distribution.json",
+      "figure": "score_distribution.png"
+    },
+    {
+      "dataset": "data/caption_examples.json",
+      "figure": "caption_examples.png"
+    },
+    {
+      "dataset": "data/caption_metrics.json",
+      "figure": "caption_metrics.png"
+    },
+    {
+      "dataset": "data/rank_distribution.json",
+      "figure": "rank_distribution.png"
+    },
+    {
+      "dataset": "data/caption_quality_vs_rank.json",
+      "figure": "caption_quality_vs_rank.png"
+    },
+    {
+      "dataset": "data/failure_rank_matrix.json",
+      "figure": "failure_rank_matrix.png"
+    },
+    {
+      "dataset": "data/compute_cost.json",
+      "figure": "compute_cost.png"
+    }
+  ],
+  "note": "Each figure's dataset is the numbers it was drawn from. The rejected figures were considered and not produced, with the reason, so the omission is on the record rather than inferred from a missing file.",
+  "rejected_figures": {
+    "calibration_comparison.png": "Calibration asks whether a stated probability matches a frequency. Nothing here predicts a probability: the retrieval system returns a rank and a similarity score, and a similarity score is not a probability of being correct.",
+    "confusion_matrix.png": "A confusion matrix needs two independent labelings of the same items. The failure analysis assigns exactly one category to each failed query, and the tests are ordered so that a query explained by a lexical mismatch is not also counted as a generic caption, so the matrix would be diagonal by construction and would say nothing the category counts do not already say. failure_modes.png carries the same tally in a form that can be read.",
+    "correlation_matrix.png": "A correlation matrix needs enough variables for the pairwise structure to mean something. There are three retrieval systems and four headline metrics, so the matrix would be a dozen cells over quantities that are fixed relations of one another: recall at 10 is recall at 5 plus the queries ranked between them. The question the reader actually has, whether the two conditions fail on the same clips, is answered by the paired per-clip comparison in condition_gap.png and by the category breakdown in failure_modes.png.",
+    "fairness_analysis.png": "Clotho carries no demographic annotation for the clips or the annotators, so there are no groups to compare. Any fairness figure here would be drawn against invented groups.",
+    "localizers_analysis.png": "Localisers analysis is a text-grounding technique that locates the image region a phrase refers to. This project produces audio captions and ranks audio; it has no image regions and no phrase grounding to localise.",
+    "precision_recall_curve.png": "Precision is 1/1 at the first relevant item and undefined afterwards, because there is one relevant item per query, so the curve carries no information beyond recall at k. The rank-recall curve is the honest form of this figure.",
+    "reliability_diagram_calibrated.png": "Same reason as calibration_comparison.png. There is no calibrated probability to plot against a frequency.",
+    "reliability_diagram_uncalibrated.png": "Same reason as calibration_comparison.png. Plotting an uncalibrated score against a frequency would imply the score has a frequency to be compared with, and it does not.",
+    "roc_curve.png": "The task is ranking with exactly one relevant clip per query, so the 1,044 negatives per query dominate any area-under-the-curve number and it says nothing about the top of the ranking, which is the only part the report cares about. recall_at_k_curve.png answers the question this would answer, without the misleading area."
+  }
+}

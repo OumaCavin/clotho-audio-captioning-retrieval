@@ -1,0 +1,58 @@
+{
+  "conditions": {
+    "fine_tuned": {
+      "condition": "fine_tuned",
+      "n_clips": 1045,
+      "spearman": {
+        "BLEU4": {
+          "BLEU4": 0.9999999999999998,
+          "caption_words": -0.05736987325269363,
+          "mean_rank": -0.48307431909851284
+        },
+        "caption_words": {
+          "BLEU4": -0.05736987325269363,
+          "caption_words": 0.9999999999999998,
+          "mean_rank": -0.0362754422874559
+        },
+        "mean_rank": {
+          "BLEU4": -0.48307431909851284,
+          "caption_words": -0.0362754422874559,
+          "mean_rank": 0.9999999999999998
+        }
+      },
+      "variables": [
+        "BLEU4",
+        "caption_words",
+        "mean_rank"
+      ]
+    },
+    "zero_shot": {
+      "condition": "zero_shot",
+      "n_clips": 1045,
+      "spearman": {
+        "BLEU4": {
+          "BLEU4": 0.9999999999999998,
+          "caption_words": -0.1964295332275677,
+          "mean_rank": -0.06262494467496323
+        },
+        "caption_words": {
+          "BLEU4": -0.1964295332275677,
+          "caption_words": 0.9999999999999998,
+          "mean_rank": -0.31547845470350355
+        },
+        "mean_rank": {
+          "BLEU4": -0.06262494467496323,
+          "caption_words": -0.31547845470350355,
+          "mean_rank": 0.9999999999999998
+        }
+      },
+      "variables": [
+        "BLEU4",
+        "caption_words",
+        "mean_rank"
+      ]
+    }
+  },
+  "figure": "caption_quality_vs_rank.png",
+  "note": "mean_rank is the average rank of the clip's five queries; a negative correlation between caption quality and mean_rank means better captions retrieve better. Each condition is read against its own ranks."
+}
