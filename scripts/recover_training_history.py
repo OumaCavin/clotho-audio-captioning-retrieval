@@ -39,11 +39,17 @@ record is the step the run had reached when that record was logged. The
 script says which source it used, and checks the two independent sources
 against each other, so a reader is never left guessing what the axis means.
 
+The log is not in the repository. The batch script keeps one per stage under
+the scratch root, at ``${SCRATCH_ROOT}/logs/stage_<stage>.log``, and truncates
+it when the stage runs, so the log of a run that has already finished is the
+only copy of that run.
+
 Examples:
-    python scripts/recover_training_history.py --log logs/stage_finetune.log
-    python scripts/recover_training_history.py --log logs/stage_finetune.log \
+    python scripts/recover_training_history.py \
+        --log ~/scratch/clotho_retrieval/logs/stage_finetune.log \
         --out runs/gemma4-e2b-lora --run-name gemma4-e2b-clotho-lora
-    python scripts/recover_training_history.py --log logs/stage_finetune.log \
+    python scripts/recover_training_history.py \
+        --log ~/scratch/clotho_retrieval/logs/stage_finetune.log \
         --gpu-name L40S
 """
 from __future__ import annotations

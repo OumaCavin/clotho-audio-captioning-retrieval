@@ -187,13 +187,24 @@ history can be recovered from the log without repeating any GPU work:
 
 ```bash
 python scripts/recover_training_history.py \
-    --log logs/stage_finetune.log \
+    --log ~/scratch/clotho_retrieval/logs/stage_finetune.log \
     --out runs/gemma4-e2b-lora \
-    --run-name gemma4-e2b-clotho-lora
+    --run-name gemma4-e2b-clotho-lora \
+    --gpu-name L40S
 ```
 
 It writes `training_history.json`, the curve `training_history.png` and the
 numbers the picture was drawn from into `data/training_history.json`.
+
+The stage log is not in the repository. The batch script keeps one per stage
+under the scratch root, at `${SCRATCH_ROOT}/logs/stage_<stage>.log`, and
+truncates it when the stage runs, so the log of the run that produced the
+adapter is the only copy of that run and it is gone for good once the
+fine-tune stage runs again. Copy it somewhere else before that happens.
+
+`--gpu-name` is the accelerator the run was on. Without it the hours are
+recorded and the cost is left out, because a dollar figure priced at a rate
+nothing else was priced at is not one the report can stand behind.
 
 The trainer does not log the step, so the step is recovered from the progress
 bar printed immediately before each record. Where no bar is available the
