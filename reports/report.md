@@ -24,14 +24,15 @@ The whole pipeline runs twice, with and without a LoRA adapter, and the two arms
 differ in nothing but the weights.
 
 **Status of the numbers below.** The code, the protocol and the analysis are
-complete, and the measured tables below were produced by a run of the pipeline on
-two L40S accelerators. They are not written by hand: `scripts/make_report.py`
-reads them out of the JSON artefacts the pipeline wrote, and re-running it after a
-new run rewrites the numbers without touching a word of the prose. A metric that was
-not measured is printed as *not measured*, with the reason the artefact gives,
-because a blank cell and an invented number look identical to a reader and only one
-of them is honest. Published reference figures are given alongside the measured ones
-so the scale is not in doubt, and every table states which protocol produced it.
+complete, and the measured tables below were produced by a run of the pipeline; the
+accelerator that run used is named in each row of the compute-cost table. They are
+not written by hand: `scripts/make_report.py` reads them out of the JSON artefacts
+the pipeline wrote, and re-running it after a new run rewrites the numbers without
+touching a word of the prose. A metric that was not measured is printed as
+*not measured*, with the reason the artefact gives, because a blank cell and an
+invented number look identical to a reader and only one of them is honest. Published
+reference figures are given alongside the measured ones so the scale is not in
+doubt, and every table states which protocol produced it.
 
 ---
 
