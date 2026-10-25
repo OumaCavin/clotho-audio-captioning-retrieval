@@ -802,6 +802,80 @@ def test_the_configs_the_batch_script_uses_all_exist() -> None:
         assert (ROOT / config).exists(), f"the batch script references a missing {config}"
 
 
+def _figures_the_script_writes() -> set[str]:
+    """The names of the panels ``scripts/make_figures.py`` can write.
+
+    They are collected from the calls that write them, not from the list in
+    the module docstring. The docstring is what a reader trusts; the calls are
+    what runs, and a name that is in the docstring but in no call is a figure
+    the report cannot show.
+    """
+    tree = ast.parse((SCRIPTS / "make_figures.py").read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if not isinstance(function, ast.Name) or function.id != "_write_figure":
+            continue
+        if not node.args:
+            continue
+        first = node.args[0]
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            names.add(first.value)
+    assert names, "no figure is written by the figure script"
+    return names
+
+
+def test_the_report_shows_only_figures_the_script_can_write() -> None:
+    """A panel the script never draws is a broken link in the report.
+
+    The report is the deliverable and the figures are its evidence, so every
+    reference has to be to a figure the pipeline is able to produce from the
+    artefacts. One figure is conditional — the training history needs an
+    artefact the runs did not write — and the report does not reference it,
+    which is correct: the reference list is checked against the drawings, not
+    the other way round.
+    """
+    report = (ROOT / "reports" / "report.md").read_text(encoding="utf-8")
+    references = re.findall(r"!\[[^\]]*\]\((figures/[^)]+)\)", report)
+
+    assert references, "the report references no figures at all"
+
+    writable = _figures_the_script_writes()
+    for reference in references:
+        assert Path(reference).name in writable, (
+            f"the report references {reference}, "
+            "which scripts/make_figures.py never writes"
+        )
+
+
+def test_the_report_and_the_batch_script_agree_on_the_figures_directory() -> None:
+    """The panels resolve against the directory the pipeline writes them to.
+
+    The report sits in ``reports/`` and names its panels as
+    ``figures/<name>.png``, so it reads them from ``reports/figures/``. The
+    batch script wrote them to the top-level ``figures/`` instead, which is
+    scratch and is not committed, so a finished run left the report pointing
+    at nothing. Neither side is wrong on its own; they have to agree.
+    """
+    figures_dir = Path(_shell_constant("FIGURES_DIR"))
+    assert figures_dir == Path("reports/figures"), (
+        "the batch script writes its figures somewhere the report does not read"
+    )
+
+    report = (ROOT / "reports" / "report.md").read_text(encoding="utf-8")
+    references = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", report)
+    assert references, "the report references no figures at all"
+
+    for reference in references:
+        resolved = (Path("reports") / reference).parent
+        assert resolved == figures_dir, (
+            f"the report resolves {reference} to {resolved}, "
+            f"but the batch script writes its figures to {figures_dir}"
+        )
+
+
 # ---------------------------------------------------------------------------
 # The environment activation
 # ---------------------------------------------------------------------------

@@ -127,7 +127,11 @@ CAPTION_METRICS_ZERO="results/caption_metrics_zero_shot_evaluation.json"
 CAPTION_METRICS_FT="results/caption_metrics_fine_tuned_evaluation.json"
 FAILURES_ZERO="results/failures_gemma4_e2b_zero_shot_dense.json"
 FAILURES_FT="results/failures_gemma4_e2b_fine_tuned_dense.json"
-FIGURES_DIR="figures"
+# The report reads its figures from reports/figures/, and that is the one place
+# the PNGs are tracked. Writing them to the top-level figures/ instead left the
+# report with panels that resolved to nothing, because that directory is
+# scratch and is not committed.
+FIGURES_DIR="reports/figures"
 
 FAILED_STAGES=""
 COMPLETED_STAGES=""
